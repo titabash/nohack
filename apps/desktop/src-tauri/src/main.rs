@@ -21,6 +21,7 @@ use hardware_security::{KeyProtection, SecureEnclave};
 use rand_core::{OsRng, RngCore};
 use recovery_engine::placement::{self, Tier};
 use recovery_engine::RecoveryError;
+use vault_core::backup;
 use vault_core::device_store::DeviceShareStore;
 use vault_core::keychain_store::KeychainShareStore;
 use serde::{Deserialize, Serialize};
@@ -56,6 +57,10 @@ struct AppState {
     /// 分散モード（複数の端末で共有する Vault）。使っていなければ None。
     shared: Mutex<Option<Arc<shared::SharedMode>>>,
     connectivity: p2p_transport::Connectivity,
+    /// バックアップの置き場所（利用者自身のクラウドのフォルダ）。無ければバックアップしない。
+    backup_dir: Option<PathBuf>,
+    /// 直近のバックアップの結果: "off" | "ok" | "failed"
+    backup_state: Mutex<&'static str>,
 }
 
 impl AppState {
@@ -118,6 +123,10 @@ struct Status {
     unlocked: bool,
     /// "none" | "standard" | "pairing" | "shared"
     mode: &'static str,
+    /// バックアップの状態: "off" | "ok" | "failed"
+    backup: &'static str,
+    /// まだ Vault がなく、復元できるバックアップが見つかっているか。
+    backup_found: bool,
     pairing: Option<PairingStatus>,
     /// ブラウザ拡張への入力の確認待ち。あれば画面は確認を最優先で出す。
     approval: Option<approval::ApprovalView>,
@@ -160,6 +169,9 @@ fn status(state: State<'_, AppState>) -> Status {
             unlocked: ready && shared.is_unlocked(),
             approval: state.approvals.view(),
             mode: if ready { "shared" } else { "pairing" },
+            // 分散モードでは、他の端末がバックアップの役割を持つ。
+            backup: "off",
+            backup_found: false,
             pairing: (!ready).then(|| PairingStatus {
                 code: shared.pairing_code(),
                 approved: shared.approved_view(),
@@ -175,6 +187,8 @@ fn status(state: State<'_, AppState>) -> Status {
         approval: state.approvals.view(),
         mode: if exists { "standard" } else { "none" },
         pairing: None,
+        backup: *state.backup_state.lock().unwrap_or_else(|e| e.into_inner()),
+        backup_found: !exists && state.backup_dir.as_deref().is_some_and(|dir| backup::newest_in_dir(dir).is_some()),
     }
 }
 
@@ -285,6 +299,45 @@ fn place_shares(state: &AppState, vault_id: &str, shares: Vec<Zeroizing<String>>
     })
 }
 
+/// バックアップを作り直す。Vault が変わるたびに呼ぶ。失敗しても操作は止めず、状態に記録する。
+fn backup_now(state: &AppState) {
+    let Some(dir) = &state.backup_dir else { return };
+    let exported = {
+        let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.vault.as_ref().and_then(|v| Some((v.vault_id().to_owned(), v.export_backup().ok()?)))
+    };
+    let ok = exported.is_some_and(|(vault_id, bytes)| backup::write_to_dir(dir, &vault_id, &bytes).is_ok());
+    *state.backup_state.lock().unwrap_or_else(|e| e.into_inner()) = if ok { "ok" } else { "failed" };
+}
+
+/// バックアップから、この端末に Vault を復元する。
+///
+/// 復旧断片は、預け先（iCloud キーチェーンなど）にあるものを自動で使い、足りない分だけを
+/// 利用者が入力する。復元後は新しい復旧断片を預け直す。
+#[tauri::command(async, rename_all = "snake_case")]
+fn restore_backup(state: State<'_, AppState>, shares: Vec<String>) -> Result<RecoveryInfo, String> {
+    if state.shared().is_some() || DeviceVault::exists(&state.vault_path) {
+        return Err("この Mac には既に Vault があります。".into());
+    }
+    let found = state.backup_dir.as_deref().and_then(backup::newest_in_dir);
+    let (path, vault_id) = found.ok_or("バックアップが見つかりません。")?;
+    let bytes = std::fs::read(&path).map_err(|_| "バックアップを読めませんでした。".to_string())?;
+    let mut shares: Vec<Zeroizing<String>> =
+        shares.into_iter().filter(|s| !s.trim().is_empty()).map(Zeroizing::new).collect();
+    shares.extend(placement::collect(&vault_id, &[&device_store(&state)?, &KeychainShareStore::icloud()]));
+    let refs: Vec<&str> = shares.iter().map(|s| s.as_str()).collect();
+    let mut inner = state.lock();
+    let (vault, new_shares) =
+        Vault::restore_from_backup(&state.vault_path, provider()?, &bytes, &refs, state.protection, &mut OsRng)
+            .map_err(message)?;
+    inner.vault = Some(vault);
+    drop(inner);
+    let info = place_shares(&state, &vault_id, new_shares)?;
+    // 復元後は鍵が変わっているので、バックアップも作り直す。
+    backup_now(&state);
+    Ok(info)
+}
+
 /// 本人確認の画面に出す説明（macOS は「NoHack が〜しようとしています」の形で表示する）。
 const UNLOCK_REASON: &str = "Vault のロックを解除";
 
@@ -299,7 +352,9 @@ fn create_vault(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
     let vault_id = vault.vault_id().to_owned();
     inner.vault = Some(vault);
     drop(inner);
-    place_shares(&state, &vault_id, shares)
+    let info = place_shares(&state, &vault_id, shares)?;
+    backup_now(&state);
+    Ok(info)
 }
 
 #[tauri::command(async)]
@@ -350,7 +405,9 @@ fn recover(state: State<'_, AppState>, shares: Vec<String>) -> Result<RecoveryIn
         Vault::recover(&state.vault_path, provider()?, &refs, state.protection, &mut OsRng).map_err(message)?;
     inner.vault = Some(vault);
     drop(inner);
-    place_shares(&state, &vault_id, new_shares)
+    let info = place_shares(&state, &vault_id, new_shares)?;
+    backup_now(&state);
+    Ok(info)
 }
 
 #[tauri::command(async)]
@@ -381,7 +438,7 @@ fn save_item(state: State<'_, AppState>, id: Option<String>, form: ItemForm) -> 
         }
         return shared.save_item(id.as_deref(), &input);
     }
-    with_vault(&state, |v| {
+    let saved = with_vault(&state, |v| {
         let mut input = ItemInput {
             title: form.title.trim().to_owned(),
             username: form.username.clone(),
@@ -398,7 +455,11 @@ fn save_item(state: State<'_, AppState>, id: Option<String>, form: ItemForm) -> 
             }
             None => v.add(&input, &mut OsRng).map(|_| ()),
         }
-    })
+    });
+    if saved.is_ok() {
+        backup_now(&state);
+    }
+    saved
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -407,7 +468,11 @@ fn delete_item(state: State<'_, AppState>, id: String) -> Result<(), String> {
         drop(state.lock());
         return shared.delete_item(&id);
     }
-    with_vault(&state, |v| v.delete(&id))
+    let deleted = with_vault(&state, |v| v.delete(&id));
+    if deleted.is_ok() {
+        backup_now(&state);
+    }
+    deleted
 }
 
 /// 利用者が表示を求めた 1 項目のパスワードとメモを画面へ渡す。
@@ -516,6 +581,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder.invoke_handler(tauri::generate_handler![
         status,
         answer_approval,
+        restore_backup,
         shared_start,
         shared_cancel,
         shared_propose,
@@ -553,6 +619,13 @@ fn main() {
                 clipboard_generation: AtomicU64::new(0),
                 approvals: Default::default(),
                 protection: KeyProtection::UserVerification,
+                // バックアップの置き場所。NOHACK_BACKUP_DIR で指定できる。指定がなければ、署名した
+                // アプリに限って利用者の iCloud Drive を使う（署名していない開発ビルドでは使わない）。
+                backup_dir: std::env::var_os("NOHACK_BACKUP_DIR").map(PathBuf::from).or_else(|| {
+                    let drive = PathBuf::from(std::env::var_os("HOME")?).join("Library/Mobile Documents/com~apple~CloudDocs");
+                    (hardware_security::keychain::is_entitled() && drive.is_dir()).then(|| drive.join("NoHack"))
+                }),
+                backup_state: Mutex::new("off"),
                 shared: Mutex::new(None),
                 // 既定では n0 の公開リレーを使う。同じ LAN や検証では NOHACK_P2P=direct で直接接続だけにする。
                 connectivity: match std::env::var("NOHACK_P2P").as_deref() {
@@ -726,12 +799,14 @@ mod tests {
             protection: KeyProtection::DeviceOnly,
             shared: Mutex::new(None),
             connectivity: p2p_transport::Connectivity::DirectOnly,
+            backup_dir: None,
+            backup_state: Mutex::new("off"),
         });
         let w = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
 
         // 初回: Vault がない
         let status: Value = call(&w, "status", json!({})).unwrap();
-        assert_eq!(status, json!({ "exists": false, "unlocked": false, "approval": null, "mode": "none", "pairing": null }));
+        assert_eq!(status, json!({ "exists": false, "unlocked": false, "approval": null, "mode": "none", "pairing": null, "backup": "off", "backup_found": false }));
 
         // 作成すると復旧断片が 3 個返り、解錠済みになる
         // 作成すると、復旧断片 3 個のうち 1 個は端末に預けられ、控えるのは 2 個になる
@@ -740,7 +815,7 @@ mod tests {
         let shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
         assert_eq!(shares.len(), 2);
         let status: Value = call(&w, "status", json!({})).unwrap();
-        assert_eq!(status, json!({ "exists": true, "unlocked": true, "approval": null, "mode": "standard", "pairing": null }));
+        assert_eq!(status, json!({ "exists": true, "unlocked": true, "approval": null, "mode": "standard", "pairing": null, "backup": "off", "backup_found": false }));
 
         // 追加 → 一覧（一覧にパスワードは含まれない）
         let form = json!({ "title": " GitHub ", "username": "tester", "url": "https://github.com", "password": "first-password", "notes": "memo" });
@@ -843,6 +918,9 @@ mod tests {
             protection: KeyProtection::DeviceOnly,
             shared: Mutex::new(None),
             connectivity: p2p_transport::Connectivity::DirectOnly,
+            // データ置き場の隣の共有フォルダを、利用者のクラウドに見立てる。
+            backup_dir: dir.parent().map(|p| p.join("cloud")),
+            backup_state: Mutex::new("off"),
         };
         // 実際の起動時と同じく、保存済みの分散モードがあれば再開する。
         if shared::SharedMode::exists(&state.shared_path()) {
@@ -934,7 +1012,7 @@ mod tests {
         drop(b);
         drop(app_b);
         let (_app_b, b) = device(&root.join("b"));
-        assert_eq!(status(&b), json!({ "exists": true, "unlocked": false, "approval": null, "mode": "shared", "pairing": null }));
+        assert_eq!(status(&b), json!({ "exists": true, "unlocked": false, "approval": null, "mode": "shared", "pairing": null, "backup": "off", "backup_found": false }));
         call::<()>(&b, "unlock", json!({})).unwrap();
         let (password, _): (String, String) = call(&b, "reveal_item", json!({ "id": id })).unwrap();
         assert_eq!(password, "hunter2");
@@ -942,6 +1020,51 @@ mod tests {
         // 鍵の作成後は取りやめられない。単独の Vault への復旧操作も受け付けない。
         assert!(call::<()>(&b, "shared_cancel", json!({})).is_err());
         assert!(call::<Value>(&b, "recover", json!({ "shares": [shares[0], shares[1]] })).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_lost_device_is_replaced_from_the_backup() {
+        if SecureEnclave::new().is_err() {
+            eprintln!("Secure Enclave is not available here; skipping");
+            return;
+        }
+        let root = std::path::PathBuf::from(format!("/tmp/nh-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let status = |w: &WebviewWindow<MockRuntime>| call::<Value>(w, "status", json!({})).unwrap();
+
+        // 古い端末: Vault を作って項目を追加すると、そのたびにバックアップが更新される
+        let (_old_app, old) = device(&root.join("old"));
+        assert_eq!(status(&old)["backup_found"], false);
+        let info: Value = call(&old, "create_vault", json!({})).unwrap();
+        let shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
+        let form = json!({ "title": "GitHub", "username": "tester", "url": "https://github.com", "password": "hunter2", "notes": "memo" });
+        call::<()>(&old, "save_item", json!({ "id": null, "form": form })).unwrap();
+        assert_eq!(status(&old)["backup"], "ok");
+        let id = call::<Vec<Value>>(&old, "list_items", json!({})).unwrap()[0]["id"].as_str().unwrap().to_owned();
+
+        // 新しい端末: 古い端末のファイルは無い。あるのはバックアップ（クラウド）と、控えた断片だけ。
+        let (_new_app, new) = device(&root.join("new"));
+        assert_eq!(status(&new)["mode"], "none");
+        assert_eq!(status(&new)["backup_found"], true);
+        let one = call::<Value>(&new, "restore_backup", json!({ "shares": [shares[0]] }));
+        assert!(one.unwrap_err().contains("足りません"));
+        let info: Value = call(&new, "restore_backup", json!({ "shares": [shares[0], shares[1]] })).unwrap();
+        assert_eq!(info["manual"].as_array().unwrap().len(), 2);
+        assert_eq!(status(&new)["mode"], "standard");
+        let (password, notes): (String, String) = call(&new, "reveal_item", json!({ "id": id })).unwrap();
+        assert_eq!((password.as_str(), notes.as_str()), ("hunter2", "memo"));
+
+        // 復元後に項目を消すと、バックアップにも反映される（次に復元する端末には出てこない）
+        call::<()>(&new, "delete_item", json!({ "id": id })).unwrap();
+        let (_third_app, third) = device(&root.join("third"));
+        let new_shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
+        // 古い断片では、作り直されたバックアップを開けない
+        assert!(call::<Value>(&third, "restore_backup", json!({ "shares": [shares[0], shares[1]] })).is_err());
+        call::<Value>(&third, "restore_backup", json!({ "shares": [new_shares[0], new_shares[1]] })).unwrap();
+        assert!(call::<Vec<Value>>(&third, "list_items", json!({})).unwrap().is_empty());
+        // 既に Vault がある端末には復元しない
+        assert!(call::<Value>(&third, "restore_backup", json!({ "shares": [] })).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

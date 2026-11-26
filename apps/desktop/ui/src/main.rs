@@ -37,6 +37,10 @@ struct Status {
     /// "none" | "standard" | "pairing" | "shared"
     mode: String,
     pairing: Option<Pairing>,
+    /// バックアップの状態: "off" | "ok" | "failed"
+    backup: String,
+    /// まだ Vault がなく、復元できるバックアップが見つかっているか。
+    backup_found: bool,
 }
 
 /// 複数端末の構成を組んでいる途中の状態。
@@ -89,6 +93,8 @@ enum Screen {
     Setup,
     /// 複数端末の構成を組む。
     Pairing,
+    /// バックアップから復元する。
+    Restore,
     /// 復旧断片の表示。控えたことを確かめるまで先へ進めない。
     Shares(RecoveryInfo),
     Locked,
@@ -107,6 +113,8 @@ struct Ctx {
     pairing: RwSignal<Option<Pairing>>,
     /// 複数端末で共有する Vault を使っているか。
     shared: RwSignal<bool>,
+    backup: RwSignal<String>,
+    backup_found: RwSignal<bool>,
 }
 
 impl Ctx {
@@ -194,6 +202,13 @@ fn Setup() -> impl IntoView {
             <p class="hint">
                 "ロック解除は Touch ID、使えないときは Mac のログインパスワードで行います。アプリ専用のパスワードはありません。運営元は復元できません。"
             </p>
+            <Show when=move || ctx.backup_found.get()>
+                <div class="choice">
+                    <strong>"バックアップから復元する"</strong>
+                    <span>"以前の端末のバックアップが見つかりました。項目をこの Mac に復元します。"</span>
+                    <button class="primary" on:click=move |_| ctx.go(Screen::Restore)>"復元する"</button>
+                </div>
+            </Show>
             <div class="choice">
                 <strong>"複数の端末で使う"</strong>
                 <span>
@@ -406,6 +421,35 @@ fn Recover() -> impl IntoView {
     }
 }
 
+/// バックアップから復元する。復旧断片は預け先にあるものを自動で使い、足りない分だけ入力する。
+#[component]
+fn Restore() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let first = RwSignal::new(String::new());
+    let second = RwSignal::new(String::new());
+    let submit = move |ev: SubmitEvent| {
+        ev.prevent_default();
+        #[derive(Serialize)]
+        struct Args {
+            shares: Vec<String>,
+        }
+        let args = Args { shares: vec![first.get_untracked(), second.get_untracked()] };
+        ctx.run("restore_backup", args, move |info: RecoveryInfo| ctx.show_recovery(info));
+    };
+    view! {
+        <form class="panel" on:submit=submit>
+            <h1>"バックアップから復元"</h1>
+            <p class="hint">
+                "バックアップと復旧断片で、項目をこの Mac に復元します。復旧断片が iCloud キーチェーンなどに保存されていれば、何も入力せずに「復元する」を押してください。"
+            </p>
+            <Field label="復旧断片（控えている場合）" value=first placeholder="nhr1-…" />
+            <Field label="復旧断片（2 個目）" value=second placeholder="nhr1-…" />
+            <button class="primary" type="submit" disabled=move || ctx.busy.get()>"復元する"</button>
+            <button class="link" type="button" on:click=move |_| ctx.go(Screen::Setup)>"戻る"</button>
+        </form>
+    }
+}
+
 #[derive(Serialize)]
 struct IdArgs {
     id: String,
@@ -485,6 +529,11 @@ fn List() -> impl IntoView {
                         .into_any()
                 }}
             </ul>
+            {move || match ctx.backup.get().as_str() {
+                "ok" => view! { <p class="hint">"バックアップ: 保存済み"</p> }.into_any(),
+                "failed" => view! { <p class="banner error">"バックアップを保存できませんでした。"</p> }.into_any(),
+                _ => ().into_any(),
+            }}
         </div>
     }
 }
@@ -654,6 +703,8 @@ fn App() -> impl IntoView {
         approval: RwSignal::new(None),
         pairing: RwSignal::new(None),
         shared: RwSignal::new(false),
+        backup: RwSignal::new(String::new()),
+        backup_found: RwSignal::new(false),
     };
     provide_context(ctx);
 
@@ -669,6 +720,10 @@ fn App() -> impl IntoView {
                         ctx.pairing.set(status.pairing);
                     }
                     ctx.shared.set(status.mode == "shared");
+                    if ctx.backup.get_untracked() != status.backup {
+                        ctx.backup.set(status.backup.clone());
+                    }
+                    ctx.backup_found.set(status.backup_found);
                     let home = || match (status.mode.as_str(), status.unlocked) {
                         ("none", _) => Screen::Setup,
                         ("pairing", _) => Screen::Pairing,
@@ -705,6 +760,7 @@ fn App() -> impl IntoView {
                 Screen::Loading => view! { <p class="hint">"読み込み中…"</p> }.into_any(),
                 Screen::Setup => view! { <Setup /> }.into_any(),
                 Screen::Pairing => view! { <PairingScreen /> }.into_any(),
+                Screen::Restore => view! { <Restore /> }.into_any(),
                 Screen::Shares(info) => view! { <Shares info /> }.into_any(),
                 Screen::Locked => view! { <Locked /> }.into_any(),
                 Screen::Recover => view! { <Recover /> }.into_any(),

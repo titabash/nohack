@@ -24,6 +24,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backup;
 pub mod device_store;
 #[cfg(target_os = "macos")]
 pub mod keychain_store;
@@ -297,9 +298,9 @@ impl Keys<'_> {
     }
 }
 
-/// 解錠中だけ存在する Vault 秘密鍵。
+/// 解錠中だけ存在する秘密。Vault 秘密鍵と、バックアップの認証に使う鍵。
 #[derive(Zeroize, ZeroizeOnDrop)]
-struct VaultSecret(Scalar);
+struct VaultSecret(Scalar, [u8; 32]);
 
 pub struct Vault<P: HardwareKeyProvider> {
     store: Store,
@@ -315,9 +316,9 @@ fn new_keys<P: HardwareKeyProvider>(
     protection: KeyProtection,
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<(Header, VaultSecret, Vec<Zeroizing<String>>), VaultError> {
-    let secret = VaultSecret(Scalar::random(rng));
-    let vault_public = RistrettoPoint::mul_base(&secret.0);
     let (recovery_secret, recovery_public) = RecoverySecret::generate(rng);
+    let secret = VaultSecret(Scalar::random(rng), *recovery_secret.backup_auth_key());
+    let vault_public = RistrettoPoint::mul_base(&secret.0);
     let shares = recovery_secret
         .split(RECOVERY_THRESHOLD, RECOVERY_SHARES, rng)?
         .iter()
@@ -332,7 +333,8 @@ fn new_keys<P: HardwareKeyProvider>(
         &device_key,
         &[],
         &Header::seal_aad(&vault_id, &vault_public, &recovery_public),
-        secret.0.as_bytes(),
+        // Vault 秘密鍵と、バックアップの認証鍵をまとめて封印する。
+        &Zeroizing::new([secret.0.as_bytes().as_slice(), &secret.1].concat()),
         rng,
     )?;
     let header = Header { vault_id, vault_public, recovery_public, device_key, sealed_vault_key };
@@ -400,9 +402,10 @@ impl<P: HardwareKeyProvider> Vault<P> {
                 _ => VaultError::Unlock,
             },
         )?;
-        let bytes: [u8; 32] = bytes.as_slice().try_into().map_err(|_| VaultError::Unlock)?;
-        let secret = Option::<Scalar>::from(Scalar::from_canonical_bytes(bytes)).ok_or(VaultError::Unlock)?;
-        let secret = VaultSecret(secret);
+        let (key, auth) = bytes.split_first_chunk::<32>().ok_or(VaultError::Unlock)?;
+        let auth: [u8; 32] = auth.try_into().map_err(|_| VaultError::Unlock)?;
+        let secret = Option::<Scalar>::from(Scalar::from_canonical_bytes(*key)).ok_or(VaultError::Unlock)?;
+        let secret = VaultSecret(secret, auth);
         if RistrettoPoint::mul_base(&secret.0) != h.vault_public {
             return Err(VaultError::Corrupt("vault key does not match the stored public key"));
         }
@@ -490,6 +493,81 @@ impl<P: HardwareKeyProvider> Vault<P> {
     pub fn reveal(&self, id: &str) -> Result<ItemSecret, VaultError> {
         let opener = Opener::Vault(self.secret()?);
         self.keys().open_secret(&self.live_row(id)?, &opener)
+    }
+
+    /// バックアップを作る。暗号化済みの項目と公開情報だけを含み、鍵は含まない。
+    /// 利用者自身のクラウドなど、信頼できない場所に置いてよい。
+    pub fn export_backup(&self) -> Result<Vec<u8>, VaultError> {
+        let secret = self.unlocked.as_ref().ok_or(VaultError::Locked)?;
+        let body = backup::Body {
+            format: FORMAT,
+            vault_id: self.header.vault_id.clone(),
+            vault_public: self.header.vault_public.compress().to_bytes(),
+            recovery_public: self.header.recovery_public.0.compress().to_bytes(),
+            created_at: now(),
+            records: self.store.records(true)?.into_iter().map(Into::into).collect(),
+        };
+        Ok(backup::encode(&body, &secret.1))
+    }
+
+    /// バックアップから、新しい端末に Vault を復元する。
+    ///
+    /// 復旧断片で復旧鍵を復元し、バックアップが本物であることを確かめてから、全項目を
+    /// 新しい Vault 鍵・端末鍵・復旧鍵の下で暗号化し直す。新しい復旧断片を返す。
+    /// 既に Vault がある場所には復元しない。
+    pub fn restore_from_backup(
+        path: &Path,
+        provider: P,
+        backup_bytes: &[u8],
+        shares: &[&str],
+        protection: KeyProtection,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<(Self, Vec<Zeroizing<String>>), VaultError> {
+        const BAD: VaultError = VaultError::Corrupt("backup is malformed");
+        let unverified = backup::parse(backup_bytes).ok_or(BAD)?;
+        let point = |bytes: &[u8; 32]| CompressedRistretto(*bytes).decompress().ok_or(BAD);
+        let recovery_public = RecoveryPublicKey(point(&unverified.recovery_public)?);
+        let decoded = shares.iter().map(|s| RecoveryShare::decode(s)).collect::<Result<Vec<_>, _>>()?;
+        let recovery_secret = reconstruct(&decoded, RECOVERY_THRESHOLD, &recovery_public)?;
+        // ここから先は、復旧断片の持ち主が作ったバックアップであることが確かめられた内容だけを使う。
+        let body = backup::verify(backup_bytes, &recovery_secret.backup_auth_key())
+            .ok_or(VaultError::Corrupt("backup failed authentication"))?;
+        let old_vault_public = point(&body.vault_public)?;
+
+        let store = Store::open(path)?;
+        if store.header("format")?.is_some() {
+            return Err(VaultError::AlreadyExists);
+        }
+        let (header, secret, new_shares) = new_keys(&provider, body.vault_id.clone(), protection, rng)?;
+        let old_keys = Keys {
+            vault_id: &body.vault_id,
+            vault_public: &old_vault_public,
+            secret_public: &old_vault_public,
+            recovery_public: &recovery_public,
+        };
+        let new_keys = Keys {
+            vault_id: &header.vault_id,
+            vault_public: &header.vault_public,
+            secret_public: &header.vault_public,
+            recovery_public: &header.recovery_public,
+        };
+        let opener = Opener::Recovery(&recovery_secret);
+        store.transaction(|s| -> Result<(), VaultError> {
+            for row in body.records {
+                let row: RecordRow = row.into();
+                if row.deleted {
+                    s.put_record(&row)?;
+                    continue;
+                }
+                let meta = old_keys.open_meta(&row, &opener)?;
+                let item_secret = old_keys.open_secret(&row, &opener)?;
+                let mut rewritten = new_keys.seal_row(&row.id, row.version + 1, row.key_epoch + 1, &meta, &item_secret, rng)?;
+                rewritten.updated_at = row.updated_at;
+                s.put_record(&rewritten)?;
+            }
+            header.save(s)
+        })?;
+        Ok((Self { store, provider, header, unlocked: Some(secret) }, new_shares))
     }
 
     /// 復旧断片で Vault を復旧する（端末の紛失・交換、本人確認の手段を失った場合）。
@@ -787,6 +865,77 @@ mod tests {
         let stale = Vault::recover(&dir.db(), se().unwrap(), &[&shares[0], &shares[1]], AUTO, &mut OsRng);
         assert!(matches!(stale, Err(VaultError::Recovery(RecoveryError::WrongKey))));
         assert!(Vault::recover(&dir.db(), se().unwrap(), &[&new_shares[1], &new_shares[2]], AUTO, &mut OsRng).is_ok());
+    }
+
+    #[test]
+    fn backup_restores_on_a_new_device_and_rejects_tampering() {
+        let Some(provider) = se() else { return };
+        let dir = TempDir::new("backup");
+        let (mut vault, shares) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
+        let id = vault.add(&item("github", "hunter2"), &mut OsRng).unwrap();
+        let gone = vault.add(&item("old", "x"), &mut OsRng).unwrap();
+        vault.delete(&gone).unwrap();
+        let bytes = vault.export_backup().unwrap();
+        vault.lock();
+        assert!(matches!(vault.export_backup(), Err(VaultError::Locked)));
+        let two: Vec<&str> = vec![&shares[0], &shares[2]];
+
+        // バックアップに平文は入っていない
+        for needle in ["github", "hunter2", "titabash"] {
+            assert!(!bytes.windows(needle.len()).any(|w| w == needle.as_bytes()), "{needle}");
+        }
+        let (vault_id, _) = backup::peek(&bytes).unwrap();
+        assert_eq!(vault_id, vault.vault_id());
+
+        // 新しい端末（別の場所）に復元する。元の端末のファイルは使わない。
+        let new_device = TempDir::new("backup-restore");
+        let restore = |path: &Path, bytes: &[u8], shares: &[&str]| {
+            Vault::restore_from_backup(path, se().unwrap(), bytes, shares, AUTO, &mut OsRng)
+        };
+        // 断片が足りない、改ざんされている、途中で切れている場合は復元しない
+        assert!(matches!(restore(&new_device.db(), &bytes, &[&shares[0]]), Err(VaultError::Recovery(_))));
+        let mut flipped = bytes.clone();
+        let middle = flipped.len() / 2;
+        flipped[middle] ^= 1;
+        assert!(matches!(restore(&new_device.db(), &flipped, &two), Err(VaultError::Corrupt(_))));
+        assert!(matches!(restore(&new_device.db(), &bytes[..bytes.len() - 5], &two), Err(VaultError::Corrupt(_))));
+        assert!(!Vault::<SecureEnclave>::exists(&new_device.db()), "a failed restore leaves no vault behind");
+
+        let (restored, new_shares) = restore(&new_device.db(), &bytes, &two).unwrap();
+        assert_eq!(restored.reveal(&id).unwrap().password, "hunter2");
+        assert_eq!(restored.list().unwrap().len(), 1);
+        assert_eq!(restored.vault_id(), vault.vault_id());
+        assert_eq!(new_shares.len(), 3);
+        // 既に Vault がある場所には復元しない
+        assert!(matches!(restore(&new_device.db(), &bytes, &two), Err(VaultError::AlreadyExists)));
+        // 復元後のバックアップは新しい断片で守られ、古い断片では開けない
+        let newer = restored.export_backup().unwrap();
+        let third = TempDir::new("backup-third");
+        assert!(matches!(restore(&third.db(), &newer, &two), Err(VaultError::Recovery(_))));
+        let new_two: Vec<&str> = vec![&new_shares[0], &new_shares[1]];
+        assert!(restore(&third.db(), &newer, &new_two).is_ok());
+    }
+
+    #[test]
+    fn a_backup_forged_with_only_public_keys_is_rejected() {
+        let Some(provider) = se() else { return };
+        let dir = TempDir::new("backup-forge");
+        let (mut vault, shares) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
+        vault.add(&item("github", "hunter2"), &mut OsRng).unwrap();
+        let genuine = vault.export_backup().unwrap();
+        // クラウドに書き込める攻撃者は公開鍵を知っているので、正しく暗号化された偽の項目を作れる。
+        let keys = vault.keys();
+        let meta = MetaPart { title: "bank".into(), username: "victim".into(), url: "https://bank.example".into() };
+        let secret = ItemSecret { password: "attacker-chosen".into(), notes: String::new() };
+        let planted = keys.seal_row("planted", 1, 1, &meta, &secret, &mut OsRng).unwrap();
+        let mut body = backup::parse(&genuine).unwrap();
+        body.records.push(planted.into());
+        // 認証鍵を知らないので、でたらめな鍵で認証コードを付けるしかない
+        let forged = backup::encode(&body, &[0u8; 32]);
+        let two: Vec<&str> = vec![&shares[0], &shares[1]];
+        let new_device = TempDir::new("backup-forge-restore");
+        let result = Vault::restore_from_backup(&new_device.db(), se().unwrap(), &forged, &two, AUTO, &mut OsRng);
+        assert!(matches!(result, Err(VaultError::Corrupt("backup failed authentication"))));
     }
 
     #[test]

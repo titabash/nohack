@@ -71,6 +71,12 @@ impl RecoverySecret {
             .collect())
     }
 
+    /// バックアップの認証に使う鍵。復旧鍵から導くので、復旧断片を持つ本人だけが
+    /// バックアップが本物かどうかを確かめられる。
+    pub fn backup_auth_key(&self) -> Zeroizing<[u8; 32]> {
+        crypto_core::derive_key(self.0.as_bytes(), "nohack/backup-auth/v1", b"")
+    }
+
     /// 復旧公開鍵宛てに包まれた DEK を取り出す。
     pub fn unwrap_dek(&self, envelope: &Ciphertext, label: &[u8]) -> Result<Zeroizing<Vec<u8>>, RecoveryError> {
         Ok(tpke::decrypt_with_secret(&self.0, envelope, label)?)
