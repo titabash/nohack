@@ -1,0 +1,4 @@
+target/
+.DS_Store
+apps/desktop/ui/dist/
+apps/desktop/src-tauri/gen/

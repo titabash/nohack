@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "verification/poc", "apps/desktop/src-tauri", "apps/browser-extension/native-host"]
+# UI は WASM 向けに trunk でビルドするので、ワークスペースには入れない。
+exclude = ["apps/desktop/ui"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+crypto-core = { path = "crates/crypto-core" }
+threshold = { path = "crates/threshold" }
+recovery-engine = { path = "crates/recovery-engine" }
+protocol = { path = "crates/protocol" }
+policy-engine = { path = "crates/policy-engine" }
+license = { path = "crates/license" }
+hardware-security = { path = "crates/hardware-security" }
+storage = { path = "crates/storage" }
+vault-core = { path = "crates/vault-core" }
+browser-protocol = { path = "crates/browser-protocol" }
+
+curve25519-dalek = { version = "4.1", features = ["rand_core", "digest", "zeroize"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+zeroize = { version = "1", features = ["derive"] }
+thiserror = "2"
+coset = "0.3"
+ciborium = "0.2"
+serde = { version = "1", features = ["derive"] }
+hex = "0.4"
+rusqlite = { version = "0.37", features = ["bundled"] }
+argon2 = "0.5"
+serde_json = "1"
+url = "2"
+p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
+
+[profile.release]
+overflow-checks = true

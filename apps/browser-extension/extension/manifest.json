@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "NoHack (dev)",
+  "version": "0.0.0",
+  "description": "NoHack デスクトップアプリから、開いているページへ認証情報を入力します。開発版・未監査。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA16xEEBwuReQThM7r+GWm8Ku6+YRE8kLgx8ElHtHjNTUWhkNCBayTFmTwjDOgMQNpoHIfteGrlT++DQN0ZHDfNNc3v5FPjQn89nkUmBxUpvWtt7ac4Fa2SA9VJqIvo414DkR8D4WAjWezYcMRMNdGcrLOKbk36GSmWKDe7XbzAPlWPX5ti4AmGfaxv7f/wR5nDmpNSzc8tWeHAsN2HXx3LHRD9is0LvE8wE10XPXr+TDG8o4qg0ZfMYI42HKHsQUmUY1lY4N9DKNz3QmdMMWjtKKU6ilfnkQVdi1L82JODug0qqazwjtOfVm8QKo8NpvyitGAW7/qB/KW/vtTvg32oQIDAQAB",
+  "minimum_chrome_version": "111",
+  "permissions": [
+    "nativeMessaging",
+    "activeTab",
+    "scripting"
+  ],
+  "action": {
+    "default_title": "NoHack",
+    "default_popup": "popup.html"
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

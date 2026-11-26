@@ -1,0 +1,17 @@
+[package]
+name = "poc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+crypto-core.workspace = true
+threshold.workspace = true
+recovery-engine.workspace = true
+protocol.workspace = true
+policy-engine.workspace = true
+license.workspace = true
+hardware-security.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true

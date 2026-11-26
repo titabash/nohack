@@ -1,0 +1,103 @@
+:root {
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --text: #16191f;
+  --muted: #667085;
+  --line: #d9dde4;
+  --accent: #2456d6;
+  --accent-text: #ffffff;
+  --danger: #b42318;
+  --notice-bg: #e7f0ff;
+  --error-bg: #fde8e6;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171c;
+    --panel: #1e2128;
+    --text: #eceef2;
+    --muted: #98a1b3;
+    --line: #333844;
+    --accent: #6b93ff;
+    --accent-text: #0c1020;
+    --danger: #ff8a7a;
+    --notice-bg: #1d2b4a;
+    --error-bg: #46201c;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif;
+  -webkit-user-select: none;
+  user-select: none;
+}
+main { display: flex; flex-direction: column; height: 100vh; padding: 12px; gap: 8px; }
+h1 { font-size: 16px; margin: 0; }
+.hint { color: var(--muted); margin: 0; }
+.panel { display: flex; flex-direction: column; gap: 10px; flex: 1; overflow-y: auto; }
+.field { display: flex; flex-direction: column; gap: 3px; }
+.field > span, .field > label { color: var(--muted); font-size: 12px; }
+input, textarea, button { font: inherit; color: inherit; }
+input, textarea {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  width: 100%;
+  min-width: 0;
+  -webkit-user-select: text;
+  user-select: text;
+}
+textarea { resize: none; }
+input:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+button:disabled { opacity: 0.5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+button.danger { color: var(--danger); border-color: var(--danger); }
+button.link { background: none; border: none; color: var(--accent); padding: 2px; align-self: flex-start; }
+.inline { display: flex; gap: 6px; align-items: center; }
+.inline > input { flex: 1; }
+.inline > .danger { margin-left: auto; }
+.banner { margin: 0; padding: 6px 8px; border-radius: 6px; }
+.banner.error { background: var(--error-bg); }
+.banner.notice { background: var(--notice-bg); }
+.share { display: flex; flex-direction: column; gap: 2px; }
+.share > span { color: var(--muted); font-size: 12px; }
+.share > code {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font: 11px/1.4 ui-monospace, Menlo, monospace;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.check { display: flex; gap: 6px; align-items: flex-start; }
+.check > input { width: auto; margin-top: 3px; }
+.list { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; }
+.list > header { display: flex; gap: 6px; }
+.list > header > .search { flex: 1; }
+.list > ul { list-style: none; margin: 0; padding: 0; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.list li { display: flex; gap: 6px; align-items: stretch; }
+.list li.empty { color: var(--muted); padding: 16px 4px; }
+.row { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; text-align: left; }
+.row > strong, .row > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.row > span { color: var(--muted); font-size: 12px; }
+footer { color: var(--muted); font-size: 11px; text-align: center; }
+.overlay { position: fixed; inset: 0; background: var(--bg); padding: 12px; display: flex; }
+.dialog { display: flex; flex-direction: column; gap: 10px; flex: 1; }
+.dialog .origin { margin: 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
+.dialog .inline { margin-top: auto; }
+.dialog .inline > button { flex: 1; padding: 10px; }
+.content { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; }

@@ -1,0 +1,52 @@
+:root {
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --text: #16191f;
+  --muted: #667085;
+  --line: #d9dde4;
+  --accent: #2456d6;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171c;
+    --panel: #1e2128;
+    --text: #eceef2;
+    --muted: #98a1b3;
+    --line: #333844;
+    --accent: #6b93ff;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 10px;
+  width: 300px;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif;
+}
+header { display: flex; flex-direction: column; margin-bottom: 8px; }
+#origin { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+#message { margin: 0 0 8px; color: var(--muted); }
+#message:empty { display: none; }
+ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+button {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button > span { color: var(--muted); font-size: 12px; }
+button > strong, button > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+footer { margin-top: 8px; color: var(--muted); font-size: 11px; text-align: center; }
