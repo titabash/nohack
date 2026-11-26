@@ -15,7 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iroh::endpoint::{presets, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
+pub use iroh::EndpointAddr;
+use iroh::{Endpoint, PublicKey, SecretKey};
 use sync_engine::{
     decode, encode, DeviceId, HardwareKeyProvider, Network, Node, OsRng, Refusal, Request, Response, SyncError,
 };
@@ -131,17 +132,63 @@ impl<P: Provider> P2pNode<P> {
     }
 
     /// この端末から他の端末へ要求を送る手段を作る。`peers` は相手の接続先。
+    /// 非同期ランタイムの中から呼ぶこと（外から呼ぶ場合は [`Self::network_on`]）。
     pub fn network(&self, peers: impl IntoIterator<Item = EndpointAddr>) -> IrohNetwork {
+        self.network_on(tokio::runtime::Handle::current(), peers)
+    }
+
+    pub fn network_on(&self, runtime: tokio::runtime::Handle, peers: impl IntoIterator<Item = EndpointAddr>) -> IrohNetwork {
         IrohNetwork {
             endpoint: self.router.endpoint().clone(),
             peers: peers.into_iter().map(|addr| (DeviceId(*addr.id.as_bytes()), addr)).collect(),
-            runtime: tokio::runtime::Handle::current(),
+            runtime,
         }
+    }
+
+    /// ペアリングで他の端末に渡すコード。端末の識別子、鍵断片の受け取り用の公開鍵、接続先を含む。
+    /// 秘密は含まない。改ざんされても、名簿の確認コードの読み合わせで気づける。
+    pub fn pairing_code(&self) -> String {
+        let node = self.node.lock().unwrap_or_else(|e| e.into_inner());
+        let code = PairingCode { transport_key: node.member(1).transport_key, addr: encode(&self.addr()) };
+        format!("{PAIRING_PREFIX}{}", hex::encode(encode(&code)))
     }
 
     pub async fn shutdown(self) {
         let _ = self.router.shutdown().await;
     }
+}
+
+const PAIRING_PREFIX: &str = "nhp1-";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PairingCode {
+    transport_key: Vec<u8>,
+    addr: Vec<u8>,
+}
+
+/// ペアリングのコードから読み取った相手の情報。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingInfo {
+    pub device: DeviceId,
+    pub transport_key: Vec<u8>,
+    pub addr: EndpointAddr,
+}
+
+/// ペアリングのコードを読み取る。形式が違えば None。
+pub fn parse_pairing_code(text: &str) -> Option<PairingInfo> {
+    let bytes = hex::decode(text.trim().strip_prefix(PAIRING_PREFIX)?).ok()?;
+    let code: PairingCode = decode(&bytes)?;
+    let addr: EndpointAddr = decode(&code.addr)?;
+    Some(PairingInfo { device: DeviceId(*addr.id.as_bytes()), transport_key: code.transport_key, addr })
+}
+
+/// 接続先を保存・送信用のバイト列にする。
+pub fn addr_to_bytes(addr: &EndpointAddr) -> Vec<u8> {
+    encode(addr)
+}
+
+pub fn addr_from_bytes(bytes: &[u8]) -> Option<EndpointAddr> {
+    decode(bytes)
 }
 
 /// 他の端末へ要求を送る。非同期ランタイムのスレッドの外（`spawn_blocking` の中など）から使う。
@@ -309,7 +356,7 @@ mod tests {
         let id = tokio::task::spawn_blocking(move || {
             let mut me = node_a.lock().unwrap();
             run_dkg(&mut me, &roster_a, &mut net_a, 0, &mut OsRng).unwrap();
-            assert_eq!(distribute_vault_keys(&mut me, &mut net_a, &mut OsRng).unwrap().len(), 3);
+            assert_eq!(distribute_vault_keys(&mut me, &mut net_a, &mut OsRng).unwrap().0.len(), 3);
             let mut vault = SharedVault::new(Store::open(&db_a).unwrap());
             vault.unlock(&me, "test").unwrap();
             let input = vault_core::ItemInput {
@@ -319,7 +366,7 @@ mod tests {
                 password: "hunter2".into(),
                 notes: String::new(),
             };
-            vault.add(&me, &input, &mut OsRng).unwrap()
+            vault.add(&me.vault_context().unwrap(), &input, &mut OsRng).unwrap()
         })
         .await
         .unwrap();
@@ -342,9 +389,11 @@ mod tests {
             let me = node_b.lock().unwrap();
             let mut vault = SharedVault::new(Store::open(&db_b).unwrap());
             vault.unlock(&me, "test").unwrap();
-            assert_eq!(vault.pull(&me, &mut net_b, &a_id), Ok(1));
-            assert_eq!(vault.list(&me).unwrap()[0].title, "github");
-            assert_eq!(vault.reveal(&me, &mut net_b, &id, &mut OsRng).unwrap().password, "hunter2");
+            let ctx = me.vault_context().unwrap();
+            assert_eq!(vault.pull(&ctx, &mut net_b, &a_id), Ok(1));
+            assert_eq!(vault.list(&ctx).unwrap()[0].title, "github");
+            let unwrap = |r: &RecordRef, e: &[u8], share: Vec<u8>| me.unwrap(r, e, &[share], &mut OsRng);
+            assert_eq!(vault.reveal(&ctx, &mut net_b, &unwrap, &id).unwrap().password, "hunter2");
         })
         .await
         .unwrap();
@@ -353,6 +402,21 @@ mod tests {
             d.shutdown().await;
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pairing_code_round_trips() {
+        let Some(a) = device().await else { return };
+        let code = a.pairing_code();
+        let info = parse_pairing_code(&format!("  {code}\n")).unwrap();
+        assert_eq!(info.device, a.device_id());
+        assert_eq!(info.addr, a.addr());
+        assert_eq!(info.transport_key, a.node().lock().unwrap().member(1).transport_key);
+        assert_eq!(addr_from_bytes(&addr_to_bytes(&info.addr)), Some(info.addr));
+        for bad in ["", "nhp1-", "nhp1-zz", "nhp1-00", &code[5..], &code[..code.len() - 3]] {
+            assert_eq!(parse_pairing_code(bad), None, "{bad}");
+        }
+        a.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

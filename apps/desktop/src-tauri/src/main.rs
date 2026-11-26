@@ -10,15 +10,19 @@
 
 mod approval;
 mod bridge;
+mod shared;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use hardware_security::{KeyProtection, SecureEnclave};
 use rand_core::{OsRng, RngCore};
+use recovery_engine::placement::{self, Tier};
 use recovery_engine::RecoveryError;
+use vault_core::device_store::DeviceShareStore;
+use vault_core::keychain_store::KeychainShareStore;
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -49,6 +53,9 @@ struct AppState {
     approvals: approval::Approvals,
     /// 解錠の条件。通常は本人確認を求める。自動テストだけが確認画面なしにする。
     protection: KeyProtection,
+    /// 分散モード（複数の端末で共有する Vault）。使っていなければ None。
+    shared: Mutex<Option<Arc<shared::SharedMode>>>,
+    connectivity: p2p_transport::Connectivity,
 }
 
 impl AppState {
@@ -57,6 +64,23 @@ impl AppState {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.last_activity = Instant::now();
         inner
+    }
+
+    fn shared(&self) -> Option<Arc<shared::SharedMode>> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 鍵の作成まで済んだ分散 Vault。
+    fn shared_ready(&self) -> Option<Arc<shared::SharedMode>> {
+        self.shared().filter(|s| s.is_ready())
+    }
+
+    fn shared_or_err(&self) -> Result<Arc<shared::SharedMode>, String> {
+        self.shared().ok_or_else(|| "分散モードが開始されていません。".to_string())
+    }
+
+    fn shared_path(&self) -> PathBuf {
+        self.vault_path.with_file_name("shared.db")
     }
 }
 
@@ -92,6 +116,9 @@ fn message(e: VaultError) -> String {
 struct Status {
     exists: bool,
     unlocked: bool,
+    /// "none" | "standard" | "pairing" | "shared"
+    mode: &'static str,
+    pairing: Option<PairingStatus>,
     /// ブラウザ拡張への入力の確認待ち。あれば画面は確認を最優先で出す。
     approval: Option<approval::ApprovalView>,
 }
@@ -112,15 +139,107 @@ fn with_vault<T>(state: &AppState, f: impl FnOnce(&mut DeviceVault) -> Result<T,
     f(vault).map_err(message)
 }
 
+#[derive(Serialize)]
+struct PairingStatus {
+    /// 他の端末に渡す、この端末のコード。
+    code: String,
+    /// この端末が承認済みの構成（鍵の作成待ち）。
+    approved: Option<shared::ProposalView>,
+    /// 他の端末から届いて、確認を待っている構成。
+    proposal: Option<shared::ProposalView>,
+}
+
 #[tauri::command(async)]
 fn status(state: State<'_, AppState>) -> Status {
     // 状態の問い合わせは「操作」に数えない（画面が定期的に呼ぶため）。
+    if let Some(shared) = state.shared() {
+        shared.persist_if_changed();
+        let ready = shared.is_ready();
+        return Status {
+            exists: ready,
+            unlocked: ready && shared.is_unlocked(),
+            approval: state.approvals.view(),
+            mode: if ready { "shared" } else { "pairing" },
+            pairing: (!ready).then(|| PairingStatus {
+                code: shared.pairing_code(),
+                approved: shared.approved_view(),
+                proposal: shared.proposal_view(),
+            }),
+        };
+    }
     let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let exists = inner.vault.is_some() || DeviceVault::exists(&state.vault_path);
     Status {
-        exists: inner.vault.is_some() || DeviceVault::exists(&state.vault_path),
+        exists,
         unlocked: inner.vault.as_ref().is_some_and(DeviceVault::is_unlocked),
         approval: state.approvals.view(),
+        mode: if exists { "standard" } else { "none" },
+        pairing: None,
     }
+}
+
+/// 分散モードを始める（端末の鍵を作り、通信を開始する）。
+#[tauri::command(async)]
+fn shared_start(state: State<'_, AppState>) -> Result<(), String> {
+    drop(state.lock());
+    if DeviceVault::exists(&state.vault_path) {
+        return Err("この Mac には既に単独の Vault があります。分散モードへの移行はまだできません。".into());
+    }
+    let mut slot = state.shared.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(Arc::new(shared::SharedMode::start(&state.shared_path(), state.protection, state.connectivity)?));
+    }
+    Ok(())
+}
+
+/// 鍵を作る前なら、分散モードの準備を取りやめる。
+#[tauri::command(async)]
+fn shared_cancel(state: State<'_, AppState>) -> Result<(), String> {
+    let mut slot = state.shared.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|s| s.is_ready()) {
+        return Err("鍵の作成後は取りやめられません。".into());
+    }
+    *slot = None;
+    let path = state.shared_path();
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+    Ok(())
+}
+
+/// 取りまとめ役として構成を提案する。全員で読み合わせる確認コードを返す。
+#[tauri::command(async, rename_all = "snake_case")]
+fn shared_propose(state: State<'_, AppState>, codes: Vec<String>) -> Result<String, String> {
+    drop(state.lock());
+    state.shared_or_err()?.propose(&codes)
+}
+
+#[tauri::command(async)]
+fn shared_accept(state: State<'_, AppState>) -> Result<(), String> {
+    drop(state.lock());
+    state.shared_or_err()?.accept_proposal()
+}
+
+#[tauri::command(async)]
+fn shared_reject(state: State<'_, AppState>) -> Result<(), String> {
+    state.shared_or_err()?.reject_proposal();
+    Ok(())
+}
+
+/// 取りまとめ役として鍵を作る。復旧断片を返す。
+#[tauri::command(async)]
+fn shared_create(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
+    drop(state.lock());
+    let shared = state.shared_or_err()?;
+    let shares = shared.create_keys()?.into_iter().map(Zeroizing::new).collect();
+    let vault_id = shared.vault_id().ok_or("鍵の作成が完了していません。")?;
+    place_shares(&state, &vault_id, shares)
+}
+
+/// 他の端末から新しい項目を取り込む。取り込んだ件数を返す。
+#[tauri::command(async)]
+fn sync_now(state: State<'_, AppState>) -> usize {
+    state.shared_ready().map_or(0, |s| s.sync_once())
 }
 
 /// 確認画面での利用者の答え。
@@ -130,20 +249,65 @@ fn answer_approval(state: State<'_, AppState>, id: u64, allow: bool) {
     state.approvals.answer(id, allow);
 }
 
+/// 復旧断片をどこに預けたかと、利用者が控える必要がある断片。
+#[derive(Serialize)]
+struct RecoveryInfo {
+    /// 利用者が控える断片。空なら何も控えなくてよい。
+    manual: Vec<String>,
+    /// 自動で預けた先の名前。
+    stored_in: Vec<String>,
+    /// "manual" | "single_cloud" | "two_clouds"
+    tier: &'static str,
+}
+
+fn device_store(state: &AppState) -> Result<DeviceShareStore<SecureEnclave>, String> {
+    let dir = state.vault_path.parent().ok_or("データ置き場が見つかりません。")?;
+    Ok(DeviceShareStore::new(provider()?, dir))
+}
+
+/// 復旧断片を預ける。預けられなかった分だけを利用者に見せる。
+///
+/// クラウドの置き場所は、いまは iCloud キーチェーンだけ（Google は未実装）。iCloud キーチェーンは
+/// 配布用に署名したアプリでだけ使える。署名していない開発ビルドでは使えず、端末だけに預ける。
+fn place_shares(state: &AppState, vault_id: &str, shares: Vec<Zeroizing<String>>) -> Result<RecoveryInfo, String> {
+    let device = device_store(state)?;
+    let icloud = KeychainShareStore::icloud();
+    placement::clear(vault_id, &[&device, &icloud]);
+    let placed = placement::place(vault_id, shares, &device, &[&icloud]);
+    Ok(RecoveryInfo {
+        manual: placed.manual.iter().map(|s| s.to_string()).collect(),
+        stored_in: placed.stored_in,
+        tier: match placed.tier {
+            Tier::Manual => "manual",
+            Tier::SingleCloud => "single_cloud",
+            Tier::TwoClouds => "two_clouds",
+        },
+    })
+}
+
 /// 本人確認の画面に出す説明（macOS は「NoHack が〜しようとしています」の形で表示する）。
 const UNLOCK_REASON: &str = "Vault のロックを解除";
 
 #[tauri::command(async)]
-fn create_vault(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+fn create_vault(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
+    if state.shared().is_some() {
+        return Err("分散モードの準備中です。先に取りやめてください。".into());
+    }
     let mut inner = state.lock();
     let (vault, shares) =
         Vault::create(&state.vault_path, provider()?, state.protection, &mut OsRng).map_err(message)?;
+    let vault_id = vault.vault_id().to_owned();
     inner.vault = Some(vault);
-    Ok(shares.iter().map(|s| s.to_string()).collect())
+    drop(inner);
+    place_shares(&state, &vault_id, shares)
 }
 
 #[tauri::command(async)]
 fn unlock(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(shared) = state.shared_ready() {
+        drop(state.lock());
+        return shared.unlock();
+    }
     // 本人確認の画面が出ている間は状態の鍵を握らない（画面の更新や拡張への応答を止めないため）。
     let mut vault = Vault::open(&state.vault_path, provider()?).map_err(message)?;
     vault.unlock(UNLOCK_REASON).map_err(message)?;
@@ -154,6 +318,9 @@ fn unlock(state: State<'_, AppState>) -> Result<(), String> {
 fn lock_now(state: &AppState) {
     // 施錠したら、確認待ちの入力も取り消す。
     state.approvals.cancel();
+    if let Some(shared) = state.shared() {
+        shared.lock();
+    }
     let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(vault) = inner.vault.as_mut() {
         vault.lock();
@@ -166,8 +333,15 @@ fn lock(state: State<'_, AppState>) {
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-fn recover(state: State<'_, AppState>, shares: Vec<String>) -> Result<Vec<String>, String> {
-    let shares: Vec<Zeroizing<String>> = shares.into_iter().map(Zeroizing::new).collect();
+fn recover(state: State<'_, AppState>, shares: Vec<String>) -> Result<RecoveryInfo, String> {
+    if state.shared().is_some() {
+        return Err("分散モードの復旧にはまだ対応していません。".into());
+    }
+    let mut shares: Vec<Zeroizing<String>> =
+        shares.into_iter().filter(|s| !s.trim().is_empty()).map(Zeroizing::new).collect();
+    // この端末に預けてある断片があれば、それも使う（利用者が入力するのは残りだけでよい）。
+    let vault_id = DeviceVault::stored_vault_id(&state.vault_path).ok_or_else(|| message(VaultError::NoVault))?;
+    shares.extend(placement::collect(&vault_id, &[&device_store(&state)?, &KeychainShareStore::icloud()]));
     let mut inner = state.lock();
     // 復旧はファイルを開き直すので、開いている Vault を先に閉じる。
     inner.vault = None;
@@ -175,11 +349,16 @@ fn recover(state: State<'_, AppState>, shares: Vec<String>) -> Result<Vec<String
     let (vault, new_shares) =
         Vault::recover(&state.vault_path, provider()?, &refs, state.protection, &mut OsRng).map_err(message)?;
     inner.vault = Some(vault);
-    Ok(new_shares.iter().map(|s| s.to_string()).collect())
+    drop(inner);
+    place_shares(&state, &vault_id, new_shares)
 }
 
 #[tauri::command(async)]
 fn list_items(state: State<'_, AppState>) -> Result<Vec<ItemSummary>, String> {
+    if let Some(shared) = state.shared_ready() {
+        drop(state.lock());
+        return shared.list();
+    }
     with_vault(&state, |v| v.list())
 }
 
@@ -187,6 +366,20 @@ fn list_items(state: State<'_, AppState>) -> Result<Vec<ItemSummary>, String> {
 fn save_item(state: State<'_, AppState>, id: Option<String>, form: ItemForm) -> Result<(), String> {
     if form.title.trim().is_empty() {
         return Err("題名を入力してください。".into());
+    }
+    if let Some(shared) = state.shared_ready() {
+        drop(state.lock());
+        let mut input = ItemInput {
+            title: form.title.trim().to_owned(),
+            username: form.username.clone(),
+            url: form.url.trim().to_owned(),
+            password: form.password.clone(),
+            notes: form.notes.clone(),
+        };
+        if let (Some(id), true) = (&id, input.password.is_empty()) {
+            input.password = shared.reveal(id)?.0;
+        }
+        return shared.save_item(id.as_deref(), &input);
     }
     with_vault(&state, |v| {
         let mut input = ItemInput {
@@ -210,12 +403,20 @@ fn save_item(state: State<'_, AppState>, id: Option<String>, form: ItemForm) -> 
 
 #[tauri::command(async, rename_all = "snake_case")]
 fn delete_item(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    if let Some(shared) = state.shared_ready() {
+        drop(state.lock());
+        return shared.delete_item(&id);
+    }
     with_vault(&state, |v| v.delete(&id))
 }
 
 /// 利用者が表示を求めた 1 項目のパスワードとメモを画面へ渡す。
 #[tauri::command(async, rename_all = "snake_case")]
 fn reveal_item(state: State<'_, AppState>, id: String) -> Result<(String, String), String> {
+    if let Some(shared) = state.shared_ready() {
+        drop(state.lock());
+        return shared.reveal(&id);
+    }
     with_vault(&state, |v| v.reveal(&id).map(|s| (s.password.clone(), s.notes.clone())))
 }
 
@@ -228,7 +429,13 @@ fn set_clipboard(text: &str) -> Result<(), String> {
 /// パスワードをクリップボードへ書き込む。画面には渡さない。一定時間後、まだ同じ内容なら消す。
 #[tauri::command(async, rename_all = "snake_case")]
 fn copy_password<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let password = Zeroizing::new(with_vault(&state, |v| v.reveal(&id).map(|s| s.password.clone()))?);
+    let password = Zeroizing::new(match state.shared_ready() {
+        Some(shared) => {
+            drop(state.lock());
+            shared.reveal(&id)?.0
+        }
+        None => with_vault(&state, |v| v.reveal(&id).map(|s| s.password.clone()))?,
+    });
     set_clipboard(&password)?;
     let generation = state.clipboard_generation.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
@@ -309,6 +516,13 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder.invoke_handler(tauri::generate_handler![
         status,
         answer_approval,
+        shared_start,
+        shared_cancel,
+        shared_propose,
+        shared_accept,
+        shared_reject,
+        shared_create,
+        sync_now,
         create_vault,
         unlock,
         lock,
@@ -339,6 +553,12 @@ fn main() {
                 clipboard_generation: AtomicU64::new(0),
                 approvals: Default::default(),
                 protection: KeyProtection::UserVerification,
+                shared: Mutex::new(None),
+                // 既定では n0 の公開リレーを使う。同じ LAN や検証では NOHACK_P2P=direct で直接接続だけにする。
+                connectivity: match std::env::var("NOHACK_P2P").as_deref() {
+                    Ok("direct") => p2p_transport::Connectivity::DirectOnly,
+                    _ => p2p_transport::Connectivity::PublicRelays,
+                },
             };
             app.manage(state);
 
@@ -368,15 +588,32 @@ fn main() {
                 })
                 .build(app)?;
 
-            // 操作がない時間が続いたら施錠する。
+            // 保存済みの分散モードがあれば再開する。
+            {
+                let state = app.state::<AppState>();
+                if shared::SharedMode::exists(&state.shared_path()) {
+                    match shared::SharedMode::start(&state.shared_path(), state.protection, state.connectivity) {
+                        Ok(mode) => *state.shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(mode)),
+                        Err(e) => eprintln!("{e}"),
+                    }
+                }
+            }
+
+            // 定期的な処理: 操作がなければ施錠、端末の状態の保存、他の端末からの取り込み。
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                loop {
-                    std::thread::sleep(Duration::from_secs(10));
+                for tick in 0u64.. {
+                    std::thread::sleep(Duration::from_secs(2));
                     let state = handle.state::<AppState>();
                     let idle = state.inner.lock().unwrap_or_else(|e| e.into_inner()).last_activity.elapsed();
                     if idle >= AUTO_LOCK {
                         lock_now(&state);
+                    }
+                    if let Some(shared) = state.shared() {
+                        shared.persist_if_changed();
+                        if tick % 5 == 0 {
+                            shared.sync_once();
+                        }
                     }
                 }
             });
@@ -387,16 +624,25 @@ fn main() {
             let socket = app.state::<AppState>().vault_path.with_file_name("bridge.sock");
             let listening = bridge::listen(&socket, move |envelope| {
                 let state = handle.state::<AppState>();
-                let snapshot = |inner: &Inner| inner.vault.is_some() || DeviceVault::exists(&state.vault_path);
-                // 判定。認証情報はまだ取り出さない。
-                let (item, origin) = {
-                    let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    match bridge::plan(inner.vault.as_ref(), snapshot(&inner), &allowed, &envelope) {
-                        bridge::Plan::Respond(response) => return response,
-                        bridge::Plan::Confirm { item, origin } => (item, origin),
+                // 項目の出どころ（単独の Vault か分散 Vault）を選んで処理する。
+                // 分散 Vault は他の端末との通信を待つので、その間は状態の鍵を握らない。
+                let with_source = |touch: bool, f: &dyn Fn(Option<&dyn bridge::ItemSource>, bool) -> bridge::Plan| {
+                    if let Some(shared) = state.shared_ready() {
+                        if touch {
+                            drop(state.lock());
+                        }
+                        return f(Some(shared.as_ref()), true);
                     }
+                    let inner = if touch { state.lock() } else { state.inner.lock().unwrap_or_else(|e| e.into_inner()) };
+                    let exists = inner.vault.is_some() || DeviceVault::exists(&state.vault_path);
+                    f(inner.vault.as_ref().map(|v| v as &dyn bridge::ItemSource), exists)
                 };
-                // 利用者に確認する。待つ間は Vault の鍵を握らない（画面の操作を止めないため）。
+                // 判定。認証情報はまだ取り出さない。
+                let (item, origin) = match with_source(false, &|source, exists| bridge::plan(source, exists, &allowed, &envelope)) {
+                    bridge::Plan::Respond(response) => return response,
+                    bridge::Plan::Confirm { item, origin } => (item, origin),
+                };
+                // 利用者に確認する。
                 let app = handle.clone();
                 let allowed_by_user =
                     state.approvals.request(&origin, &item.title, &item.username, APPROVAL_TIMEOUT, move || show_main(&app));
@@ -404,8 +650,13 @@ fn main() {
                     return browser_protocol::Response::error(browser_protocol::ErrorCode::Denied);
                 }
                 // 許可された。状態が変わっていないか確かめ直してから渡す。
-                let inner = state.lock();
-                bridge::reveal_confirmed(inner.vault.as_ref(), snapshot(&inner), &allowed, &envelope, &item)
+                let plan = with_source(true, &|source, exists| {
+                    bridge::Plan::Respond(bridge::reveal_confirmed(source, exists, &allowed, &envelope, &item))
+                });
+                match plan {
+                    bridge::Plan::Respond(response) => response,
+                    bridge::Plan::Confirm { .. } => browser_protocol::Response::error(browser_protocol::ErrorCode::Unavailable),
+                }
             });
             if let Err(e) = listening {
                 eprintln!("browser bridge is disabled: {e}");
@@ -473,18 +724,23 @@ mod tests {
             clipboard_generation: AtomicU64::new(0),
             approvals: Default::default(),
             protection: KeyProtection::DeviceOnly,
+            shared: Mutex::new(None),
+            connectivity: p2p_transport::Connectivity::DirectOnly,
         });
         let w = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
 
         // 初回: Vault がない
         let status: Value = call(&w, "status", json!({})).unwrap();
-        assert_eq!(status, json!({ "exists": false, "unlocked": false, "approval": null }));
+        assert_eq!(status, json!({ "exists": false, "unlocked": false, "approval": null, "mode": "none", "pairing": null }));
 
         // 作成すると復旧断片が 3 個返り、解錠済みになる
-        let shares: Vec<String> = call(&w, "create_vault", json!({})).unwrap();
-        assert_eq!(shares.len(), 3);
+        // 作成すると、復旧断片 3 個のうち 1 個は端末に預けられ、控えるのは 2 個になる
+        let info: Value = call(&w, "create_vault", json!({})).unwrap();
+        assert_eq!((info["tier"].as_str(), info["stored_in"].clone()), (Some("manual"), json!(["この端末"])));
+        let shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
+        assert_eq!(shares.len(), 2);
         let status: Value = call(&w, "status", json!({})).unwrap();
-        assert_eq!(status, json!({ "exists": true, "unlocked": true, "approval": null }));
+        assert_eq!(status, json!({ "exists": true, "unlocked": true, "approval": null, "mode": "standard", "pairing": null }));
 
         // 追加 → 一覧（一覧にパスワードは含まれない）
         let form = json!({ "title": " GitHub ", "username": "tester", "url": "https://github.com", "password": "first-password", "notes": "memo" });
@@ -512,16 +768,29 @@ mod tests {
         call::<()>(&w, "unlock", json!({})).unwrap();
         assert_eq!(call::<Vec<Value>>(&w, "list_items", json!({})).unwrap().len(), 1);
 
-        // 復旧: 断片 1 個では不可、2 個で新しい鍵に切り替わる
+        // 復旧（この端末に預けた断片が残っている場合）: 控えた断片 1 個を入れるだけでよい
         call::<()>(&w, "lock", json!({})).unwrap();
-        let one = call::<Vec<String>>(&w, "recover", json!({ "shares": [shares[0], shares[0]] }));
-        assert!(one.unwrap_err().contains("足りません"));
-        let typo = call::<Vec<String>>(&w, "recover", json!({ "shares": ["nhr1-1-zz", shares[1]] }));
+        let typo = call::<Value>(&w, "recover", json!({ "shares": ["nhr1-1-zz"] }));
         assert!(typo.unwrap_err().contains("形式"));
-        let new_shares: Vec<String> =
-            call(&w, "recover", json!({ "shares": [shares[0], shares[2]] })).unwrap();
-        assert_eq!(new_shares.len(), 3);
-        assert_ne!(new_shares, shares);
+        let info: Value = call(&w, "recover", json!({ "shares": [shares[0]] })).unwrap();
+        let new_shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
+        assert_eq!(new_shares.len(), 2);
+        assert!(new_shares.iter().all(|s| !shares.contains(s)), "古い断片は作り直される");
+        let (password, _): (String, String) = call(&w, "reveal_item", json!({ "id": id })).unwrap();
+        assert_eq!(password, "first-password");
+
+        // 復旧（端末を失って預けた断片がない場合）: 控えた断片が 2 個要る。古い断片は使えない。
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("recovery-") {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        call::<()>(&w, "lock", json!({})).unwrap();
+        let one = call::<Value>(&w, "recover", json!({ "shares": [new_shares[0]] }));
+        assert!(one.unwrap_err().contains("足りません"));
+        assert!(call::<Value>(&w, "recover", json!({ "shares": [shares[0], shares[1]] })).is_err());
+        let info: Value = call(&w, "recover", json!({ "shares": [new_shares[0], new_shares[1]] })).unwrap();
+        assert_eq!(info["manual"].as_array().unwrap().len(), 2);
         let (password, _): (String, String) = call(&w, "reveal_item", json!({ "id": id })).unwrap();
         assert_eq!(password, "first-password");
         call::<()>(&w, "lock", json!({})).unwrap();
@@ -560,5 +829,119 @@ mod tests {
         assert_ne!(generated, other);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// テスト用のアプリを 1 台起動する。`dir` がその端末のデータ置き場。
+    fn device(dir: &std::path::Path) -> (tauri::App<MockRuntime>, WebviewWindow<MockRuntime>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let app = with_commands(mock_builder()).build(mock_context(noop_assets())).unwrap();
+        let state = AppState {
+            vault_path: dir.join("vault.db"),
+            inner: Mutex::new(Inner { vault: None, last_activity: Instant::now() }),
+            clipboard_generation: AtomicU64::new(0),
+            approvals: Default::default(),
+            protection: KeyProtection::DeviceOnly,
+            shared: Mutex::new(None),
+            connectivity: p2p_transport::Connectivity::DirectOnly,
+        };
+        // 実際の起動時と同じく、保存済みの分散モードがあれば再開する。
+        if shared::SharedMode::exists(&state.shared_path()) {
+            let mode = shared::SharedMode::start(&state.shared_path(), state.protection, state.connectivity).unwrap();
+            *state.shared.lock().unwrap() = Some(Arc::new(mode));
+        }
+        app.manage(state);
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        (app, window)
+    }
+
+    #[test]
+    fn three_devices_pair_sync_and_read_through_the_ui_commands() {
+        if SecureEnclave::new().is_err() {
+            eprintln!("Secure Enclave is not available here; skipping");
+            return;
+        }
+        let root = std::path::PathBuf::from(format!("/tmp/nh-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (_app_a, a) = device(&root.join("a"));
+        let (app_b, b) = device(&root.join("b"));
+        let (_app_c, c) = device(&root.join("c"));
+        let status = |w: &WebviewWindow<MockRuntime>| call::<Value>(w, "status", json!({})).unwrap();
+        let code = |w: &WebviewWindow<MockRuntime>| {
+            call::<()>(w, "shared_start", json!({})).unwrap();
+            status(w)["pairing"]["code"].as_str().unwrap().to_owned()
+        };
+
+        // 各端末で分散モードを始め、端末コードを得る
+        let (_code_a, code_b, code_c) = (code(&a), code(&b), code(&c));
+        assert_eq!(status(&a)["mode"], "pairing");
+        // 準備中は、単独の Vault を作れない
+        assert!(call::<Value>(&a, "create_vault", json!({})).is_err());
+        assert!(call::<String>(&a, "shared_propose", json!({ "codes": ["nhp1-zz"] })).unwrap_err().contains("形式"));
+
+        // a が構成を提案する。b と c には確認待ちとして届く。
+        let fingerprint: String = call(&a, "shared_propose", json!({ "codes": [code_b, code_c] })).unwrap();
+        assert_eq!(status(&a)["pairing"]["approved"]["fingerprint"], fingerprint);
+        for w in [&b, &c] {
+            let proposal = status(w)["pairing"]["proposal"].clone();
+            assert_eq!(proposal["fingerprint"], fingerprint, "全員の端末で確認コードが一致する");
+            assert_eq!(proposal["devices"], 3);
+        }
+
+        // 全員が承認するまで、鍵は作れない
+        call::<()>(&b, "shared_accept", json!({})).unwrap();
+        assert!(call::<Value>(&a, "shared_create", json!({})).unwrap_err().contains("承認していません"));
+        call::<()>(&c, "shared_accept", json!({})).unwrap();
+        // 鍵の作成を始められるのは、構成を作った端末だけ
+        assert_eq!(status(&a)["pairing"]["approved"]["can_create"], true);
+        assert_eq!(status(&b)["pairing"]["approved"]["can_create"], false);
+        let info: Value = call(&a, "shared_create", json!({})).unwrap();
+        let shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
+        assert_eq!(shares.len(), 2);
+        for w in [&a, &b, &c] {
+            assert_eq!(status(w)["mode"], "shared");
+        }
+        assert_eq!(status(&a)["unlocked"], true);
+        assert_eq!(status(&b)["unlocked"], false);
+
+        // a で項目を追加し、b が取り込んで一覧に出す
+        let form = json!({ "title": "GitHub", "username": "tester", "url": "https://github.com", "password": "hunter2", "notes": "memo" });
+        call::<()>(&a, "save_item", json!({ "id": null, "form": form })).unwrap();
+        assert_eq!(call::<Vec<Value>>(&b, "list_items", json!({})).unwrap_err(), "locked");
+        call::<()>(&b, "unlock", json!({})).unwrap();
+        assert_eq!(call::<usize>(&b, "sync_now", json!({})).unwrap(), 1);
+        let items: Vec<Value> = call(&b, "list_items", json!({})).unwrap();
+        assert_eq!(items[0]["title"], "GitHub");
+        let id = items[0]["id"].as_str().unwrap().to_owned();
+
+        // b でパスワードを開く（他の端末の協力で復号される）
+        let (password, notes): (String, String) = call(&b, "reveal_item", json!({ "id": id })).unwrap();
+        assert_eq!((password.as_str(), notes.as_str()), ("hunter2", "memo"));
+
+        // b で編集（パスワード欄は空 = 既存のものを保つ）→ a に伝わる
+        let edit = json!({ "title": "GitHub", "username": "tester2", "url": "https://github.com", "password": "", "notes": "memo2" });
+        call::<()>(&b, "save_item", json!({ "id": id, "form": edit })).unwrap();
+        assert_eq!(call::<usize>(&a, "sync_now", json!({})).unwrap(), 1);
+        let items: Vec<Value> = call(&a, "list_items", json!({})).unwrap();
+        assert_eq!(items[0]["username"], "tester2");
+        let (password, notes): (String, String) = call(&a, "reveal_item", json!({ "id": id })).unwrap();
+        assert_eq!((password.as_str(), notes.as_str()), ("hunter2", "memo2"));
+
+        // 施錠すると読めない
+        call::<()>(&b, "lock", json!({})).unwrap();
+        assert_eq!(call::<(String, String)>(&b, "reveal_item", json!({ "id": id })).unwrap_err(), "locked");
+
+        // b を終了して起動し直しても、同じ端末として続きから使える
+        drop(b);
+        drop(app_b);
+        let (_app_b, b) = device(&root.join("b"));
+        assert_eq!(status(&b), json!({ "exists": true, "unlocked": false, "approval": null, "mode": "shared", "pairing": null }));
+        call::<()>(&b, "unlock", json!({})).unwrap();
+        let (password, _): (String, String) = call(&b, "reveal_item", json!({ "id": id })).unwrap();
+        assert_eq!(password, "hunter2");
+
+        // 鍵の作成後は取りやめられない。単独の Vault への復旧操作も受け付けない。
+        assert!(call::<()>(&b, "shared_cancel", json!({})).is_err());
+        assert!(call::<Value>(&b, "recover", json!({ "shares": [shares[0], shares[1]] })).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

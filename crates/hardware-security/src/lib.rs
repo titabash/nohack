@@ -19,6 +19,8 @@ use zeroize::Zeroizing;
 pub mod sealing;
 
 #[cfg(target_os = "macos")]
+pub mod keychain;
+#[cfg(target_os = "macos")]
 mod secure_enclave;
 #[cfg(target_os = "macos")]
 pub use secure_enclave::SecureEnclave;

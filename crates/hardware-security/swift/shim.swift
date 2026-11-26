@@ -105,3 +105,71 @@ public func nhSeKeyAgreement(_ reason: UnsafePointer<CChar>?, _ blob: UnsafePoin
         return status(error)
     }
 }
+
+// ---------------------------------------------------------------------------
+// キーチェーン（データ保護キーチェーン）への小さな値の保存。
+//
+// ログインキーチェーンは使わない。データ保護キーチェーンは、署名とプロビジョニング
+// プロファイルで権限を与えられたアプリだけが使え、確認ダイアログを出さない。
+// synchronizable = 1 のとき、利用者の iCloud キーチェーンで端末間に同期される
+// （iCloud キーチェーンは端末間で暗号化され、Apple にも中身は見えない）。
+//
+// 戻り値: 0 = 成功、1 = 見つからない、-4 = 権限がない（署名されていない）、-1 = その他の失敗、-2 = 引数が不正。
+
+private func kcQuery(_ service: UnsafePointer<CChar>?, _ account: UnsafePointer<CChar>?, _ synchronizable: Int32) -> [CFString: Any]? {
+    guard let service, let account else { return nil }
+    return [
+        kSecClass: kSecClassGenericPassword,
+        kSecAttrService: String(cString: service),
+        kSecAttrAccount: String(cString: account),
+        kSecUseDataProtectionKeychain: true,
+        kSecAttrSynchronizable: synchronizable == 1,
+    ]
+}
+
+private func kcStatus(_ status: OSStatus) -> Int32 {
+    switch status {
+    case errSecSuccess: return 0
+    case errSecItemNotFound: return 1
+    case errSecMissingEntitlement: return -4
+    default: return -1
+    }
+}
+
+@_cdecl("nh_kc_put")
+public func nhKcPut(_ service: UnsafePointer<CChar>?, _ account: UnsafePointer<CChar>?, _ synchronizable: Int32, _ data: UnsafePointer<UInt8>?, _ len: Int) -> Int32 {
+    guard var query = kcQuery(service, account, synchronizable), let value = input(data, len) else { return -2 }
+    let deleted = SecItemDelete(query as CFDictionary)
+    if deleted == errSecMissingEntitlement { return -4 }
+    query[kSecValueData] = value
+    // 端末の再起動後、一度ロックを解除すれば読める。同期する項目に「この端末のみ」は指定できない。
+    query[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
+    return kcStatus(SecItemAdd(query as CFDictionary, nil))
+}
+
+@_cdecl("nh_kc_get")
+public func nhKcGet(_ service: UnsafePointer<CChar>?, _ account: UnsafePointer<CChar>?, _ synchronizable: Int32, _ out: UnsafeMutablePointer<UInt8>?, _ cap: Int, _ outLen: UnsafeMutablePointer<Int>?) -> Int32 {
+    guard var query = kcQuery(service, account, synchronizable) else { return -2 }
+    query[kSecReturnData] = true
+    query[kSecMatchLimit] = kSecMatchLimitOne
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    guard status == errSecSuccess, let data = item as? Data else { return kcStatus(status == errSecSuccess ? errSecItemNotFound : status) }
+    return emit(data, out, cap, outLen)
+}
+
+@_cdecl("nh_kc_delete")
+public func nhKcDelete(_ service: UnsafePointer<CChar>?, _ account: UnsafePointer<CChar>?, _ synchronizable: Int32) -> Int32 {
+    guard let query = kcQuery(service, account, synchronizable) else { return -2 }
+    let status = SecItemDelete(query as CFDictionary)
+    return status == errSecItemNotFound ? 0 : kcStatus(status)
+}
+
+/// この実行ファイルの署名に、キーチェーンを使う権限（keychain-access-groups）が入っているか。
+/// 何も読み書きせずに確かめる。1 = ある、0 = ない。
+@_cdecl("nh_kc_entitled")
+public func nhKcEntitled() -> Int32 {
+    guard let task = SecTaskCreateFromSelf(nil) else { return 0 }
+    let value = SecTaskCopyValueForEntitlement(task, "keychain-access-groups" as CFString, nil)
+    return (value as? [String])?.isEmpty == false ? 1 : 0
+}

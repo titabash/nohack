@@ -24,6 +24,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod device_store;
+#[cfg(target_os = "macos")]
+pub mod keychain_store;
+
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -368,6 +372,17 @@ impl<P: HardwareKeyProvider> Vault<P> {
         let store = Store::open(path)?;
         let header = Header::load(&store)?.ok_or(VaultError::NoVault)?;
         Ok(Self { store, provider, header, unlocked: None })
+    }
+
+    /// Vault の識別子。復旧断片の置き場所で、どの Vault のものかを区別するのに使う。
+    pub fn vault_id(&self) -> &str {
+        &self.header.vault_id
+    }
+
+    /// 施錠したままでも読める、保存済みの Vault の識別子。
+    pub fn stored_vault_id(path: &Path) -> Option<String> {
+        let store = Store::open(path).ok()?;
+        Header::load(&store).ok().flatten().map(|h| h.vault_id)
     }
 
     pub fn is_unlocked(&self) -> bool {

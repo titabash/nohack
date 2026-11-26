@@ -32,9 +32,38 @@ struct NoArgs {}
 
 #[derive(Deserialize)]
 struct Status {
-    exists: bool,
     unlocked: bool,
     approval: Option<Approval>,
+    /// "none" | "standard" | "pairing" | "shared"
+    mode: String,
+    pairing: Option<Pairing>,
+}
+
+/// 複数端末の構成を組んでいる途中の状態。
+#[derive(Clone, PartialEq, Deserialize)]
+struct Pairing {
+    /// 他の端末に渡す、この端末のコード。
+    code: String,
+    /// この端末が承認済みの構成（鍵の作成待ち）。
+    approved: Option<Roster>,
+    /// 他の端末から届いて、確認を待っている構成。
+    proposal: Option<Roster>,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+struct Roster {
+    fingerprint: String,
+    devices: usize,
+    threshold: u16,
+    /// この端末が構成を作った（鍵の作成を始める役）か。
+    can_create: bool,
+}
+
+/// 復旧断片をどこに預けたかと、利用者が控える必要がある断片。
+#[derive(Clone, PartialEq, Deserialize)]
+struct RecoveryInfo {
+    manual: Vec<String>,
+    stored_in: Vec<String>,
 }
 
 /// ブラウザ拡張への入力の確認待ち。
@@ -58,8 +87,10 @@ struct Item {
 enum Screen {
     Loading,
     Setup,
+    /// 複数端末の構成を組む。
+    Pairing,
     /// 復旧断片の表示。控えたことを確かめるまで先へ進めない。
-    Shares(Vec<String>),
+    Shares(RecoveryInfo),
     Locked,
     Recover,
     List,
@@ -73,6 +104,9 @@ struct Ctx {
     notice: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
     approval: RwSignal<Option<Approval>>,
+    pairing: RwSignal<Option<Pairing>>,
+    /// 複数端末で共有する Vault を使っているか。
+    shared: RwSignal<bool>,
 }
 
 impl Ctx {
@@ -80,6 +114,19 @@ impl Ctx {
         self.error.set(None);
         self.notice.set(None);
         self.screen.set(screen);
+    }
+
+    /// 復旧断片の画面へ進む。控えるものがなければ、そのまま一覧へ進む。
+    fn show_recovery(self, info: RecoveryInfo) {
+        if info.manual.is_empty() {
+            self.go(Screen::List);
+            let places = info.stored_in.join("、");
+            self.notice.set(Some(format!(
+                "復旧の準備ができました（保存先: {places}）。控えるものはありません。iCloud キーチェーンが有効になっていることを、システム設定で確かめてください。"
+            )));
+        } else {
+            self.go(Screen::Shares(info));
+        }
     }
 
     /// 失敗を表示する。施錠されていたなら解錠画面へ戻す。
@@ -139,32 +186,156 @@ fn Field(
 #[component]
 fn Setup() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
-    let create = move |_| ctx.run("create_vault", NoArgs {}, move |shares: Vec<String>| ctx.go(Screen::Shares(shares)));
+    let create = move |_| ctx.run("create_vault", NoArgs {}, move |info: RecoveryInfo| ctx.show_recovery(info));
+    let share = move |_| ctx.run("shared_start", NoArgs {}, move |_: ()| ctx.go(Screen::Pairing));
     view! {
         <div class="panel">
             <h1>"Vault を作成"</h1>
             <p class="hint">
-                "この Mac の Secure Enclave に鍵を作ります。ロック解除は Touch ID、使えないときは Mac のログインパスワードで行います。アプリ専用のパスワードはありません。"
+                "ロック解除は Touch ID、使えないときは Mac のログインパスワードで行います。アプリ専用のパスワードはありません。運営元は復元できません。"
             </p>
-            <p class="hint">
-                "この Mac を失ったときは、次の画面で表示する復旧断片で復旧します。運営元は復元できません。"
-            </p>
-            <button class="primary" disabled=move || ctx.busy.get() on:click=create>"作成"</button>
+            <div class="choice">
+                <strong>"複数の端末で使う"</strong>
+                <span>
+                    "鍵を端末に分けて持ちます。パスワードを開くには、もう 1 台の端末の協力が必要です。1 台を乗っ取られても、パスワードをまとめて奪われません。"
+                </span>
+                <button class="primary" disabled=move || ctx.busy.get() on:click=share>"複数の端末で始める"</button>
+            </div>
+            <div class="choice">
+                <strong>"この Mac だけで使う"</strong>
+                <span>"この Mac の Secure Enclave だけで守ります。解錠中にこの Mac を乗っ取られると、全項目を読まれます。"</span>
+                <button disabled=move || ctx.busy.get() on:click=create>"この Mac だけで始める"</button>
+            </div>
+        </div>
+    }
+}
+
+/// 複数端末の構成を組む。端末コードを交換し、全員で同じ確認コードを確かめてから鍵を作る。
+#[component]
+fn PairingScreen() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let codes = RwSignal::new(String::new());
+    let pairing = move || ctx.pairing.get();
+    let copy = move |_| {
+        #[derive(Serialize)]
+        struct Args {
+            text: String,
+        }
+        let Some(p) = ctx.pairing.get_untracked() else { return };
+        ctx.run("copy_text", Args { text: p.code }, move |_: ()| {
+            ctx.notice.set(Some("この端末のコードをコピーしました。他の端末の NoHack に貼り付けてください。".into()))
+        });
+    };
+    let propose = move |_| {
+        #[derive(Serialize)]
+        struct Args {
+            codes: Vec<String>,
+        }
+        let list: Vec<String> =
+            codes.get_untracked().split_whitespace().map(str::to_owned).filter(|c| !c.is_empty()).collect();
+        ctx.run("shared_propose", Args { codes: list }, move |_: String| {
+            ctx.notice.set(Some("他の端末に構成を送りました。各端末で確認コードを確かめて「承認」を押してください。".into()))
+        });
+    };
+    let accept = move |_| ctx.run("shared_accept", NoArgs {}, move |_: ()| ctx.notice.set(None));
+    let reject = move |_| ctx.run("shared_reject", NoArgs {}, move |_: ()| ctx.notice.set(None));
+    let create = move |_| ctx.run("shared_create", NoArgs {}, move |info: RecoveryInfo| ctx.show_recovery(info));
+    let cancel = move |_| ctx.run("shared_cancel", NoArgs {}, move |_: ()| ctx.go(Screen::Setup));
+
+    let roster = |title: &'static str, r: Roster| {
+        view! {
+            <div class="share">
+                <span>{title}</span>
+                <code class="fingerprint">{r.fingerprint}</code>
+                <span>{format!("端末 {} 台 / パスワードを開くのに必要な端末 {} 台", r.devices, r.threshold)}</span>
+            </div>
+        }
+    };
+
+    view! {
+        <div class="panel">
+            <h1>"端末をつなぐ"</h1>
+            {move || match pairing() {
+                None => view! { <p class="hint">"準備しています…"</p> }.into_any(),
+                // 他の端末から構成が届いている: 確認コードを確かめて承認する
+                Some(Pairing { proposal: Some(r), .. }) => view! {
+                    <p class="hint">
+                        "他の端末から構成が届きました。下の確認コードが、全員の端末で同じであることを確かめてください。違っていたら拒否してください。"
+                    </p>
+                    {roster("確認コード", r)}
+                    <div class="inline">
+                        <button disabled=move || ctx.busy.get() on:click=reject>"拒否"</button>
+                        <button class="primary" disabled=move || ctx.busy.get() on:click=accept>"承認"</button>
+                    </div>
+                }
+                .into_any(),
+                // この端末は承認済み: 取りまとめ役なら鍵を作る。そうでなければ待つ。
+                Some(Pairing { approved: Some(r), .. }) => {
+                    let r_can_create = r.can_create;
+                    view! {
+                    <p class="hint">
+                        "この端末は承認済みです。全員の端末で同じ確認コードが表示され、承認されたことを確かめてください。"
+                    </p>
+                    {roster("確認コード", r)}
+                    <Show
+                        when=move || r_can_create
+                        fallback=|| view! { <p class="hint">"構成を作った端末で鍵が作成されるのを待っています…"</p> }
+                    >
+                        <button class="primary" disabled=move || ctx.busy.get() on:click=create>
+                            {move || if ctx.busy.get() { "鍵を作成しています…" } else { "鍵を作成" }}
+                        </button>
+                    </Show>
+                }
+                .into_any()
+                }
+                // まだ何も決まっていない: コードを交換する
+                Some(p) => view! {
+                    <p class="hint">
+                        "1. 各端末でこの画面を開き、それぞれのコードをコピーします。2. どれか 1 台に、他の端末のコードを貼り付けて構成を作ります。"
+                    </p>
+                    <div class="share">
+                        <span>"この端末のコード"</span>
+                        <code class="code">{p.code}</code>
+                    </div>
+                    <button disabled=move || ctx.busy.get() on:click=copy>"この端末のコードをコピー"</button>
+                    <label class="field">
+                        <span>"他の端末のコード（1 行に 1 つ）"</span>
+                        <textarea
+                            rows="3"
+                            placeholder="nhp1-…"
+                            spellcheck="false"
+                            prop:value=move || codes.get()
+                            on:input:target=move |ev| codes.set(ev.target().value())
+                        ></textarea>
+                    </label>
+                    <button class="primary" disabled=move || ctx.busy.get() on:click=propose>"この構成を他の端末に送る"</button>
+                }
+                .into_any(),
+            }}
+            <button class="link" type="button" on:click=cancel>"取りやめる"</button>
         </div>
     }
 }
 
 #[component]
-fn Shares(shares: Vec<String>) -> impl IntoView {
+fn Shares(info: RecoveryInfo) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let confirmed = RwSignal::new(false);
+    let count = info.manual.len();
+    let stored = info.stored_in.join("、");
     view! {
         <div class="panel">
             <h1>"復旧断片を控えてください"</h1>
             <p class="hint">
-                "3 個のうち 2 個があれば、この Mac を失っても Vault を復旧できます。1 個ずつ別の場所に保管してください。この画面を閉じると二度と表示できません。"
+                {if stored.is_empty() {
+                    format!("下の {count} 個を控えてください。")
+                } else {
+                    format!("復旧断片の 1 個は「{stored}」に保存しました。残りの {count} 個を控えてください。")
+                }}
+                "端末を失ったときは、ここに出ている断片で復旧します。別々の場所に保管してください。この画面を閉じると二度と表示できません。"
             </p>
-            {shares
+            {info
+                .manual
                 .into_iter()
                 .enumerate()
                 .map(|(i, share)| {
@@ -178,7 +349,7 @@ fn Shares(shares: Vec<String>) -> impl IntoView {
                 .collect_view()}
             <label class="check">
                 <input type="checkbox" on:change:target=move |ev| confirmed.set(ev.target().checked()) />
-                <span>"3 個とも控えて、別々の場所に保管します"</span>
+                <span>"全て控えて、別々の場所に保管します"</span>
             </label>
             <button class="primary" disabled=move || !confirmed.get() on:click=move |_| ctx.go(Screen::List)>
                 "続ける"
@@ -198,9 +369,11 @@ fn Locked() -> impl IntoView {
             <button class="primary" disabled=move || ctx.busy.get() on:click=unlock>
                 {move || if ctx.busy.get() { "本人確認を待っています…" } else { "ロック解除" }}
             </button>
-            <button class="link" type="button" on:click=move |_| ctx.go(Screen::Recover)>
-                "復旧断片で復旧する"
-            </button>
+            <Show when=move || !ctx.shared.get()>
+                <button class="link" type="button" on:click=move |_| ctx.go(Screen::Recover)>
+                    "復旧断片で復旧する"
+                </button>
+            </Show>
         </div>
     }
 }
@@ -217,16 +390,16 @@ fn Recover() -> impl IntoView {
             shares: Vec<String>,
         }
         let args = Args { shares: vec![first.get_untracked(), second.get_untracked()] };
-        ctx.run("recover", args, move |shares: Vec<String>| ctx.go(Screen::Shares(shares)));
+        ctx.run("recover", args, move |info: RecoveryInfo| ctx.show_recovery(info));
     };
     view! {
         <form class="panel" on:submit=submit>
             <h1>"復旧"</h1>
             <p class="hint">
-                "復旧断片 2 個で Vault を開き直し、この Mac の新しい鍵に結び付けます。完了すると古い断片は使えなくなり、新しい断片が発行されます。"
+                "復旧断片で Vault を開き直し、この Mac の新しい鍵に結び付けます。完了すると古い断片は使えなくなり、新しい断片が発行されます。"
             </p>
             <Field label="復旧断片（1 個目）" value=first placeholder="nhr1-…" />
-            <Field label="復旧断片（2 個目）" value=second placeholder="nhr1-…" />
+            <Field label="復旧断片（2 個目。この Mac に保存した断片が残っていれば不要）" value=second placeholder="nhr1-…" />
             <button class="primary" type="submit" disabled=move || ctx.busy.get()>"復旧する"</button>
             <button class="link" type="button" on:click=move |_| ctx.go(Screen::Locked)>"戻る"</button>
         </form>
@@ -479,6 +652,8 @@ fn App() -> impl IntoView {
         notice: RwSignal::new(None),
         busy: RwSignal::new(false),
         approval: RwSignal::new(None),
+        pairing: RwSignal::new(None),
+        shared: RwSignal::new(false),
     };
     provide_context(ctx);
 
@@ -490,13 +665,22 @@ fn App() -> impl IntoView {
                     if ctx.approval.get_untracked() != status.approval {
                         ctx.approval.set(status.approval);
                     }
-                    match ctx.screen.get_untracked() {
-                        Screen::Loading => ctx.go(match (status.exists, status.unlocked) {
-                            (false, _) => Screen::Setup,
-                            (true, false) => Screen::Locked,
-                            (true, true) => Screen::List,
-                        }),
-                        Screen::List | Screen::Edit(_) if !status.unlocked => ctx.go(Screen::Locked),
+                    if ctx.pairing.get_untracked() != status.pairing {
+                        ctx.pairing.set(status.pairing);
+                    }
+                    ctx.shared.set(status.mode == "shared");
+                    let home = || match (status.mode.as_str(), status.unlocked) {
+                        ("none", _) => Screen::Setup,
+                        ("pairing", _) => Screen::Pairing,
+                        (_, false) => Screen::Locked,
+                        (_, true) => Screen::List,
+                    };
+                    match (ctx.screen.get_untracked(), status.mode.as_str()) {
+                        (Screen::Loading, _) => ctx.go(home()),
+                        // 他の端末で鍵が作られたら、待っていた端末も先へ進む。
+                        (Screen::Pairing, "shared") | (Screen::Pairing, "none") => ctx.go(home()),
+                        (Screen::Setup, "pairing") => ctx.go(Screen::Pairing),
+                        (Screen::List | Screen::Edit(_), _) if !status.unlocked => ctx.go(Screen::Locked),
                         _ => {}
                     }
                 }
@@ -520,7 +704,8 @@ fn App() -> impl IntoView {
             {move || match ctx.screen.get() {
                 Screen::Loading => view! { <p class="hint">"読み込み中…"</p> }.into_any(),
                 Screen::Setup => view! { <Setup /> }.into_any(),
-                Screen::Shares(shares) => view! { <Shares shares /> }.into_any(),
+                Screen::Pairing => view! { <PairingScreen /> }.into_any(),
+                Screen::Shares(info) => view! { <Shares info /> }.into_any(),
                 Screen::Locked => view! { <Locked /> }.into_any(),
                 Screen::Recover => view! { <Recover /> }.into_any(),
                 Screen::List => view! { <List /> }.into_any(),

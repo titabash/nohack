@@ -22,7 +22,30 @@ use browser_protocol::{
     read_line_message, web_origin, write_line_message, Envelope, ErrorCode, FrameError, MatchedItem, Request, Response,
 };
 use hardware_security::HardwareKeyProvider;
-use vault_core::{ItemSummary, Vault, VaultError};
+use vault_core::{ItemSummary, Vault};
+
+/// 拡張に項目を出す元。単独の Vault と分散 Vault のどちらでもよい。
+pub trait ItemSource {
+    fn is_unlocked(&self) -> bool;
+    /// 一覧。開けなければ None。
+    fn list(&self) -> Option<Vec<ItemSummary>>;
+    /// 1 項目のパスワード。開けなければ None。
+    fn password(&self, id: &str) -> Option<String>;
+}
+
+impl<P: HardwareKeyProvider> ItemSource for Vault<P> {
+    fn is_unlocked(&self) -> bool {
+        Vault::is_unlocked(self)
+    }
+
+    fn list(&self) -> Option<Vec<ItemSummary>> {
+        Vault::list(self).ok()
+    }
+
+    fn password(&self, id: &str) -> Option<String> {
+        self.reveal(id).ok().map(|s| s.password.clone())
+    }
+}
 
 /// 要求をどう扱うかの判定結果。
 pub enum Plan {
@@ -33,8 +56,8 @@ pub enum Plan {
 }
 
 /// 1 つの要求を判定する。認証情報はここでは取り出さない。`vault` は開いていなければ None。
-pub fn plan<P: HardwareKeyProvider>(
-    vault: Option<&Vault<P>>,
+pub fn plan(
+    vault: Option<&dyn ItemSource>,
     vault_exists: bool,
     allowed_callers: &[String],
     envelope: &Envelope,
@@ -57,9 +80,8 @@ pub fn plan<P: HardwareKeyProvider>(
         return error(if vault_exists { ErrorCode::Locked } else { ErrorCode::NoVault });
     };
     let matching: Vec<ItemSummary> = match vault.list() {
-        Ok(items) => items.into_iter().filter(|i| web_origin(&i.url).as_deref() == Some(origin.as_str())).collect(),
-        Err(VaultError::Locked) => return error(ErrorCode::Locked),
-        Err(_) => return error(ErrorCode::Unavailable),
+        Some(items) => items.into_iter().filter(|i| web_origin(&i.url).as_deref() == Some(origin.as_str())).collect(),
+        None => return error(ErrorCode::Unavailable),
     };
     let Some(id) = id else {
         let items = matching
@@ -79,8 +101,8 @@ pub fn plan<P: HardwareKeyProvider>(
 ///
 /// 確認を待つ間に状態が変わっているかもしれないので、もう一度判定からやり直す。
 /// 施錠された、項目が消えた、項目の内容（題名・ユーザー名・URL）が変わった場合は渡さない。
-pub fn reveal_confirmed<P: HardwareKeyProvider>(
-    vault: Option<&Vault<P>>,
+pub fn reveal_confirmed(
+    vault: Option<&dyn ItemSource>,
     vault_exists: bool,
     allowed_callers: &[String],
     envelope: &Envelope,
@@ -91,9 +113,9 @@ pub fn reveal_confirmed<P: HardwareKeyProvider>(
         Plan::Confirm { item, .. } => {
             let unchanged = (&item.id, &item.title, &item.username, &item.url)
                 == (&confirmed.id, &confirmed.title, &confirmed.username, &confirmed.url);
-            match vault.filter(|_| unchanged).map(|v| v.reveal(&item.id)) {
-                Some(Ok(secret)) => Response::Credentials { username: item.username, password: secret.password.clone() },
-                _ => Response::error(ErrorCode::NotFound),
+            match vault.filter(|_| unchanged).and_then(|v| v.password(&item.id)) {
+                Some(password) => Response::Credentials { username: item.username, password },
+                None => Response::error(ErrorCode::NotFound),
             }
         }
     }
@@ -194,6 +216,7 @@ mod tests {
         allowed_callers: &[String],
         envelope: &Envelope,
     ) -> Response {
+        let vault = vault.map(|v| v as &dyn ItemSource);
         match plan(vault, vault_exists, allowed_callers, envelope) {
             Plan::Respond(response) => response,
             Plan::Confirm { item, .. } => reveal_confirmed(vault, vault_exists, allowed_callers, envelope, &item),

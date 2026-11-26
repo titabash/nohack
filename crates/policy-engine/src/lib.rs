@@ -27,6 +27,9 @@ pub enum Denial {
     CumulativeLimit,
 }
 
+/// `Grant::records` にこの値を入れると、全ての項目を対象にする（回数と累積の上限は効く）。
+pub const ALL_RECORDS: &str = "*";
+
 /// 要求者 1 人に対する許可。
 #[derive(Clone, Debug)]
 pub struct Grant {
@@ -77,7 +80,7 @@ impl PeerAuthorizer {
         if now >= grant.expires_at {
             return Err(Denial::Expired);
         }
-        if !grant.records.contains(record_id) {
+        if !(grant.records.contains(ALL_RECORDS) || grant.records.contains(record_id)) {
             return Err(Denial::RecordNotGranted);
         }
         let usage = self.usage.entry(requester.to_owned()).or_default();
@@ -120,6 +123,15 @@ mod tests {
         assert_eq!(auth.authorize("laptop", "rec-2", 0), Err(Denial::RecordNotGranted));
         assert_eq!(auth.authorize("agent", "rec-1", 0), Err(Denial::UnknownRequester));
         assert_eq!(auth.authorize("laptop", "rec-1", 0), Ok(()));
+    }
+
+    #[test]
+    fn wildcard_covers_every_record_but_keeps_the_limits() {
+        let mut auth = PeerAuthorizer::new();
+        auth.set_grant("laptop", grant(&[ALL_RECORDS]));
+        assert_eq!(auth.authorize("laptop", "rec-1", 0), Ok(()));
+        assert_eq!(auth.authorize("laptop", "rec-2", 100), Ok(()));
+        assert_eq!(auth.authorize("laptop", "rec-3", 200), Err(Denial::CumulativeLimit));
     }
 
     #[test]

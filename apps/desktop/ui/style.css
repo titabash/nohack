@@ -101,3 +101,8 @@ footer { color: var(--muted); font-size: 11px; text-align: center; }
 .dialog .inline { margin-top: auto; }
 .dialog .inline > button { flex: 1; padding: 10px; }
 .content { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; }
+.choice { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.choice > span { color: var(--muted); font-size: 12px; }
+.share > code.code { max-height: 64px; overflow-y: auto; }
+.share > code.fingerprint { font-size: 18px; letter-spacing: 1px; text-align: center; }
+.panel > .inline > button { flex: 1; }

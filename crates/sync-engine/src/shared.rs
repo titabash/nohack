@@ -21,6 +21,10 @@ use crate::{
     SyncError, VaultContext, MAX_ROWS_PER_REQUEST,
 };
 
+/// 自分の鍵断片と相手の復号シェアを合成する処理。`Node::unwrap` を呼ぶ形で渡す。
+/// 通信の待ち時間に端末の状態を握り続けないよう、関数として受け取る。
+pub type Unwrap<'a> = &'a dyn Fn(&RecordRef, &[u8], Vec<u8>) -> Result<Vec<u8>, SyncError>;
+
 fn vault_error(e: vault_core::VaultError) -> SyncError {
     SyncError::Vault(e.to_string())
 }
@@ -59,6 +63,11 @@ impl SharedVault {
         Ok(())
     }
 
+    /// 取り出し済みの一覧用の鍵で解錠する。
+    pub fn unlock_with(&mut self, index_secret: Zeroizing<Scalar>) {
+        self.index_secret = Some(index_secret);
+    }
+
     pub fn lock(&mut self) {
         self.index_secret = None;
     }
@@ -67,41 +76,35 @@ impl SharedVault {
         self.index_secret.as_deref().ok_or(SyncError::Locked)
     }
 
-    fn context<P: HardwareKeyProvider>(node: &Node<P>) -> Result<VaultContext, SyncError> {
-        node.vault_context().ok_or(SyncError::NotReady)
-    }
-
     fn live_row(&self, id: &str) -> Result<RecordRow, SyncError> {
         self.store.record(id).map_err(storage_error)?.filter(|r| !r.deleted).ok_or(SyncError::NotFound)
     }
 
     /// 項目を追加する。他の端末がいなくてもできる。
-    pub fn add<P: HardwareKeyProvider>(
+    pub fn add(
         &self,
-        node: &Node<P>,
+        ctx: &VaultContext,
         input: &ItemInput,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<String, SyncError> {
         self.index_secret()?;
-        let ctx = Self::context(node)?;
         let id = records::new_id(rng);
-        let row = records::seal(&keys(&ctx), &id, 1, ctx.key_epoch, input, rng).map_err(vault_error)?;
+        let row = records::seal(&keys(ctx), &id, 1, ctx.key_epoch, input, rng).map_err(vault_error)?;
         self.store.put_record(&row).map_err(storage_error)?;
         Ok(id)
     }
 
     /// 項目を置き換える。版を 1 つ進める。
-    pub fn update<P: HardwareKeyProvider>(
+    pub fn update(
         &self,
-        node: &Node<P>,
+        ctx: &VaultContext,
         id: &str,
         input: &ItemInput,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(), SyncError> {
         self.index_secret()?;
-        let ctx = Self::context(node)?;
         let current = self.live_row(id)?;
-        let row = records::seal(&keys(&ctx), id, current.version + 1, ctx.key_epoch, input, rng).map_err(vault_error)?;
+        let row = records::seal(&keys(ctx), id, current.version + 1, ctx.key_epoch, input, rng).map_err(vault_error)?;
         self.store.put_record(&row).map_err(storage_error)
     }
 
@@ -115,36 +118,34 @@ impl SharedVault {
     }
 
     /// 一覧。端末単独で開ける。
-    pub fn list<P: HardwareKeyProvider>(&self, node: &Node<P>) -> Result<Vec<ItemSummary>, SyncError> {
+    pub fn list(&self, ctx: &VaultContext) -> Result<Vec<ItemSummary>, SyncError> {
         let secret = self.index_secret()?;
-        let ctx = Self::context(node)?;
         let mut items = Vec::new();
         for row in self.store.records(false).map_err(storage_error)? {
-            items.push(records::open_summary(&keys(&ctx), &row, secret).map_err(vault_error)?);
+            items.push(records::open_summary(&keys(ctx), &row, secret).map_err(vault_error)?);
         }
         items.sort_by_key(|item| item.title.to_lowercase());
         Ok(items)
     }
 
     /// パスワードとメモを開く。他の端末 1 台の協力が要る。応じる端末が見つかるまで順に頼む。
-    pub fn reveal<P: HardwareKeyProvider>(
+    pub fn reveal(
         &self,
-        node: &Node<P>,
+        ctx: &VaultContext,
         network: &mut impl Network,
+        unwrap: Unwrap<'_>,
         id: &str,
-        rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<ItemSecret, SyncError> {
         self.index_secret()?;
-        let ctx = Self::context(node)?;
         let row = self.live_row(id)?;
         let envelope = records::secret_envelope(&row).map_err(vault_error)?;
         let record = RecordRef { record_id: row.id.clone(), version: row.version, schema: SCHEMA_SECRET };
         for peer in &ctx.peers {
             let Ok(share) = request_decryption_share(network, peer, &record, &envelope) else { continue };
             // 壊れたシェアを返す端末がいても、次の端末で続ける。
-            let Ok(dek) = node.unwrap(&record, &envelope, &[share], rng) else { continue };
+            let Ok(dek) = unwrap(&record, &envelope, share) else { continue };
             let dek = Zeroizing::new(dek);
-            return records::open_secret(&keys(&ctx), &row, &dek).map_err(vault_error);
+            return records::open_secret(&keys(ctx), &row, &dek).map_err(vault_error);
         }
         Err(SyncError::NoPeerAgreed)
     }
@@ -153,14 +154,8 @@ impl SharedVault {
     ///
     /// 取り込む前に、その項目がこの Vault の一覧用の鍵で開けることを確かめる。
     /// 版が同じか古いものは取り込まない（巻き戻しを受け付けない）。
-    pub fn pull<P: HardwareKeyProvider>(
-        &self,
-        node: &Node<P>,
-        network: &mut impl Network,
-        peer: &DeviceId,
-    ) -> Result<usize, SyncError> {
+    pub fn pull(&self, ctx: &VaultContext, network: &mut impl Network, peer: &DeviceId) -> Result<usize, SyncError> {
         let secret = self.index_secret()?;
-        let ctx = Self::context(node)?;
         let heads = expect(peer, network.call(peer, Request::SyncList)?, |r| match r {
             Response::SyncHeads(heads) => Some(heads),
             _ => None,
@@ -185,7 +180,7 @@ impl SharedVault {
                 let acceptable = chunk.contains(&row.id)
                     && row.version > local
                     && row.key_epoch == ctx.key_epoch
-                    && (row.deleted || records::open_summary(&keys(&ctx), &row, secret).is_ok());
+                    && (row.deleted || records::open_summary(&keys(ctx), &row, secret).is_ok());
                 if acceptable {
                     self.store.put_record(&row).map_err(storage_error)?;
                     imported += 1;
