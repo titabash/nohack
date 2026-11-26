@@ -3,14 +3,16 @@
 //! 鍵の構造:
 //!
 //! ```text
-//! パスフレーズ ─Argon2id─┐
-//!                        ├─ HKDF ─ 鍵 ─ 封印を開く ─ Vault 秘密鍵
-//! Secure Enclave の鍵合意 ┘                              │
-//!                                                        └─ 項目ごとの DEK の鍵包を開く ─ 項目
+//! 本人確認（生体認証、または端末のパスワード）
+//!        │ 通ったときだけ Secure Enclave が鍵合意に応じる
+//!        ▼
+//! Secure Enclave の鍵 ─ 封印を開く ─ Vault 秘密鍵 ─ 項目ごとの DEK の鍵包を開く ─ 項目
 //! ```
 //!
-//! - Vault 秘密鍵は「この端末のハードウェア鍵」と「パスフレーズ」の両方がないと取り出せない。
-//!   データベースのファイルだけを盗んでも、パスフレーズだけを知っていても開けない。
+//! - アプリ独自のパスワードはない。解錠は端末の本人確認だけで行う（パスキーと同じ考え方）。
+//!   本人確認の条件は鍵そのものに結び付いていて、Secure Enclave が強制する。
+//! - Vault 秘密鍵はこの端末の Secure Enclave でしか取り出せない。データベースのファイルを
+//!   盗んでも開けない。端末を失ったら復旧断片で復旧する。
 //! - 項目は題名など（meta）と秘密（secret）を別々の DEK で暗号化する。一覧や検索では
 //!   meta だけを復号し、パスワードは表示やコピーを求められた項目だけ復号する。
 //! - 各 DEK は Vault 公開鍵と復旧公開鍵の両方に包む。保存は公開鍵だけでできる。
@@ -25,12 +27,11 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use argon2::{Algorithm, Argon2, Params, Version};
 use crypto_core::{encoding, open_record, seal_record, Dek, RecordAad, Sealed, NONCE_LEN};
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;
 use hardware_security::sealing::{open_on_device, seal_to_device, DeviceSealed};
-use hardware_security::{HardwareError, HardwareKeyProvider, KeyHandle, KeyPurpose};
+use hardware_security::{HardwareError, HardwareKeyProvider, KeyHandle, KeyProtection, KeyPurpose};
 use rand_core::{CryptoRng, RngCore};
 use recovery_engine::{reconstruct, wrap_dek, RecoveryError, RecoveryPublicKey, RecoverySecret, RecoveryShare};
 use serde::{Deserialize, Serialize};
@@ -41,7 +42,6 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 const FORMAT: u32 = 1;
 const SCHEMA_META: u32 = 1;
 const SCHEMA_SECRET: u32 = 2;
-const MIN_PASSPHRASE_CHARS: usize = 8;
 const RECOVERY_THRESHOLD: usize = 2;
 const RECOVERY_SHARES: u8 = 3;
 
@@ -53,10 +53,11 @@ pub enum VaultError {
     AlreadyExists,
     #[error("no vault exists at this location")]
     NoVault,
-    #[error("passphrase must be at least {MIN_PASSPHRASE_CHARS} characters")]
-    WeakPassphrase,
-    /// パスフレーズが違うのか端末が違うのかは区別できない。
-    #[error("wrong passphrase, or this vault belongs to another device")]
+    /// 利用者が本人確認を取り消した、または本人確認に失敗した。
+    #[error("user verification was cancelled or failed")]
+    UserVerification,
+    /// この端末の鍵では開けない（別の端末の Vault、またはデータの改ざん）。
+    #[error("this vault cannot be opened on this device")]
     Unlock,
     #[error("item not found")]
     NotFound,
@@ -68,20 +69,6 @@ pub enum VaultError {
     Hardware(#[from] HardwareError),
     #[error(transparent)]
     Recovery(#[from] RecoveryError),
-}
-
-/// Argon2id のパラメータ。Vault ごとに保存するので、後から強くできる。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KdfParams {
-    pub memory_kib: u32,
-    pub iterations: u32,
-    pub parallelism: u32,
-}
-
-impl Default for KdfParams {
-    fn default() -> Self {
-        Self { memory_kib: 64 * 1024, iterations: 3, parallelism: 1 }
-    }
 }
 
 /// 項目の入力。Drop 時に消す。
@@ -122,8 +109,6 @@ struct Header {
     vault_id: String,
     vault_public: RistrettoPoint,
     recovery_public: RecoveryPublicKey,
-    kdf: KdfParams,
-    salt: [u8; 16],
     device_key: KeyHandle,
     sealed_vault_key: DeviceSealed,
 }
@@ -153,17 +138,10 @@ impl Header {
                 .and_then(|c| c.decompress())
                 .ok_or(VaultError::Corrupt("invalid public key"))
         };
-        let kdf_bytes = get("kdf")?;
-        if kdf_bytes.len() != 28 {
-            return Err(VaultError::Corrupt("invalid kdf parameters"));
-        }
-        let word = |i: usize| u32::from_le_bytes(kdf_bytes[16 + 4 * i..20 + 4 * i].try_into().expect("4 bytes"));
         Ok(Some(Self {
             vault_id: String::from_utf8(get("vault_id")?).map_err(|_| VaultError::Corrupt("invalid vault id"))?,
             vault_public: point(get("vault_public")?)?,
             recovery_public: RecoveryPublicKey(point(get("recovery_public")?)?),
-            kdf: KdfParams { memory_kib: word(0), iterations: word(1), parallelism: word(2) },
-            salt: kdf_bytes[..16].try_into().expect("16 bytes"),
             device_key: KeyHandle::from_bytes(KeyPurpose::KeyAgreement, get("device_key")?),
             sealed_vault_key: DeviceSealed::from_bytes(&get("sealed_vault_key")?)
                 .map_err(|_| VaultError::Corrupt("invalid sealed vault key"))?,
@@ -171,29 +149,14 @@ impl Header {
     }
 
     fn save(&self, store: &Store) -> Result<(), VaultError> {
-        let mut kdf = self.salt.to_vec();
-        for w in [self.kdf.memory_kib, self.kdf.iterations, self.kdf.parallelism] {
-            kdf.extend_from_slice(&w.to_le_bytes());
-        }
         store.set_header("format", &FORMAT.to_le_bytes())?;
         store.set_header("vault_id", self.vault_id.as_bytes())?;
         store.set_header("vault_public", self.vault_public.compress().as_bytes())?;
         store.set_header("recovery_public", self.recovery_public.0.compress().as_bytes())?;
-        store.set_header("kdf", &kdf)?;
         store.set_header("device_key", self.device_key.as_bytes())?;
         store.set_header("sealed_vault_key", &self.sealed_vault_key.to_bytes())?;
         Ok(())
     }
-}
-
-fn stretch(passphrase: &str, salt: &[u8; 16], kdf: KdfParams) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-    let params = Params::new(kdf.memory_kib, kdf.iterations, kdf.parallelism, Some(32))
-        .map_err(|_| VaultError::Corrupt("invalid kdf parameters"))?;
-    let mut out = Zeroizing::new([0u8; 32]);
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(passphrase.as_bytes(), salt, out.as_mut())
-        .map_err(|_| VaultError::Corrupt("key derivation failed"))?;
-    Ok(out)
 }
 
 fn now() -> u64 {
@@ -332,13 +295,9 @@ pub struct Vault<P: HardwareKeyProvider> {
 fn new_keys<P: HardwareKeyProvider>(
     provider: &P,
     vault_id: String,
-    passphrase: &str,
-    kdf: KdfParams,
+    protection: KeyProtection,
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<(Header, VaultSecret, Vec<Zeroizing<String>>), VaultError> {
-    if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
-        return Err(VaultError::WeakPassphrase);
-    }
     let secret = VaultSecret(Scalar::random(rng));
     let vault_public = RistrettoPoint::mul_base(&secret.0);
     let (recovery_secret, recovery_public) = RecoverySecret::generate(rng);
@@ -349,19 +308,17 @@ fn new_keys<P: HardwareKeyProvider>(
         .collect();
     drop(recovery_secret);
 
-    let mut salt = [0u8; 16];
-    rng.fill_bytes(&mut salt);
-    let stretched = stretch(passphrase, &salt, kdf)?;
-    let device_key = provider.generate(KeyPurpose::KeyAgreement)?;
+    // 封印は公開鍵だけでできるので、ここでは本人確認を求めない。
+    let device_key = provider.generate(KeyPurpose::KeyAgreement, protection)?;
     let sealed_vault_key = seal_to_device(
         provider,
         &device_key,
-        stretched.as_slice(),
+        &[],
         &Header::seal_aad(&vault_id, &vault_public, &recovery_public),
         secret.0.as_bytes(),
         rng,
     )?;
-    let header = Header { vault_id, vault_public, recovery_public, kdf, salt, device_key, sealed_vault_key };
+    let header = Header { vault_id, vault_public, recovery_public, device_key, sealed_vault_key };
     Ok((header, secret, shares))
 }
 
@@ -374,18 +331,18 @@ impl<P: HardwareKeyProvider> Vault<P> {
     /// 新しい Vault を作る。解錠済みの Vault と復旧断片（2-of-3）を返す。
     ///
     /// 復旧断片はここでしか得られない。利用者が控えたことを確かめてから先へ進むこと。
+    /// `protection` は解錠の条件。人が使う端末では `UserVerification` にする。
     pub fn create(
         path: &Path,
         provider: P,
-        passphrase: &str,
-        kdf: KdfParams,
+        protection: KeyProtection,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Self, Vec<Zeroizing<String>>), VaultError> {
         let store = Store::open(path)?;
         if store.header("format")?.is_some() {
             return Err(VaultError::AlreadyExists);
         }
-        let (header, secret, shares) = new_keys(&provider, random_id(rng), passphrase, kdf, rng)?;
+        let (header, secret, shares) = new_keys(&provider, random_id(rng), protection, rng)?;
         store.transaction(|s| header.save(s))?;
         Ok((Self { store, provider, header, unlocked: Some(secret) }, shares))
     }
@@ -404,12 +361,17 @@ impl<P: HardwareKeyProvider> Vault<P> {
         self.unlocked.is_some()
     }
 
-    pub fn unlock(&mut self, passphrase: &str) -> Result<(), VaultError> {
+    /// 解錠する。鍵が本人確認を求める場合はここで端末の確認画面が出る。
+    /// `reason` はその画面に出す説明。
+    pub fn unlock(&mut self, reason: &str) -> Result<(), VaultError> {
         let h = &self.header;
-        let stretched = stretch(passphrase, &h.salt, h.kdf)?;
         let aad = Header::seal_aad(&h.vault_id, &h.vault_public, &h.recovery_public);
-        let bytes = open_on_device(&self.provider, &h.device_key, stretched.as_slice(), &aad, &h.sealed_vault_key)
-            .map_err(|_| VaultError::Unlock)?;
+        let bytes = open_on_device(&self.provider, &h.device_key, &[], &aad, &h.sealed_vault_key, reason).map_err(
+            |e| match e {
+                HardwareError::UserVerification => VaultError::UserVerification,
+                _ => VaultError::Unlock,
+            },
+        )?;
         let bytes: [u8; 32] = bytes.as_slice().try_into().map_err(|_| VaultError::Unlock)?;
         let secret = Option::<Scalar>::from(Scalar::from_canonical_bytes(bytes)).ok_or(VaultError::Unlock)?;
         let secret = VaultSecret(secret);
@@ -501,7 +463,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
         self.keys().open_secret(&self.live_row(id)?, &opener)
     }
 
-    /// 復旧断片で Vault を復旧する（端末の紛失・交換、パスフレーズ忘れ）。
+    /// 復旧断片で Vault を復旧する（端末の紛失・交換、本人確認の手段を失った場合）。
     ///
     /// 復旧秘密鍵を一時的に復元して全項目を開き、新しい Vault 鍵・端末鍵・復旧鍵の下で
     /// 暗号化し直す。古い復旧断片はこれ以降使えない。新しい復旧断片を返す。
@@ -510,8 +472,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
         path: &Path,
         provider: P,
         shares: &[&str],
-        new_passphrase: &str,
-        kdf: KdfParams,
+        protection: KeyProtection,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Self, Vec<Zeroizing<String>>), VaultError> {
         if !path.exists() {
@@ -522,7 +483,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
         let decoded = shares.iter().map(|s| RecoveryShare::decode(s)).collect::<Result<Vec<_>, _>>()?;
         let recovery_secret = reconstruct(&decoded, RECOVERY_THRESHOLD, &old.recovery_public)?;
 
-        let (header, secret, new_shares) = new_keys(&provider, old.vault_id.clone(), new_passphrase, kdf, rng)?;
+        let (header, secret, new_shares) = new_keys(&provider, old.vault_id.clone(), protection, rng)?;
         let old_keys = Keys { vault_id: &old.vault_id, vault_public: &old.vault_public, recovery_public: &old.recovery_public };
         let new_keys = Keys { vault_id: &header.vault_id, vault_public: &header.vault_public, recovery_public: &header.recovery_public };
         let opener = Opener::Recovery(&recovery_secret);
@@ -547,9 +508,8 @@ mod tests {
     use rand_core::OsRng;
     use std::path::PathBuf;
 
-    /// テスト用の軽いパラメータ。本番の既定値は `KdfParams::default()`。
-    const FAST: KdfParams = KdfParams { memory_kib: 64, iterations: 1, parallelism: 1 };
-    const PASS: &str = "correct horse battery";
+    /// 自動テストでは本人確認の画面を出さない鍵を使う。
+    const AUTO: KeyProtection = KeyProtection::DeviceOnly;
 
     struct TempDir(PathBuf);
 
@@ -594,7 +554,7 @@ mod tests {
     fn create_add_lock_unlock_reveal() {
         let Some(provider) = se() else { return };
         let dir = TempDir::new("basic");
-        let (mut vault, shares) = Vault::create(&dir.db(), provider, PASS, FAST, &mut OsRng).unwrap();
+        let (mut vault, shares) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
         assert_eq!(shares.len(), 3);
         let id = vault.add(&item("github", "hunter2"), &mut OsRng).unwrap();
         vault.add(&item("Bank", "p@ss"), &mut OsRng).unwrap();
@@ -604,8 +564,7 @@ mod tests {
         assert!(matches!(vault.list(), Err(VaultError::Locked)));
         assert!(matches!(vault.reveal(&id), Err(VaultError::Locked)));
         assert!(matches!(vault.add(&item("x", "y"), &mut OsRng), Err(VaultError::Locked)));
-        assert!(matches!(vault.unlock("wrong passphrase"), Err(VaultError::Unlock)));
-        vault.unlock(PASS).unwrap();
+        vault.unlock("test").unwrap();
         let titles: Vec<_> = vault.list().unwrap().into_iter().map(|i| i.title).collect();
         assert_eq!(titles, ["Bank", "github"]);
         assert_eq!(vault.reveal(&id).unwrap().password, "hunter2");
@@ -617,7 +576,7 @@ mod tests {
     fn update_and_delete() {
         let Some(provider) = se() else { return };
         let dir = TempDir::new("update");
-        let (mut vault, _) = Vault::create(&dir.db(), provider, PASS, FAST, &mut OsRng).unwrap();
+        let (mut vault, _) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
         let id = vault.add(&item("github", "old"), &mut OsRng).unwrap();
         vault.update(&id, &item("github", "new"), &mut OsRng).unwrap();
         assert_eq!(vault.reveal(&id).unwrap().password, "new");
@@ -631,7 +590,7 @@ mod tests {
     fn nothing_readable_is_written_to_disk() {
         let Some(provider) = se() else { return };
         let dir = TempDir::new("disk");
-        let (mut vault, shares) = Vault::create(&dir.db(), provider, PASS, FAST, &mut OsRng).unwrap();
+        let (mut vault, shares) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
         vault.add(&item("needle-title", "needle-password"), &mut OsRng).unwrap();
         drop(vault);
         let mut haystack = Vec::new();
@@ -639,7 +598,7 @@ mod tests {
             haystack.extend(std::fs::read(entry.unwrap().path()).unwrap());
         }
         let contains = |needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
-        for needle in ["needle-title", "needle-password", "titabash", "needle-title.example", PASS] {
+        for needle in ["needle-title", "needle-password", "titabash", "needle-title.example"] {
             assert!(!contains(needle.as_bytes()), "{needle} was found on disk");
         }
         // 復旧断片も保存されない
@@ -650,7 +609,7 @@ mod tests {
     fn records_cannot_be_swapped_or_rolled_back() {
         let Some(provider) = se() else { return };
         let dir = TempDir::new("swap");
-        let (mut vault, _) = Vault::create(&dir.db(), provider, PASS, FAST, &mut OsRng).unwrap();
+        let (mut vault, _) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
         let a = vault.add(&item("a", "password-a"), &mut OsRng).unwrap();
         let b = vault.add(&item("b", "password-b"), &mut OsRng).unwrap();
         let old_a = vault.store.record(&a).unwrap().unwrap();
@@ -676,49 +635,48 @@ mod tests {
     fn swapped_public_keys_are_detected_at_unlock() {
         let Some(provider) = se() else { return };
         let dir = TempDir::new("pubkey");
-        let (vault, _) = Vault::create(&dir.db(), provider, PASS, FAST, &mut OsRng).unwrap();
+        let (vault, _) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
         // 攻撃者が自分の復旧公開鍵に差し替える（以後の項目を自分でも開けるようにする狙い）
         let (_, attacker) = RecoverySecret::generate(&mut OsRng);
         vault.store.set_header("recovery_public", attacker.0.compress().as_bytes()).unwrap();
         drop(vault);
         let mut vault = Vault::open(&dir.db(), se().unwrap()).unwrap();
-        assert!(matches!(vault.unlock(PASS), Err(VaultError::Unlock)));
+        assert!(matches!(vault.unlock("test"), Err(VaultError::Unlock)));
     }
 
     #[test]
     fn recovery_restores_everything_and_retires_old_credentials() {
         let Some(provider) = se() else { return };
         let dir = TempDir::new("recover");
-        let (mut vault, shares) = Vault::create(&dir.db(), provider, PASS, FAST, &mut OsRng).unwrap();
+        let (mut vault, shares) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
         let id = vault.add(&item("github", "hunter2"), &mut OsRng).unwrap();
         let deleted = vault.add(&item("old", "gone"), &mut OsRng).unwrap();
         vault.delete(&deleted).unwrap();
         drop(vault);
 
         // 断片 1 個では復旧できない。失敗しても元の Vault はそのまま使える。
-        let one = Vault::recover(&dir.db(), se().unwrap(), &[&shares[0]], "new passphrase 1", FAST, &mut OsRng);
+        let one = Vault::recover(&dir.db(), se().unwrap(), &[&shares[0]], AUTO, &mut OsRng);
         assert!(matches!(one, Err(VaultError::Recovery(RecoveryError::NotEnoughShares { .. }))));
         let mut vault = Vault::open(&dir.db(), se().unwrap()).unwrap();
-        vault.unlock(PASS).unwrap();
+        vault.unlock("test").unwrap();
         drop(vault);
 
-        // 端末の鍵もパスフレーズも使わず、断片 2 個だけで復旧する
+        // 元の端末の鍵を使わず、断片 2 個だけで復旧する
         let (vault, new_shares) =
-            Vault::recover(&dir.db(), se().unwrap(), &[&shares[0], &shares[2]], "new passphrase 1", FAST, &mut OsRng).unwrap();
+            Vault::recover(&dir.db(), se().unwrap(), &[&shares[0], &shares[2]], AUTO, &mut OsRng).unwrap();
         assert_eq!(vault.reveal(&id).unwrap().password, "hunter2");
         assert_eq!(vault.list().unwrap().len(), 1);
         drop(vault);
 
         let mut vault = Vault::open(&dir.db(), se().unwrap()).unwrap();
-        assert!(matches!(vault.unlock(PASS), Err(VaultError::Unlock)));
-        vault.unlock("new passphrase 1").unwrap();
+        vault.unlock("test").unwrap();
         assert_eq!(vault.reveal(&id).unwrap().password, "hunter2");
         drop(vault);
 
         // 古い復旧断片はもう使えない。新しい断片は使える。
-        let stale = Vault::recover(&dir.db(), se().unwrap(), &[&shares[0], &shares[1]], "new passphrase 2", FAST, &mut OsRng);
+        let stale = Vault::recover(&dir.db(), se().unwrap(), &[&shares[0], &shares[1]], AUTO, &mut OsRng);
         assert!(matches!(stale, Err(VaultError::Recovery(RecoveryError::WrongKey))));
-        assert!(Vault::recover(&dir.db(), se().unwrap(), &[&new_shares[1], &new_shares[2]], "new passphrase 2", FAST, &mut OsRng).is_ok());
+        assert!(Vault::recover(&dir.db(), se().unwrap(), &[&new_shares[1], &new_shares[2]], AUTO, &mut OsRng).is_ok());
     }
 
     #[test]
@@ -727,14 +685,10 @@ mod tests {
         let dir = TempDir::new("guards");
         assert!(!Vault::<SecureEnclave>::exists(&dir.db()));
         assert!(matches!(Vault::open(&dir.db(), se().unwrap()), Err(VaultError::NoVault)));
-        assert!(matches!(
-            Vault::create(&dir.db(), se().unwrap(), "short", FAST, &mut OsRng),
-            Err(VaultError::WeakPassphrase)
-        ));
-        Vault::create(&dir.db(), provider, PASS, FAST, &mut OsRng).unwrap();
+        Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
         assert!(Vault::<SecureEnclave>::exists(&dir.db()));
         assert!(matches!(
-            Vault::create(&dir.db(), se().unwrap(), PASS, FAST, &mut OsRng),
+            Vault::create(&dir.db(), se().unwrap(), AUTO, &mut OsRng),
             Err(VaultError::AlreadyExists)
         ));
     }

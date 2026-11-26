@@ -1,0 +1,301 @@
+//! 端末間の P2P 通信（Iroh）。
+//!
+//! `sync-engine` の要求と応答を、QUIC の接続に載せて運ぶだけの層。
+//!
+//! - 端末の識別子は Iroh の接続鍵（Ed25519）と同じものを使う。接続時に相手の鍵が検証されるので、
+//!   「誰からの要求か」は相手の自己申告ではなく、通信路が保証した値になる。
+//! - 通信は端末間で暗号化される（QUIC / TLS 1.3）。リレーを経由しても中身は見えない。
+//! - 1 つの要求につき双方向ストリームを 1 本使う。
+//!
+//! 未監査。接続の再利用、再接続、バックグラウンド動作、自前のリレーは未対応。
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use iroh::endpoint::{presets, Connection};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
+use sync_engine::{
+    decode, encode, DeviceId, HardwareKeyProvider, Network, Node, OsRng, Refusal, Request, Response, SyncError,
+};
+
+/// プロトコルの識別子。互換性のない変更をしたら番号を上げる。
+const ALPN: &[u8] = b"nohack/sync/1";
+/// 1 メッセージの上限。
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// つなぎ方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connectivity {
+    /// リレーも名前解決も使わない。相手のアドレスを直接指定する（同じ LAN、検証用）。
+    DirectOnly,
+    /// n0 が公開しているリレーと名前解決を使う（NAT 越え）。
+    /// 通信の中身は見えないが、端末の識別子と接続元の情報は n0 のサーバーに伝わる。
+    PublicRelays,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("failed to start the endpoint: {0}")]
+    Bind(String),
+    #[error("identity key does not match the node")]
+    IdentityMismatch,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// `Node` を通信のタスクから扱うための条件。
+pub trait Provider: HardwareKeyProvider + Send + 'static {}
+impl<T: HardwareKeyProvider + Send + 'static> Provider for T {}
+
+struct Handler<P: Provider> {
+    node: Arc<Mutex<Node<P>>>,
+}
+
+impl<P: Provider> Clone for Handler<P> {
+    fn clone(&self) -> Self {
+        Self { node: Arc::clone(&self.node) }
+    }
+}
+
+impl<P: Provider> std::fmt::Debug for Handler<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nohack sync handler")
+    }
+}
+
+impl<P: Provider> ProtocolHandler for Handler<P> {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        // 相手の識別子は、接続の確立時に検証された鍵から取る。
+        let from = DeviceId(*connection.remote_id().as_bytes());
+        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+            let Ok(bytes) = recv.read_to_end(MAX_MESSAGE_BYTES).await else { break };
+            let node = Arc::clone(&self.node);
+            // ハードウェア鍵の操作は待ちが出るので、通信のスレッドを塞がない。
+            let response = tokio::task::spawn_blocking(move || match decode::<Request>(&bytes) {
+                Some(request) => {
+                    let mut node = node.lock().unwrap_or_else(|e| e.into_inner());
+                    node.handle(&from, request, now(), &mut OsRng)
+                }
+                None => Response::Refused(Refusal::BadRequest),
+            })
+            .await
+            .unwrap_or(Response::Refused(Refusal::Internal));
+            if send.write_all(&encode(&response)).await.is_err() || send.finish().is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 通信につながった端末 1 台。
+pub struct P2pNode<P: Provider> {
+    router: Router,
+    node: Arc<Mutex<Node<P>>>,
+}
+
+impl<P: Provider> P2pNode<P> {
+    /// 端末を通信につなぐ。`identity_seed` は `Node::with_identity` に渡したものと同じ値。
+    pub async fn spawn(node: Node<P>, identity_seed: &[u8; 32], connectivity: Connectivity) -> Result<Self, TransportError> {
+        let secret = SecretKey::from_bytes(identity_seed);
+        if secret.public().as_bytes() != &node.device_id().0 {
+            return Err(TransportError::IdentityMismatch);
+        }
+        let builder = match connectivity {
+            Connectivity::DirectOnly => Endpoint::builder(presets::Minimal),
+            Connectivity::PublicRelays => Endpoint::builder(presets::N0),
+        };
+        let endpoint = builder.secret_key(secret).bind().await.map_err(|e| TransportError::Bind(e.to_string()))?;
+        let node = Arc::new(Mutex::new(node));
+        let router = Router::builder(endpoint).accept(ALPN, Handler { node: Arc::clone(&node) }).spawn();
+        Ok(Self { router, node })
+    }
+
+    /// 他の端末に伝える接続先（識別子と、分かっているアドレス）。
+    pub fn addr(&self) -> EndpointAddr {
+        self.router.endpoint().addr()
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        DeviceId(*self.router.endpoint().id().as_bytes())
+    }
+
+    /// 端末の状態。利用者の操作（名簿の承認、許可の設定）や、要求側の処理で使う。
+    pub fn node(&self) -> Arc<Mutex<Node<P>>> {
+        Arc::clone(&self.node)
+    }
+
+    /// この端末から他の端末へ要求を送る手段を作る。`peers` は相手の接続先。
+    pub fn network(&self, peers: impl IntoIterator<Item = EndpointAddr>) -> IrohNetwork {
+        IrohNetwork {
+            endpoint: self.router.endpoint().clone(),
+            peers: peers.into_iter().map(|addr| (DeviceId(*addr.id.as_bytes()), addr)).collect(),
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.router.shutdown().await;
+    }
+}
+
+/// 他の端末へ要求を送る。非同期ランタイムのスレッドの外（`spawn_blocking` の中など）から使う。
+pub struct IrohNetwork {
+    endpoint: Endpoint,
+    peers: BTreeMap<DeviceId, EndpointAddr>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl IrohNetwork {
+    async fn exchange(endpoint: &Endpoint, addr: EndpointAddr, request: Vec<u8>) -> Option<Vec<u8>> {
+        let connection = endpoint.connect(addr, ALPN).await.ok()?;
+        let (mut send, mut recv) = connection.open_bi().await.ok()?;
+        send.write_all(&request).await.ok()?;
+        send.finish().ok()?;
+        let response = recv.read_to_end(MAX_MESSAGE_BYTES).await.ok();
+        connection.close(0u32.into(), b"done");
+        response
+    }
+}
+
+impl Network for IrohNetwork {
+    fn call(&mut self, to: &DeviceId, request: Request) -> Result<Response, SyncError> {
+        let unreachable = || SyncError::Unreachable(to.to_hex());
+        let addr = self.peers.get(to).cloned().ok_or_else(unreachable)?;
+        // 接続先の識別子が、名簿上の端末と同じであることを確かめる。
+        if PublicKey::from_bytes(&to.0).ok() != Some(addr.id) {
+            return Err(unreachable());
+        }
+        let bytes = self
+            .runtime
+            .block_on(async { tokio::time::timeout(CALL_TIMEOUT, Self::exchange(&self.endpoint, addr, encode(&request))).await })
+            .ok()
+            .flatten()
+            .ok_or_else(unreachable)?;
+        decode(&bytes).ok_or_else(|| SyncError::Protocol(to.to_hex()))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use hardware_security::SecureEnclave;
+    use policy_engine::Grant;
+    use sync_engine::{request_decryption_share, run_dkg, RecordRef, Roster};
+
+    async fn device() -> Option<P2pNode<SecureEnclave>> {
+        let Ok(se) = SecureEnclave::new() else {
+            eprintln!("Secure Enclave is not available here; skipping");
+            return None;
+        };
+        let seed = SecretKey::generate().to_bytes();
+        let node = Node::with_identity(se, &seed).unwrap();
+        Some(P2pNode::spawn(node, &seed, Connectivity::DirectOnly).await.unwrap())
+    }
+
+    fn record(id: &str) -> RecordRef {
+        RecordRef { record_id: id.into(), version: 1, schema: 2 }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn three_devices_generate_a_key_and_decrypt_over_quic() {
+        let (Some(a), Some(b), Some(c)) = (device().await, device().await, device().await) else { return };
+        let devices = [&a, &b, &c];
+        // 接続鍵と端末の識別子が同じであること
+        for d in devices {
+            assert_eq!(d.device_id(), d.node().lock().unwrap().device_id());
+        }
+
+        // ペアリング: 名簿を作り、各端末で承認する（実際には画面で指紋を読み合わせる）
+        let roster = Roster {
+            vault_id: "vault-1".into(),
+            key_epoch: 1,
+            threshold: 2,
+            members: devices.iter().enumerate().map(|(i, d)| d.node().lock().unwrap().member(i as u16 + 1)).collect(),
+        };
+        for d in devices {
+            d.node().lock().unwrap().approve_roster(roster.clone()).unwrap();
+        }
+
+        // a が取りまとめ役になり、b と c へ実際に QUIC でつないで鍵を作る
+        let mut network = a.network([b.addr(), c.addr()]);
+        let (node_a, roster_for_dkg) = (a.node(), roster.clone());
+        let (group, mut network) = tokio::task::spawn_blocking(move || {
+            let mut me = node_a.lock().unwrap();
+            let group = run_dkg(&mut me, &roster_for_dkg, &mut network, 0, &mut OsRng).unwrap();
+            (group, network)
+        })
+        .await
+        .unwrap();
+        for d in devices {
+            assert_eq!(d.node().lock().unwrap().group(), Some(&group));
+        }
+
+        // b が a に「github」だけを許可する。c は何も許可しない。
+        b.node().lock().unwrap().set_grant(
+            &a.device_id(),
+            Grant {
+                records: ["github".to_string()].into(),
+                max_per_window: 5,
+                window_secs: 60,
+                max_distinct_records: 5,
+                expires_at: u64::MAX,
+            },
+        );
+        let (node_a, b_id, c_id) = (a.node(), b.device_id(), c.device_id());
+        tokio::task::spawn_blocking(move || {
+            let me = node_a.lock().unwrap();
+            let github = me.wrap(&record("github"), b"dek-bytes", &mut OsRng).unwrap();
+            let bank = me.wrap(&record("bank"), b"other", &mut OsRng).unwrap();
+
+            let share = request_decryption_share(&mut network, &b_id, &record("github"), &github).unwrap();
+            assert_eq!(me.unwrap(&record("github"), &github, &[share], &mut OsRng).unwrap(), b"dek-bytes");
+
+            let refused = |peer: &DeviceId, refusal| Err(SyncError::Refused { peer: peer.to_hex(), refusal });
+            assert_eq!(request_decryption_share(&mut network, &b_id, &record("bank"), &bank), refused(&b_id, Refusal::Denied));
+            assert_eq!(
+                request_decryption_share(&mut network, &c_id, &record("github"), &github),
+                refused(&c_id, Refusal::Denied)
+            );
+        })
+        .await
+        .unwrap();
+
+        // 名簿にない端末がつないできても、何も得られない
+        let Some(outsider) = device().await else { return };
+        let mut from_outside = outsider.network([b.addr()]);
+        let request = Request::DkgDeal { roster_hash: roster.hash() };
+        let response = tokio::task::spawn_blocking(move || from_outside.call(&b_id, request)).await.unwrap();
+        assert_eq!(response, Ok(Response::Refused(Refusal::NotAMember)));
+
+        for d in [a, b, c, outsider] {
+            d.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn identity_must_match_and_unknown_peers_are_unreachable() {
+        let Ok(se) = SecureEnclave::new() else { return };
+        let seed = SecretKey::generate().to_bytes();
+        let other = SecretKey::generate().to_bytes();
+        let node = Node::with_identity(se, &seed).unwrap();
+        assert!(matches!(
+            P2pNode::spawn(node, &other, Connectivity::DirectOnly).await,
+            Err(TransportError::IdentityMismatch)
+        ));
+
+        let Some(a) = device().await else { return };
+        let stranger = DeviceId([7; 32]);
+        let mut network = a.network([]);
+        let result = tokio::task::spawn_blocking(move || network.call(&stranger, Request::DkgDeal { roster_hash: [0; 32] }))
+            .await
+            .unwrap();
+        assert_eq!(result, Err(SyncError::Unreachable(stranger.to_hex())));
+        a.shutdown().await;
+    }
+}

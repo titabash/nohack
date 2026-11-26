@@ -149,9 +149,8 @@ mod tests {
     use std::io::BufRead;
     use std::path::PathBuf;
     use std::sync::Mutex;
-    use vault_core::{ItemInput, KdfParams};
-
-    const FAST: KdfParams = KdfParams { memory_kib: 64, iterations: 1, parallelism: 1 };
+    use hardware_security::KeyProtection;
+    use vault_core::ItemInput;
 
     fn temp_dir(name: &str) -> PathBuf {
         // ソケットのパスには長さの上限があるので短い場所に作る。
@@ -166,7 +165,7 @@ mod tests {
             eprintln!("Secure Enclave is not available here; skipping");
             return None;
         };
-        let (mut vault, _) = Vault::create(&dir.join("vault.db"), se, "test passphrase", FAST, &mut OsRng).unwrap();
+        let (mut vault, _) = Vault::create(&dir.join("vault.db"), se, KeyProtection::DeviceOnly, &mut OsRng).unwrap();
         let mut add = |title: &str, url: &str, password: &str| {
             let input = ItemInput {
                 title: title.into(),

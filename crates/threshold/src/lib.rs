@@ -21,7 +21,7 @@ mod dleq;
 
 pub use curve25519_dalek::ristretto::RistrettoPoint;
 pub use curve25519_dalek::scalar::Scalar;
-pub use dleq::DleqProof;
+pub use dleq::{DleqProof, SchnorrProof};
 
 /// 参加者の識別子。多項式の評価点として使うため 0 は不可。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

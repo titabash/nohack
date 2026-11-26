@@ -165,6 +165,32 @@ pub struct DecryptionShare {
     pub proof: DleqProof,
 }
 
+impl DecryptionShare {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(98);
+        out.extend_from_slice(&self.id.get().to_le_bytes());
+        out.extend_from_slice(self.value.compress().as_bytes());
+        out.extend_from_slice(self.proof.c.as_bytes());
+        out.extend_from_slice(self.proof.z.as_bytes());
+        out
+    }
+
+    /// 形式だけを確かめて読み込む。正当性は [`verify_share`] / [`combine`] が確かめる。
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        use curve25519_dalek::ristretto::CompressedRistretto;
+        if bytes.len() != 98 {
+            return None;
+        }
+        let chunk = |i: usize| -> [u8; 32] { bytes[2 + 32 * i..34 + 32 * i].try_into().expect("32 bytes") };
+        let scalar = |i| Option::<Scalar>::from(Scalar::from_canonical_bytes(chunk(i)));
+        Some(Self {
+            id: ParticipantId::new(u16::from_le_bytes([bytes[0], bytes[1]]))?,
+            value: CompressedRistretto(chunk(0)).decompress()?,
+            proof: DleqProof { c: scalar(1)?, z: scalar(2)? },
+        })
+    }
+}
+
 fn share_context(ct: &Ciphertext, label: &[u8], id: ParticipantId) -> Vec<u8> {
     encoding::concat(&[&ct.digest(label), &id.get().to_le_bytes()])
 }

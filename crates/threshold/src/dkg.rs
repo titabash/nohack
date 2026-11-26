@@ -37,6 +37,35 @@ pub struct DealerBroadcast {
     pub proof_of_possession: SchnorrProof,
 }
 
+impl DealerBroadcast {
+    /// 送信用のバイト列。
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + 32 * (self.commitments.len() + 2));
+        out.extend_from_slice(&self.dealer.get().to_le_bytes());
+        out.extend_from_slice(&(self.commitments.len() as u16).to_le_bytes());
+        for c in &self.commitments {
+            out.extend_from_slice(c.compress().as_bytes());
+        }
+        out.extend_from_slice(self.proof_of_possession.c.as_bytes());
+        out.extend_from_slice(self.proof_of_possession.z.as_bytes());
+        out
+    }
+
+    /// 形式だけを確かめて読み込む。中身の正当性は [`finalize`] が確かめる。
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        use curve25519_dalek::ristretto::CompressedRistretto;
+        let dealer = ParticipantId::new(u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?))?;
+        let count = usize::from(u16::from_le_bytes(bytes.get(2..4)?.try_into().ok()?));
+        if bytes.len() != 4 + 32 * (count + 2) {
+            return None;
+        }
+        let chunk = |i: usize| -> [u8; 32] { bytes[4 + 32 * i..36 + 32 * i].try_into().expect("32 bytes") };
+        let scalar = |i| Option::<Scalar>::from(Scalar::from_canonical_bytes(chunk(i)));
+        let commitments = (0..count).map(|i| CompressedRistretto(chunk(i)).decompress()).collect::<Option<Vec<_>>>()?;
+        Some(Self { dealer, commitments, proof_of_possession: SchnorrProof { c: scalar(count)?, z: scalar(count + 1)? } })
+    }
+}
+
 /// 宛先 1 人にだけ渡す秘密の値。平文で送ってはならない。
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DealerShare {
@@ -45,6 +74,18 @@ pub struct DealerShare {
     #[zeroize(skip)]
     pub recipient: ParticipantId,
     pub value: Scalar,
+}
+
+impl DealerShare {
+    /// 宛先に渡す値。必ず宛先の鍵で暗号化してから送ること。
+    pub fn value_bytes(&self) -> zeroize::Zeroizing<[u8; 32]> {
+        zeroize::Zeroizing::new(self.value.to_bytes())
+    }
+
+    pub fn from_parts(dealer: ParticipantId, recipient: ParticipantId, value: &[u8]) -> Option<Self> {
+        let value = Option::<Scalar>::from(Scalar::from_canonical_bytes(value.try_into().ok()?))?;
+        Some(Self { dealer, recipient, value })
+    }
 }
 
 /// 端末が保持する鍵断片。これ単体では何も復号できない。

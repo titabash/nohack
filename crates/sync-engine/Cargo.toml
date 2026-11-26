@@ -1,0 +1,19 @@
+[package]
+name = "sync-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+crypto-core.workspace = true
+threshold.workspace = true
+policy-engine.workspace = true
+hardware-security.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true
+serde.workspace = true
+ciborium.workspace = true
+thiserror.workspace = true
+rand_core.workspace = true
+hex.workspace = true

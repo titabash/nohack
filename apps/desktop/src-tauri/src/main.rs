@@ -16,14 +16,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use hardware_security::SecureEnclave;
+use hardware_security::{KeyProtection, SecureEnclave};
 use rand_core::{OsRng, RngCore};
 use recovery_engine::RecoveryError;
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Runtime, State, WindowEvent};
-use vault_core::{ItemInput, ItemSummary, KdfParams, Vault, VaultError};
+use vault_core::{ItemInput, ItemSummary, Vault, VaultError};
 use zeroize::Zeroizing;
 
 /// 操作がないまま施錠するまでの時間。
@@ -47,6 +47,8 @@ struct AppState {
     clipboard_generation: AtomicU64,
     /// ブラウザ拡張への入力の確認待ち。
     approvals: approval::Approvals,
+    /// 解錠の条件。通常は本人確認を求める。自動テストだけが確認画面なしにする。
+    protection: KeyProtection,
 }
 
 impl AppState {
@@ -70,8 +72,8 @@ fn message(e: VaultError) -> String {
         VaultError::Locked => "locked".into(),
         VaultError::AlreadyExists => "Vault は既に作成されています。".into(),
         VaultError::NoVault => "Vault がまだありません。".into(),
-        VaultError::WeakPassphrase => "パスフレーズは 8 文字以上にしてください。".into(),
-        VaultError::Unlock => "パスフレーズが違うか、この Vault は別の端末のものです。".into(),
+        VaultError::UserVerification => "本人確認が完了しませんでした。もう一度お試しください。".into(),
+        VaultError::Unlock => "この端末の鍵ではこの Vault を開けません。復旧断片で復旧してください。".into(),
         VaultError::NotFound => "項目が見つかりません。".into(),
         VaultError::Recovery(RecoveryError::MalformedShare) => {
             "復旧断片の形式が正しくありません。書き写しの誤りがないか確かめてください。".into()
@@ -128,24 +130,25 @@ fn answer_approval(state: State<'_, AppState>, id: u64, allow: bool) {
     state.approvals.answer(id, allow);
 }
 
-#[tauri::command(async, rename_all = "snake_case")]
-fn create_vault(state: State<'_, AppState>, passphrase: String) -> Result<Vec<String>, String> {
-    let passphrase = Zeroizing::new(passphrase);
+/// 本人確認の画面に出す説明（macOS は「NoHack が〜しようとしています」の形で表示する）。
+const UNLOCK_REASON: &str = "Vault のロックを解除";
+
+#[tauri::command(async)]
+fn create_vault(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     let mut inner = state.lock();
-    let (vault, shares) = Vault::create(&state.vault_path, provider()?, &passphrase, KdfParams::default(), &mut OsRng)
-        .map_err(message)?;
+    let (vault, shares) =
+        Vault::create(&state.vault_path, provider()?, state.protection, &mut OsRng).map_err(message)?;
     inner.vault = Some(vault);
     Ok(shares.iter().map(|s| s.to_string()).collect())
 }
 
-#[tauri::command(async, rename_all = "snake_case")]
-fn unlock(state: State<'_, AppState>, passphrase: String) -> Result<(), String> {
-    let passphrase = Zeroizing::new(passphrase);
-    let mut inner = state.lock();
-    if inner.vault.is_none() {
-        inner.vault = Some(Vault::open(&state.vault_path, provider()?).map_err(message)?);
-    }
-    inner.vault.as_mut().expect("just opened").unlock(&passphrase).map_err(message)
+#[tauri::command(async)]
+fn unlock(state: State<'_, AppState>) -> Result<(), String> {
+    // 本人確認の画面が出ている間は状態の鍵を握らない（画面の更新や拡張への応答を止めないため）。
+    let mut vault = Vault::open(&state.vault_path, provider()?).map_err(message)?;
+    vault.unlock(UNLOCK_REASON).map_err(message)?;
+    state.lock().vault = Some(vault);
+    Ok(())
 }
 
 fn lock_now(state: &AppState) {
@@ -163,16 +166,14 @@ fn lock(state: State<'_, AppState>) {
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-fn recover(state: State<'_, AppState>, shares: Vec<String>, new_passphrase: String) -> Result<Vec<String>, String> {
+fn recover(state: State<'_, AppState>, shares: Vec<String>) -> Result<Vec<String>, String> {
     let shares: Vec<Zeroizing<String>> = shares.into_iter().map(Zeroizing::new).collect();
-    let new_passphrase = Zeroizing::new(new_passphrase);
     let mut inner = state.lock();
     // 復旧はファイルを開き直すので、開いている Vault を先に閉じる。
     inner.vault = None;
     let refs: Vec<&str> = shares.iter().map(|s| s.as_str()).collect();
     let (vault, new_shares) =
-        Vault::recover(&state.vault_path, provider()?, &refs, &new_passphrase, KdfParams::default(), &mut OsRng)
-            .map_err(message)?;
+        Vault::recover(&state.vault_path, provider()?, &refs, state.protection, &mut OsRng).map_err(message)?;
     inner.vault = Some(vault);
     Ok(new_shares.iter().map(|s| s.to_string()).collect())
 }
@@ -337,6 +338,7 @@ fn main() {
                 inner: Mutex::new(Inner { vault: None, last_activity: Instant::now() }),
                 clipboard_generation: AtomicU64::new(0),
                 approvals: Default::default(),
+                protection: KeyProtection::UserVerification,
             };
             app.manage(state);
 
@@ -470,17 +472,16 @@ mod tests {
             inner: Mutex::new(Inner { vault: None, last_activity: Instant::now() }),
             clipboard_generation: AtomicU64::new(0),
             approvals: Default::default(),
+            protection: KeyProtection::DeviceOnly,
         });
         let w = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
 
         // 初回: Vault がない
         let status: Value = call(&w, "status", json!({})).unwrap();
         assert_eq!(status, json!({ "exists": false, "unlocked": false, "approval": null }));
-        let weak = call::<Vec<String>>(&w, "create_vault", json!({ "passphrase": "short" }));
-        assert!(weak.unwrap_err().contains("8 文字以上"));
 
         // 作成すると復旧断片が 3 個返り、解錠済みになる
-        let shares: Vec<String> = call(&w, "create_vault", json!({ "passphrase": "test passphrase 1" })).unwrap();
+        let shares: Vec<String> = call(&w, "create_vault", json!({})).unwrap();
         assert_eq!(shares.len(), 3);
         let status: Value = call(&w, "status", json!({})).unwrap();
         assert_eq!(status, json!({ "exists": true, "unlocked": true, "approval": null }));
@@ -508,25 +509,23 @@ mod tests {
         call::<()>(&w, "lock", json!({})).unwrap();
         assert_eq!(call::<Vec<Value>>(&w, "list_items", json!({})).unwrap_err(), "locked");
         assert_eq!(call::<(String, String)>(&w, "reveal_item", json!({ "id": id })).unwrap_err(), "locked");
-        assert!(call::<()>(&w, "unlock", json!({ "passphrase": "wrong passphrase" })).is_err());
-        call::<()>(&w, "unlock", json!({ "passphrase": "test passphrase 1" })).unwrap();
+        call::<()>(&w, "unlock", json!({})).unwrap();
         assert_eq!(call::<Vec<Value>>(&w, "list_items", json!({})).unwrap().len(), 1);
 
-        // 復旧: 断片 1 個では不可、2 個で新しいパスフレーズに切り替わる
+        // 復旧: 断片 1 個では不可、2 個で新しい鍵に切り替わる
         call::<()>(&w, "lock", json!({})).unwrap();
-        let one = call::<Vec<String>>(&w, "recover", json!({ "shares": [shares[0], shares[0]], "new_passphrase": "test passphrase 2" }));
+        let one = call::<Vec<String>>(&w, "recover", json!({ "shares": [shares[0], shares[0]] }));
         assert!(one.unwrap_err().contains("足りません"));
-        let typo = call::<Vec<String>>(&w, "recover", json!({ "shares": ["nhr1-1-zz", shares[1]], "new_passphrase": "test passphrase 2" }));
+        let typo = call::<Vec<String>>(&w, "recover", json!({ "shares": ["nhr1-1-zz", shares[1]] }));
         assert!(typo.unwrap_err().contains("形式"));
         let new_shares: Vec<String> =
-            call(&w, "recover", json!({ "shares": [shares[0], shares[2]], "new_passphrase": "test passphrase 2" })).unwrap();
+            call(&w, "recover", json!({ "shares": [shares[0], shares[2]] })).unwrap();
         assert_eq!(new_shares.len(), 3);
         assert_ne!(new_shares, shares);
         let (password, _): (String, String) = call(&w, "reveal_item", json!({ "id": id })).unwrap();
         assert_eq!(password, "first-password");
         call::<()>(&w, "lock", json!({})).unwrap();
-        assert!(call::<()>(&w, "unlock", json!({ "passphrase": "test passphrase 1" })).is_err());
-        call::<()>(&w, "unlock", json!({ "passphrase": "test passphrase 2" })).unwrap();
+        call::<()>(&w, "unlock", json!({})).unwrap();
 
         // 削除
         call::<()>(&w, "delete_item", json!({ "id": id })).unwrap();

@@ -21,6 +21,7 @@ hardware-security = { path = "crates/hardware-security" }
 storage = { path = "crates/storage" }
 vault-core = { path = "crates/vault-core" }
 browser-protocol = { path = "crates/browser-protocol" }
+sync-engine = { path = "crates/sync-engine" }
 
 curve25519-dalek = { version = "4.1", features = ["rand_core", "digest", "zeroize"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
@@ -35,7 +36,6 @@ ciborium = "0.2"
 serde = { version = "1", features = ["derive"] }
 hex = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
-argon2 = "0.5"
 serde_json = "1"
 url = "2"
 p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }

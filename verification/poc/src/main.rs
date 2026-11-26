@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use crypto_core::{open_record, seal_record, Dek, RecordAad, Sealed};
 use ed25519_dalek::SigningKey;
-use hardware_security::{HardwareKeyProvider, KeyPurpose};
+use hardware_security::{HardwareKeyProvider, KeyProtection, KeyPurpose};
 use license::{Expectation, LicenseClaims, LicenseError, LicenseStatus};
 use policy_engine::{Denial, Grant, PeerAuthorizer};
 use protocol::{approve, ConfigTracker, Member, MembershipConfig, MembershipError, SignedConfig};
@@ -415,9 +415,9 @@ fn main() -> ExitCode {
     r.section("10. ハードウェア鍵（Secure Enclave）");
     match hardware_security::platform_provider() {
         Ok(se) => {
-            let signed = se.generate(KeyPurpose::Signing).and_then(|key| {
+            let signed = se.generate(KeyPurpose::Signing, KeyProtection::DeviceOnly).and_then(|key| {
                 let public = se.public_key(&key)?;
-                let sig = se.sign(&key, &g1.config.hash())?;
+                let sig = se.sign(&key, &g1.config.hash(), "PoC")?;
                 Ok((key.as_bytes().len(), public.len(), sig.len()))
             });
             match signed {

@@ -139,32 +139,18 @@ fn Field(
 #[component]
 fn Setup() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
-    let pass = RwSignal::new(String::new());
-    let again = RwSignal::new(String::new());
-    let submit = move |ev: SubmitEvent| {
-        ev.prevent_default();
-        if pass.get_untracked() != again.get_untracked() {
-            ctx.error.set(Some("パスフレーズが一致しません。".into()));
-            return;
-        }
-        #[derive(Serialize)]
-        struct Args {
-            passphrase: String,
-        }
-        ctx.run("create_vault", Args { passphrase: pass.get_untracked() }, move |shares: Vec<String>| {
-            ctx.go(Screen::Shares(shares))
-        });
-    };
+    let create = move |_| ctx.run("create_vault", NoArgs {}, move |shares: Vec<String>| ctx.go(Screen::Shares(shares)));
     view! {
-        <form class="panel" on:submit=submit>
+        <div class="panel">
             <h1>"Vault を作成"</h1>
             <p class="hint">
-                "パスフレーズを決めてください。Vault はこの Mac の Secure Enclave とパスフレーズの両方がないと開けません。運営元は復元できません。"
+                "この Mac の Secure Enclave に鍵を作ります。ロック解除は Touch ID、使えないときは Mac のログインパスワードで行います。アプリ専用のパスワードはありません。"
             </p>
-            <Field label="パスフレーズ（8 文字以上）" value=pass kind="password" />
-            <Field label="もう一度" value=again kind="password" />
-            <button class="primary" type="submit" disabled=move || ctx.busy.get()>"作成"</button>
-        </form>
+            <p class="hint">
+                "この Mac を失ったときは、次の画面で表示する復旧断片で復旧します。運営元は復元できません。"
+            </p>
+            <button class="primary" disabled=move || ctx.busy.get() on:click=create>"作成"</button>
+        </div>
     }
 }
 
@@ -176,7 +162,7 @@ fn Shares(shares: Vec<String>) -> impl IntoView {
         <div class="panel">
             <h1>"復旧断片を控えてください"</h1>
             <p class="hint">
-                "3 個のうち 2 個があれば、この Mac やパスフレーズを失っても Vault を復旧できます。1 個ずつ別の場所に保管してください。この画面を閉じると二度と表示できません。"
+                "3 個のうち 2 個があれば、この Mac を失っても Vault を復旧できます。1 個ずつ別の場所に保管してください。この画面を閉じると二度と表示できません。"
             </p>
             {shares
                 .into_iter()
@@ -204,24 +190,18 @@ fn Shares(shares: Vec<String>) -> impl IntoView {
 #[component]
 fn Locked() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
-    let pass = RwSignal::new(String::new());
-    let submit = move |ev: SubmitEvent| {
-        ev.prevent_default();
-        #[derive(Serialize)]
-        struct Args {
-            passphrase: String,
-        }
-        ctx.run("unlock", Args { passphrase: pass.get_untracked() }, move |_: ()| ctx.go(Screen::List));
-    };
+    let unlock = move |_| ctx.run("unlock", NoArgs {}, move |_: ()| ctx.go(Screen::List));
     view! {
-        <form class="panel" on:submit=submit>
+        <div class="panel">
             <h1>"ロック中"</h1>
-            <Field label="パスフレーズ" value=pass kind="password" />
-            <button class="primary" type="submit" disabled=move || ctx.busy.get()>"ロック解除"</button>
+            <p class="hint">"Touch ID、または Mac のログインパスワードで解除します。"</p>
+            <button class="primary" disabled=move || ctx.busy.get() on:click=unlock>
+                {move || if ctx.busy.get() { "本人確認を待っています…" } else { "ロック解除" }}
+            </button>
             <button class="link" type="button" on:click=move |_| ctx.go(Screen::Recover)>
                 "復旧断片で復旧する"
             </button>
-        </form>
+        </div>
     }
 }
 
@@ -230,35 +210,23 @@ fn Recover() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let first = RwSignal::new(String::new());
     let second = RwSignal::new(String::new());
-    let pass = RwSignal::new(String::new());
-    let again = RwSignal::new(String::new());
     let submit = move |ev: SubmitEvent| {
         ev.prevent_default();
-        if pass.get_untracked() != again.get_untracked() {
-            ctx.error.set(Some("パスフレーズが一致しません。".into()));
-            return;
-        }
         #[derive(Serialize)]
         struct Args {
             shares: Vec<String>,
-            new_passphrase: String,
         }
-        let args = Args {
-            shares: vec![first.get_untracked(), second.get_untracked()],
-            new_passphrase: pass.get_untracked(),
-        };
+        let args = Args { shares: vec![first.get_untracked(), second.get_untracked()] };
         ctx.run("recover", args, move |shares: Vec<String>| ctx.go(Screen::Shares(shares)));
     };
     view! {
         <form class="panel" on:submit=submit>
             <h1>"復旧"</h1>
             <p class="hint">
-                "復旧断片 2 個と新しいパスフレーズで Vault を開き直します。完了すると古い断片は使えなくなり、新しい断片が発行されます。"
+                "復旧断片 2 個で Vault を開き直し、この Mac の新しい鍵に結び付けます。完了すると古い断片は使えなくなり、新しい断片が発行されます。"
             </p>
             <Field label="復旧断片（1 個目）" value=first placeholder="nhr1-…" />
             <Field label="復旧断片（2 個目）" value=second placeholder="nhr1-…" />
-            <Field label="新しいパスフレーズ" value=pass kind="password" />
-            <Field label="もう一度" value=again kind="password" />
             <button class="primary" type="submit" disabled=move || ctx.busy.get()>"復旧する"</button>
             <button class="link" type="button" on:click=move |_| ctx.go(Screen::Locked)>"戻る"</button>
         </form>

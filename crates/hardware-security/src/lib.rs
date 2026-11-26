@@ -33,6 +33,20 @@ pub enum HardwareError {
     WrongPurpose,
     #[error("invalid input")]
     InvalidInput,
+    /// 利用者が本人確認を取り消した、または本人確認に失敗した。
+    #[error("user verification was cancelled or failed")]
+    UserVerification,
+}
+
+/// 鍵を使うときの条件。条件は鍵そのものに結び付き、ハードウェアが強制する。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyProtection {
+    /// この端末であれば使える。本人確認を求めない。
+    /// 無人で動かす常時稼働ノードと、自動テストのためのもの。
+    DeviceOnly,
+    /// 使うたびに本人確認を求める。生体認証、使えない端末ではその端末のパスワード
+    /// （プラットフォームのパスキーと同じ扱い）。アプリ独自のパスワードは使わない。
+    UserVerification,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,17 +90,22 @@ impl std::fmt::Debug for KeyHandle {
 
 /// OS ごとのハードウェア鍵操作の抽象。曲線は P-256。
 pub trait HardwareKeyProvider {
-    /// 取り出せない鍵をハードウェア内で作る。
-    fn generate(&self, purpose: KeyPurpose) -> Result<KeyHandle, HardwareError>;
+    /// 取り出せない鍵をハードウェア内で作る。作るだけなら本人確認は求めない。
+    fn generate(&self, purpose: KeyPurpose, protection: KeyProtection) -> Result<KeyHandle, HardwareError>;
 
     /// 公開鍵（SEC1 非圧縮、65 バイト）。
     fn public_key(&self, key: &KeyHandle) -> Result<Vec<u8>, HardwareError>;
 
-    /// ECDSA-SHA256 署名（DER）。
-    fn sign(&self, key: &KeyHandle, message: &[u8]) -> Result<Vec<u8>, HardwareError>;
+    /// ECDSA-SHA256 署名（DER）。`reason` は本人確認の画面に出す説明。
+    fn sign(&self, key: &KeyHandle, message: &[u8], reason: &str) -> Result<Vec<u8>, HardwareError>;
 
-    /// ECDH の共有値。そのまま鍵に使わず KDF に通すこと。
-    fn key_agreement(&self, key: &KeyHandle, peer_public_key: &[u8]) -> Result<Zeroizing<[u8; 32]>, HardwareError>;
+    /// ECDH の共有値。そのまま鍵に使わず KDF に通すこと。`reason` は本人確認の画面に出す説明。
+    fn key_agreement(
+        &self,
+        key: &KeyHandle,
+        peer_public_key: &[u8],
+        reason: &str,
+    ) -> Result<Zeroizing<[u8; 32]>, HardwareError>;
 }
 
 /// この端末で使えるハードウェア鍵ストアを返す。なければ `Unavailable`。
