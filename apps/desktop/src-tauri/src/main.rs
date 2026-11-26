@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 use hardware_security::{KeyProtection, SecureEnclave};
 use rand_core::{OsRng, RngCore};
-use recovery_engine::placement::{self, Tier};
+use recovery_engine::placement::{self, ShareStore, Tier};
 use recovery_engine::RecoveryError;
+use cloud_google::{AppData, GoogleShareStore, OAuthClient, SignIn};
 use vault_core::backup;
 use vault_core::device_store::DeviceShareStore;
 use vault_core::keychain_store::KeychainShareStore;
@@ -279,15 +280,48 @@ fn device_store(state: &AppState) -> Result<DeviceShareStore<SecureEnclave>, Str
     Ok(DeviceShareStore::new(provider()?, dir))
 }
 
+/// Google の OAuth クライアント。発行元ごとの値なのでリポジトリには入れず、実行時の環境変数
+/// （NOHACK_GOOGLE_CLIENT_ID / NOHACK_GOOGLE_CLIENT_SECRET）か、ビルド時の同名の環境変数で渡す。
+fn google_client() -> Option<OAuthClient> {
+    let value = |name: &str, built_in: Option<&'static str>| {
+        std::env::var(name).ok().or(built_in.map(str::to_owned)).filter(|v| !v.trim().is_empty())
+    };
+    Some(OAuthClient {
+        client_id: value("NOHACK_GOOGLE_CLIENT_ID", option_env!("NOHACK_GOOGLE_CLIENT_ID"))?,
+        client_secret: value("NOHACK_GOOGLE_CLIENT_SECRET", option_env!("NOHACK_GOOGLE_CLIENT_SECRET"))?,
+    })
+}
+
+/// Google との接続（更新用のトークン）の保存先の名前。端末の Secure Enclave で封印して置く。
+const GOOGLE_TOKEN: &str = "googleconnection";
+
+/// Google の置き場所。クライアントの設定がない、または未接続なら「使えない」置き場所を返す。
+fn google_store(state: &AppState) -> GoogleShareStore {
+    let token = device_store(state).ok().and_then(|d| d.get(GOOGLE_TOKEN, 0).ok().flatten());
+    match (google_client(), token) {
+        (Some(client), Some(token)) => GoogleShareStore::connected(AppData::new(client, Default::default(), token)),
+        _ => GoogleShareStore::not_connected(),
+    }
+}
+
+/// 通信を伴う処理を、非同期ランタイムの外のスレッドで実行する。
+fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| scope.spawn(f).join().expect("worker thread panicked"))
+}
+
 /// 復旧断片を預ける。預けられなかった分だけを利用者に見せる。
 ///
-/// クラウドの置き場所は、いまは iCloud キーチェーンだけ（Google は未実装）。iCloud キーチェーンは
-/// 配布用に署名したアプリでだけ使える。署名していない開発ビルドでは使えず、端末だけに預ける。
+/// クラウドの置き場所は iCloud キーチェーンと Google アカウント。iCloud キーチェーンは署名した
+/// アプリでだけ使え、Google は利用者が接続したときだけ使える。両方使えると、どちらか片方を
+/// 破られても開けない段階になる。
 fn place_shares(state: &AppState, vault_id: &str, shares: Vec<Zeroizing<String>>) -> Result<RecoveryInfo, String> {
     let device = device_store(state)?;
     let icloud = KeychainShareStore::icloud();
-    placement::clear(vault_id, &[&device, &icloud]);
-    let placed = placement::place(vault_id, shares, &device, &[&icloud]);
+    let google = google_store(state);
+    let placed = off_runtime(|| {
+        placement::clear(vault_id, &[&device, &icloud, &google]);
+        placement::place(vault_id, shares, &device, &[&icloud, &google])
+    });
     Ok(RecoveryInfo {
         manual: placed.manual.iter().map(|s| s.to_string()).collect(),
         stored_in: placed.stored_in,
@@ -297,6 +331,67 @@ fn place_shares(state: &AppState, vault_id: &str, shares: Vec<Zeroizing<String>>
             Tier::TwoClouds => "two_clouds",
         },
     })
+}
+
+/// 預けてある復旧断片を集める。
+fn collect_shares(state: &AppState, vault_id: &str) -> Result<Vec<Zeroizing<String>>, String> {
+    let device = device_store(state)?;
+    let icloud = KeychainShareStore::icloud();
+    let google = google_store(state);
+    Ok(off_runtime(|| placement::collect(vault_id, &[&device, &icloud, &google])))
+}
+
+/// 復旧鍵を作り直して、いま使える置き場所に預け直す。置き場所が増減したときに呼ぶ。
+fn replace_recovery(state: &AppState) -> Result<RecoveryInfo, String> {
+    let (vault_id, shares) = with_vault(state, |v| Ok((v.vault_id().to_owned(), v.rotate_recovery(&mut OsRng)?)))?;
+    let info = place_shares(state, &vault_id, shares)?;
+    backup_now(state);
+    Ok(info)
+}
+
+#[derive(Serialize)]
+struct GoogleStatus {
+    /// このビルドに Google の OAuth クライアントが設定されているか。
+    configured: bool,
+    connected: bool,
+}
+
+#[tauri::command(async)]
+fn google_status(state: State<'_, AppState>) -> GoogleStatus {
+    GoogleStatus { configured: google_client().is_some(), connected: google_store(&state).is_available() }
+}
+
+/// Google アカウントに接続し、復旧断片を Apple と Google に分けて預け直す。
+/// ブラウザが開くので、利用者がそこでサインインと同意を行う。
+#[tauri::command(async)]
+fn google_connect(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
+    let client = google_client().ok_or("このビルドでは Google への接続が設定されていません。")?;
+    if state.shared().is_some() {
+        return Err("複数の端末で使うモードでは、Google への接続は使いません。".into());
+    }
+    // 先に解錠を確かめる（サインインの後で失敗させない）。
+    with_vault(&state, |_| Ok(()))?;
+    let token = off_runtime(|| {
+        let sign_in = SignIn::start(&client, &Default::default())?;
+        // 利用者の既定のブラウザで開く。
+        let _ = std::process::Command::new("open").arg(&sign_in.url).status();
+        sign_in.finish(Duration::from_secs(180))
+    })
+    .map_err(|_| "Google への接続が完了しませんでした。ブラウザでサインインと同意を行ってください。".to_string())?;
+    device_store(&state)?.put(GOOGLE_TOKEN, 0, &token).map_err(|_| "接続の情報を保存できませんでした。".to_string())?;
+    drop(state.lock());
+    replace_recovery(&state)
+}
+
+/// Google アカウントとの接続をやめ、復旧断片を残りの置き場所に預け直す。
+#[tauri::command(async)]
+fn google_disconnect(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
+    let vault_id = with_vault(&state, |v| Ok(v.vault_id().to_owned()))?;
+    // Google に置いてある断片を消してから、接続の情報を捨てる。
+    let google = google_store(&state);
+    off_runtime(|| placement::clear(&vault_id, &[&google]));
+    let _ = device_store(&state)?.remove(GOOGLE_TOKEN, 0);
+    replace_recovery(&state)
 }
 
 /// バックアップを作り直す。Vault が変わるたびに呼ぶ。失敗しても操作は止めず、状態に記録する。
@@ -324,7 +419,7 @@ fn restore_backup(state: State<'_, AppState>, shares: Vec<String>) -> Result<Rec
     let bytes = std::fs::read(&path).map_err(|_| "バックアップを読めませんでした。".to_string())?;
     let mut shares: Vec<Zeroizing<String>> =
         shares.into_iter().filter(|s| !s.trim().is_empty()).map(Zeroizing::new).collect();
-    shares.extend(placement::collect(&vault_id, &[&device_store(&state)?, &KeychainShareStore::icloud()]));
+    shares.extend(collect_shares(&state, &vault_id)?);
     let refs: Vec<&str> = shares.iter().map(|s| s.as_str()).collect();
     let mut inner = state.lock();
     let (vault, new_shares) =
@@ -396,7 +491,7 @@ fn recover(state: State<'_, AppState>, shares: Vec<String>) -> Result<RecoveryIn
         shares.into_iter().filter(|s| !s.trim().is_empty()).map(Zeroizing::new).collect();
     // この端末に預けてある断片があれば、それも使う（利用者が入力するのは残りだけでよい）。
     let vault_id = DeviceVault::stored_vault_id(&state.vault_path).ok_or_else(|| message(VaultError::NoVault))?;
-    shares.extend(placement::collect(&vault_id, &[&device_store(&state)?, &KeychainShareStore::icloud()]));
+    shares.extend(collect_shares(&state, &vault_id)?);
     let mut inner = state.lock();
     // 復旧はファイルを開き直すので、開いている Vault を先に閉じる。
     inner.vault = None;
@@ -581,6 +676,9 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder.invoke_handler(tauri::generate_handler![
         status,
         answer_approval,
+        google_status,
+        google_connect,
+        google_disconnect,
         restore_backup,
         shared_start,
         shared_cancel,

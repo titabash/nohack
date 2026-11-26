@@ -14,6 +14,7 @@ hardware-security.workspace = true
 recovery-engine.workspace = true
 browser-protocol.workspace = true
 sync-engine.workspace = true
+cloud-google.workspace = true
 p2p-transport = { path = "../../../crates/p2p-transport" }
 storage.workspace = true
 policy-engine.workspace = true

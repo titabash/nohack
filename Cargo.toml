@@ -22,6 +22,7 @@ storage = { path = "crates/storage" }
 vault-core = { path = "crates/vault-core" }
 browser-protocol = { path = "crates/browser-protocol" }
 sync-engine = { path = "crates/sync-engine" }
+cloud-google = { path = "crates/cloud-google" }
 
 curve25519-dalek = { version = "4.1", features = ["rand_core", "digest", "zeroize"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }

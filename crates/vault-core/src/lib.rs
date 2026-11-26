@@ -495,6 +495,52 @@ impl<P: HardwareKeyProvider> Vault<P> {
         self.keys().open_secret(&self.live_row(id)?, &opener)
     }
 
+    /// 復旧鍵を作り直す。復旧断片の預け先を変えるとき（守りの段階を上げ下げするとき）に使う。
+    ///
+    /// 全項目の復旧用の鍵包を新しい復旧公開鍵で作り直し、新しい復旧断片を返す。
+    /// 古い復旧断片は、これ以降この Vault にも新しいバックアップにも使えない。
+    pub fn rotate_recovery(&mut self, rng: &mut (impl RngCore + CryptoRng)) -> Result<Vec<Zeroizing<String>>, VaultError> {
+        let vault_key = Zeroizing::new(*self.secret()?);
+        let (recovery_secret, recovery_public) = RecoverySecret::generate(rng);
+        let shares: Vec<Zeroizing<String>> = recovery_secret
+            .split(RECOVERY_THRESHOLD, RECOVERY_SHARES, rng)?
+            .iter()
+            .map(RecoveryShare::encode)
+            .collect();
+        let backup_auth = *recovery_secret.backup_auth_key();
+        drop(recovery_secret);
+
+        // Vault 秘密鍵とバックアップの認証鍵を、新しい復旧公開鍵に結び付けて封印し直す。
+        // 封印は公開鍵だけでできるので、本人確認は求めない。
+        let sealed_vault_key = seal_to_device(
+            &self.provider,
+            &self.header.device_key,
+            &[],
+            &Header::seal_aad(&self.header.vault_id, &self.header.vault_public, &recovery_public),
+            &Zeroizing::new([vault_key.as_bytes().as_slice(), &backup_auth].concat()),
+            rng,
+        )?;
+        let old_keys = self.keys();
+        let new_keys = Keys { recovery_public: &recovery_public, ..self.keys() };
+        let opener = Opener::Vault(&vault_key);
+        self.store.transaction(|s| -> Result<(), VaultError> {
+            for row in s.records(false)? {
+                let meta = old_keys.open_meta(&row, &opener)?;
+                let item_secret = old_keys.open_secret(&row, &opener)?;
+                let mut rewritten = new_keys.seal_row(&row.id, row.version + 1, row.key_epoch, &meta, &item_secret, rng)?;
+                rewritten.updated_at = row.updated_at;
+                s.put_record(&rewritten)?;
+            }
+            s.set_header("recovery_public", recovery_public.0.compress().as_bytes())?;
+            s.set_header("sealed_vault_key", &sealed_vault_key.to_bytes())?;
+            Ok(())
+        })?;
+        self.header.recovery_public = recovery_public;
+        self.header.sealed_vault_key = sealed_vault_key;
+        self.unlocked = Some(VaultSecret(*vault_key, backup_auth));
+        Ok(shares)
+    }
+
     /// バックアップを作る。暗号化済みの項目と公開情報だけを含み、鍵は含まない。
     /// 利用者自身のクラウドなど、信頼できない場所に置いてよい。
     pub fn export_backup(&self) -> Result<Vec<u8>, VaultError> {
@@ -936,6 +982,47 @@ mod tests {
         let new_device = TempDir::new("backup-forge-restore");
         let result = Vault::restore_from_backup(&new_device.db(), se().unwrap(), &forged, &two, AUTO, &mut OsRng);
         assert!(matches!(result, Err(VaultError::Corrupt("backup failed authentication"))));
+    }
+
+    #[test]
+    fn rotating_recovery_retires_the_old_shares_everywhere() {
+        let Some(provider) = se() else { return };
+        let dir = TempDir::new("rotate");
+        let (mut vault, old_shares) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
+        let id = vault.add(&item("github", "hunter2"), &mut OsRng).unwrap();
+        let old_backup = vault.export_backup().unwrap();
+        vault.lock();
+        assert!(matches!(vault.rotate_recovery(&mut OsRng), Err(VaultError::Locked)));
+        vault.unlock("test").unwrap();
+
+        let new_shares = vault.rotate_recovery(&mut OsRng).unwrap();
+        assert_eq!(new_shares.len(), 3);
+        assert_eq!(vault.reveal(&id).unwrap().password, "hunter2");
+        let new_backup = vault.export_backup().unwrap();
+        // 封印し直した鍵で、再起動後も解錠できる
+        drop(vault);
+        let mut vault = Vault::open(&dir.db(), se().unwrap()).unwrap();
+        vault.unlock("test").unwrap();
+        assert_eq!(vault.reveal(&id).unwrap().password, "hunter2");
+        drop(vault);
+
+        let old_two: Vec<&str> = vec![&old_shares[0], &old_shares[1]];
+        let new_two: Vec<&str> = vec![&new_shares[0], &new_shares[1]];
+        let restore = |name: &str, bytes: &[u8], shares: &[&str]| {
+            let target = TempDir::new(name);
+            Vault::restore_from_backup(&target.db(), se().unwrap(), bytes, shares, AUTO, &mut OsRng).map(|(v, _)| v.list().unwrap().len())
+        };
+        // 新しいバックアップは新しい断片だけで開ける
+        assert!(restore("rotate-a", &new_backup, &old_two).is_err());
+        assert_eq!(restore("rotate-b", &new_backup, &new_two).unwrap(), 1);
+        // 作り直す前のバックアップは、古い断片で開ける（既に外に出たものは取り消せない）
+        assert_eq!(restore("rotate-c", &old_backup, &old_two).unwrap(), 1);
+        // この端末の Vault そのものも、古い断片では復旧できない
+        assert!(matches!(
+            Vault::recover(&dir.db(), se().unwrap(), &old_two, AUTO, &mut OsRng),
+            Err(VaultError::Recovery(RecoveryError::WrongKey))
+        ));
+        assert!(Vault::recover(&dir.db(), se().unwrap(), &new_two, AUTO, &mut OsRng).is_ok());
     }
 
     #[test]

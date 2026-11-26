@@ -450,6 +450,61 @@ fn Restore() -> impl IntoView {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+struct GoogleStatus {
+    configured: bool,
+    connected: bool,
+}
+
+/// 復旧の守りを強くする案内。Google の接続が設定されたビルドで、単独の Vault のときだけ出す。
+#[component]
+fn RecoveryStrength() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let google = RwSignal::new(None::<GoogleStatus>);
+    let refresh = move || {
+        spawn_local(async move {
+            if let Ok(status) = invoke::<GoogleStatus>("google_status", &NoArgs {}).await {
+                google.set(Some(status));
+            }
+        })
+    };
+    refresh();
+    let connect = move |_| {
+        ctx.notice.set(Some("ブラウザが開きます。Google アカウントでサインインし、アクセスを許可してください。".into()));
+        ctx.run("google_connect", NoArgs {}, move |info: RecoveryInfo| {
+            ctx.show_recovery(info);
+            refresh();
+        });
+    };
+    let disconnect = move |_| {
+        ctx.run("google_disconnect", NoArgs {}, move |info: RecoveryInfo| {
+            ctx.show_recovery(info);
+            refresh();
+        });
+    };
+    view! {
+        {move || match google.get() {
+            Some(GoogleStatus { configured: true, connected: false }) if !ctx.shared.get() => view! {
+                <div class="choice">
+                    <span>
+                        "復旧の守りを強くできます。Google アカウントを接続すると、復旧断片を Apple と Google に分けて保存し、どちらか片方を破られても開けなくなります。"
+                    </span>
+                    <button disabled=move || ctx.busy.get() on:click=connect>"Google アカウントを接続"</button>
+                </div>
+            }
+            .into_any(),
+            Some(GoogleStatus { connected: true, .. }) if !ctx.shared.get() => view! {
+                <p class="hint">
+                    "復旧: Google アカウントに接続済み "
+                    <button class="link" type="button" on:click=disconnect>"接続を解除"</button>
+                </p>
+            }
+            .into_any(),
+            _ => ().into_any(),
+        }}
+    }
+}
+
 #[derive(Serialize)]
 struct IdArgs {
     id: String,
@@ -529,6 +584,7 @@ fn List() -> impl IntoView {
                         .into_any()
                 }}
             </ul>
+            <RecoveryStrength />
             {move || match ctx.backup.get().as_str() {
                 "ok" => view! { <p class="hint">"バックアップ: 保存済み"</p> }.into_any(),
                 "failed" => view! { <p class="banner error">"バックアップを保存できませんでした。"</p> }.into_any(),

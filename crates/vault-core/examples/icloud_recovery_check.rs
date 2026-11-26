@@ -4,6 +4,8 @@
 //!   icloud_recovery_check check <vault.db の写し>
 //!       iCloud キーチェーンにある断片だけで、その Vault を復旧できるかを確かめる。
 //!       渡したファイルは書き換えられるので、必ず写しを渡すこと。
+//!   icloud_recovery_check restore <バックアップ> <新しい vault.db の場所>
+//!       バックアップと iCloud キーチェーンの断片だけで、新しい場所に復元できるかを確かめる。
 //!   icloud_recovery_check purge <vault_id>
 //!       その Vault の断片を iCloud キーチェーンから消す（検証の後片付け）。
 
@@ -46,13 +48,38 @@ fn main() -> ExitCode {
                 }
             }
         }
+        ["restore", backup, new_db] => {
+            let Ok(bytes) = std::fs::read(backup) else {
+                println!("cannot read the backup");
+                return ExitCode::FAILURE;
+            };
+            let Some((vault_id, _)) = vault_core::backup::peek(&bytes) else {
+                println!("not a backup file");
+                return ExitCode::FAILURE;
+            };
+            let shares = collect(&vault_id, &[&icloud]);
+            println!("backup size: {} bytes; shares found in iCloud Keychain: {}", bytes.len(), shares.len());
+            let refs: Vec<&str> = shares.iter().map(|s| s.as_str()).collect();
+            let Ok(provider) = SecureEnclave::new() else { return ExitCode::FAILURE };
+            match Vault::restore_from_backup(Path::new(new_db), provider, &bytes, &refs, KeyProtection::DeviceOnly, &mut OsRng) {
+                Ok((vault, _)) => {
+                    let titles: Vec<String> = vault.list().map(|l| l.into_iter().map(|i| i.title).collect()).unwrap_or_default();
+                    println!("restored onto a fresh database from the backup and iCloud shares alone; items: {titles:?}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    println!("restore failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         ["purge", vault_id] => {
             clear(vault_id, &[&icloud]);
             println!("remaining shares in iCloud Keychain: {}", collect(vault_id, &[&icloud]).len());
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: icloud_recovery_check check <copy of vault.db> | purge <vault_id>");
+            eprintln!("usage: icloud_recovery_check check <copy of vault.db> | restore <backup> <new vault.db> | purge <vault_id>");
             ExitCode::FAILURE
         }
     }
