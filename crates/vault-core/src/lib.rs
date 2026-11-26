@@ -208,11 +208,17 @@ impl SealedPart {
 enum Opener<'a> {
     Vault(&'a Scalar),
     Recovery(&'a RecoverySecret),
+    /// 共同復号など、別の手段で取り出した DEK。
+    Dek(&'a [u8]),
 }
 
 struct Keys<'a> {
     vault_id: &'a str,
+    /// 題名など（meta）の DEK を包む先。
     vault_public: &'a RistrettoPoint,
+    /// 秘密（secret）の DEK を包む先。Standard モードでは `vault_public` と同じ、
+    /// 分散モードでは閾値公開鍵。
+    secret_public: &'a RistrettoPoint,
     recovery_public: &'a RecoveryPublicKey,
 }
 
@@ -221,12 +227,18 @@ impl Keys<'_> {
         RecordAad { vault_id: self.vault_id.to_owned(), record_id: record_id.to_owned(), version, key_epoch, schema }
     }
 
-    fn seal_part(&self, aad: &RecordAad, plaintext: &[u8], rng: &mut (impl RngCore + CryptoRng)) -> Result<Vec<u8>, VaultError> {
+    fn seal_part(
+        &self,
+        to: &RistrettoPoint,
+        aad: &RecordAad,
+        plaintext: &[u8],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Vec<u8>, VaultError> {
         const FAIL: VaultError = VaultError::Corrupt("encryption failed");
         let label = aad.encode();
         let dek = Dek::generate(rng);
         let part = SealedPart {
-            normal: tpke::encrypt(self.vault_public, &label, dek.expose(), rng).map_err(|_| FAIL)?,
+            normal: tpke::encrypt(to, &label, dek.expose(), rng).map_err(|_| FAIL)?,
             recovery: wrap_dek(self.recovery_public, &label, dek.expose(), rng)?,
             sealed: seal_record(&dek, aad, plaintext, rng).map_err(|_| FAIL)?,
         };
@@ -240,6 +252,7 @@ impl Keys<'_> {
         let dek = match opener {
             Opener::Vault(secret) => tpke::decrypt_with_secret(secret, &part.normal, &label).map_err(|_| FAIL)?,
             Opener::Recovery(secret) => secret.unwrap_dek(&part.recovery, &label).map_err(|_| FAIL)?,
+            Opener::Dek(dek) => Zeroizing::new(dek.to_vec()),
         };
         let dek = Dek::from_slice(&dek).ok_or(FAIL)?;
         open_record(&dek, aad, &part.sealed).map_err(|_| FAIL)
@@ -263,8 +276,8 @@ impl Keys<'_> {
             version,
             key_epoch,
             deleted: false,
-            meta: self.seal_part(&self.aad(id, version, key_epoch, SCHEMA_META), &meta_json, rng)?,
-            secret: self.seal_part(&self.aad(id, version, key_epoch, SCHEMA_SECRET), &secret_json, rng)?,
+            meta: self.seal_part(self.vault_public, &self.aad(id, version, key_epoch, SCHEMA_META), &meta_json, rng)?,
+            secret: self.seal_part(self.secret_public, &self.aad(id, version, key_epoch, SCHEMA_SECRET), &secret_json, rng)?,
             updated_at: now(),
         })
     }
@@ -391,6 +404,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
         Keys {
             vault_id: &self.header.vault_id,
             vault_public: &self.header.vault_public,
+            secret_public: &self.header.vault_public,
             recovery_public: &self.header.recovery_public,
         }
     }
@@ -484,8 +498,18 @@ impl<P: HardwareKeyProvider> Vault<P> {
         let recovery_secret = reconstruct(&decoded, RECOVERY_THRESHOLD, &old.recovery_public)?;
 
         let (header, secret, new_shares) = new_keys(&provider, old.vault_id.clone(), protection, rng)?;
-        let old_keys = Keys { vault_id: &old.vault_id, vault_public: &old.vault_public, recovery_public: &old.recovery_public };
-        let new_keys = Keys { vault_id: &header.vault_id, vault_public: &header.vault_public, recovery_public: &header.recovery_public };
+        let old_keys = Keys {
+            vault_id: &old.vault_id,
+            vault_public: &old.vault_public,
+            secret_public: &old.vault_public,
+            recovery_public: &old.recovery_public,
+        };
+        let new_keys = Keys {
+            vault_id: &header.vault_id,
+            vault_public: &header.vault_public,
+            secret_public: &header.vault_public,
+            recovery_public: &header.recovery_public,
+        };
         let opener = Opener::Recovery(&recovery_secret);
         store.transaction(|s| -> Result<(), VaultError> {
             for row in s.records(false)? {
@@ -498,6 +522,77 @@ impl<P: HardwareKeyProvider> Vault<P> {
             header.save(s)
         })?;
         Ok((Self { store, provider, header, unlocked: Some(secret) }, new_shares))
+    }
+}
+
+/// 分散モード（複数端末）のための項目の暗号化と復号。
+///
+/// 保存形式は Standard モードと同じで、DEK を包む先だけが違う:
+/// 題名など（meta）は端末が各自持つ「一覧用の鍵」宛て、秘密（パスワードとメモ）は
+/// 閾値公開鍵宛てに包む。一覧や検索は端末単独ででき、秘密を開くには他の端末の協力が要る。
+pub mod records {
+    use super::*;
+
+    /// 秘密の部分を指す値。共同復号を依頼するときのラベルに使う。
+    pub const SCHEMA_SECRET: u32 = super::SCHEMA_SECRET;
+
+    /// 包む先の公開鍵。
+    pub struct RecordKeys<'a> {
+        pub vault_id: &'a str,
+        pub index_public: &'a RistrettoPoint,
+        pub threshold_public: &'a RistrettoPoint,
+        pub recovery_public: &'a RecoveryPublicKey,
+    }
+
+    impl<'a> RecordKeys<'a> {
+        fn keys(&self) -> Keys<'a> {
+            Keys {
+                vault_id: self.vault_id,
+                vault_public: self.index_public,
+                secret_public: self.threshold_public,
+                recovery_public: self.recovery_public,
+            }
+        }
+    }
+
+    pub fn new_id(rng: &mut impl RngCore) -> String {
+        random_id(rng)
+    }
+
+    /// 項目を暗号化して保存形にする。公開鍵だけでできる。
+    pub fn seal(
+        keys: &RecordKeys<'_>,
+        id: &str,
+        version: u64,
+        key_epoch: u64,
+        input: &ItemInput,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<RecordRow, VaultError> {
+        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone() };
+        let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone() };
+        keys.keys().seal_row(id, version, key_epoch, &meta, &secret, rng)
+    }
+
+    /// 一覧用の鍵で題名などを開く。その行がこの Vault のものであることの確認にもなる。
+    pub fn open_summary(keys: &RecordKeys<'_>, row: &RecordRow, index_secret: &Scalar) -> Result<ItemSummary, VaultError> {
+        let meta = keys.keys().open_meta(row, &Opener::Vault(index_secret))?;
+        Ok(ItemSummary {
+            id: row.id.clone(),
+            title: meta.title.clone(),
+            username: meta.username.clone(),
+            url: meta.url.clone(),
+            updated_at: row.updated_at,
+        })
+    }
+
+    /// 秘密の部分の鍵包（閾値公開鍵宛て）。共同復号に出すのはこれだけ。
+    pub fn secret_envelope(row: &RecordRow) -> Result<Vec<u8>, VaultError> {
+        Ok(SealedPart::from_bytes(&row.secret)?.normal.to_bytes())
+    }
+
+    /// 共同復号で得た DEK で秘密を開く。
+    pub fn open_secret(keys: &RecordKeys<'_>, row: &RecordRow, dek: &[u8]) -> Result<ItemSecret, VaultError> {
+        keys.keys().open_secret(row, &Opener::Dek(dek))
     }
 }
 

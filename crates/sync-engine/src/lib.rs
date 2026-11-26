@@ -15,9 +15,17 @@
 //! 名簿（[`Roster`]）は、利用者がその端末で承認したものだけを受け付ける。他の端末から届いた
 //! 名簿を鵜呑みにして鍵を作ることはしない。
 //!
-//! 未監査。項目の同期、状態の永続化、端末の追加・失効（鍵世代の更新）は未実装。
+//! - **一覧用の鍵の配布**: [`distribute_vault_keys`] が、題名などを開くための鍵を各端末の
+//!   ハードウェア鍵宛てに封印して配る。受け取った端末は、解錠用の鍵で封印し直して保存する。
+//! - **項目の同期**: 暗号化済みの項目を端末間でやり取りする（[`shared::SharedVault::pull`]）。
+//! - **状態の保存**: [`Node::save`] / [`Node::load`]。鍵断片と端末の署名鍵はハードウェア鍵で
+//!   封印して保存する。
+//!
+//! 未監査。端末の追加・失効（鍵世代の更新）は未実装。相手への許可の使用量は再起動で 0 に戻る。
 
 #![forbid(unsafe_code)]
+
+pub mod shared;
 
 use std::collections::BTreeMap;
 
@@ -33,7 +41,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use threshold::dkg::{self, DealerBroadcast, DealerShare, GroupPublic, KeyShare};
 use threshold::tpke::{self, Ciphertext, DecryptionShare};
-use threshold::ParticipantId;
+use storage::{RecordRow, Store};
+use threshold::{ParticipantId, RistrettoPoint, Scalar};
+use zeroize::Zeroizing;
 
 /// 端末の識別子（Ed25519 公開鍵）。P2P 通信の接続先の識別子と同じものを使う。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -157,6 +167,52 @@ pub enum Request {
     DkgCommit { roster_hash: [u8; 32], transcript: [u8; 32] },
     /// 復号シェアの依頼。
     Decrypt { record: RecordRef, envelope: Vec<u8> },
+    /// 一覧用の鍵の配布。秘密鍵は宛先端末のハードウェア鍵宛てに封印してある。
+    VaultKeys { roster_hash: [u8; 32], keys: VaultKeys },
+    /// 持っている項目の一覧（識別子と版）。
+    SyncList,
+    /// 項目の取得。
+    SyncGet { ids: Vec<String> },
+}
+
+/// 一覧用の鍵と復旧公開鍵。`sealed_index_secret` は配布時には宛先の受け取り用の鍵宛て、
+/// 保存時にはその端末の解錠用の鍵宛てに封印されている。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultKeys {
+    pub index_public: [u8; 32],
+    pub recovery_public: [u8; 32],
+    pub sealed_index_secret: Vec<u8>,
+}
+
+/// 通信で運ぶ項目 1 件（暗号化済み）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireRow {
+    pub id: String,
+    pub version: u64,
+    pub key_epoch: u64,
+    pub deleted: bool,
+    pub meta: Vec<u8>,
+    pub secret: Vec<u8>,
+    pub updated_at: u64,
+}
+
+impl From<RecordRow> for WireRow {
+    fn from(r: RecordRow) -> Self {
+        Self { id: r.id, version: r.version, key_epoch: r.key_epoch, deleted: r.deleted, meta: r.meta, secret: r.secret, updated_at: r.updated_at }
+    }
+}
+
+impl From<WireRow> for RecordRow {
+    fn from(r: WireRow) -> Self {
+        Self { id: r.id, version: r.version, key_epoch: r.key_epoch, deleted: r.deleted, meta: r.meta, secret: r.secret, updated_at: r.updated_at }
+    }
+}
+
+/// 1 回の取得で返す項目数の上限。
+const MAX_ROWS_PER_REQUEST: usize = 200;
+
+fn index_aad(roster_hash: &[u8; 32], recipient: &DeviceId) -> Vec<u8> {
+    encoding::concat(&[b"nohack/vault-keys/index/v1", roster_hash, &recipient.0])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +241,9 @@ pub enum Response {
     DkgTranscript { transcript: [u8; 32] },
     DkgCommitted,
     DecryptionShare(Vec<u8>),
+    Accepted,
+    SyncHeads(Vec<(String, u64)>),
+    SyncRows(Vec<WireRow>),
     Refused(Refusal),
 }
 
@@ -219,6 +278,16 @@ pub enum SyncError {
     Hardware,
     #[error("threshold operation failed: {0}")]
     Threshold(#[from] threshold::ThresholdError),
+    #[error("vault is locked")]
+    Locked,
+    #[error("item not found")]
+    NotFound,
+    #[error("no other device agreed to help decrypt this item")]
+    NoPeerAgreed,
+    #[error("stored state is missing or corrupt")]
+    State,
+    #[error("vault data error: {0}")]
+    Vault(String),
 }
 
 impl From<HardwareError> for SyncError {
@@ -250,23 +319,61 @@ pub struct Node<P: HardwareKeyProvider> {
     pending: Option<Active>,
     active: Option<Active>,
     policy: PeerAuthorizer,
+    /// 設定した許可の控え（保存用）。
+    grants: BTreeMap<String, Grant>,
+    identity_seed: Zeroizing<[u8; 32]>,
+    /// 解錠用の鍵。一覧用の鍵をこの鍵宛てに封印して保存する。
+    unlock: KeyHandle,
+    vault_keys: Option<VaultKeys>,
+    /// 同期に応じるための項目の置き場。
+    store: Option<Store>,
+}
+
+/// 分散 Vault を扱うのに必要な公開情報。
+pub struct VaultContext {
+    pub vault_id: String,
+    pub key_epoch: u64,
+    pub threshold_public: RistrettoPoint,
+    pub index_public: RistrettoPoint,
+    pub recovery_public: recovery_engine::RecoveryPublicKey,
+    /// 自分以外のメンバー。
+    pub peers: Vec<DeviceId>,
+}
+
+fn point(bytes: &[u8; 32]) -> Option<RistrettoPoint> {
+    curve25519_dalek::ristretto::CompressedRistretto(*bytes).decompress()
 }
 
 impl<P: HardwareKeyProvider> Node<P> {
     /// 端末の鍵を作る。鍵断片を受け取る鍵はハードウェア内に作り、取り出せない。
-    pub fn new(provider: P, rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, SyncError> {
+    /// `unlock_protection` は解錠の条件。人が使う端末では `UserVerification` にする。
+    pub fn new(
+        provider: P,
+        unlock_protection: KeyProtection,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Self, SyncError> {
         let mut seed = [0u8; 32];
         rng.fill_bytes(&mut seed);
-        Self::with_identity(provider, &seed)
+        Self::with_identity(provider, &seed, unlock_protection)
     }
 
     /// 既にある端末の署名鍵（Ed25519 の種）を使う。P2P 通信の接続鍵と同じ鍵にして、
     /// 「通信相手」と「名簿上の端末」を同じ識別子で結び付ける。
-    pub fn with_identity(provider: P, identity_seed: &[u8; 32]) -> Result<Self, SyncError> {
+    pub fn with_identity(
+        provider: P,
+        identity_seed: &[u8; 32],
+        unlock_protection: KeyProtection,
+    ) -> Result<Self, SyncError> {
         // 鍵断片の受け取りは他の端末からの要求で起きるので、本人確認なしで使える鍵にする。
         let transport = provider.generate(KeyPurpose::KeyAgreement, KeyProtection::DeviceOnly)?;
         let transport_public = provider.public_key(&transport)?;
+        let unlock = provider.generate(KeyPurpose::KeyAgreement, unlock_protection)?;
         Ok(Self {
+            grants: BTreeMap::new(),
+            identity_seed: Zeroizing::new(*identity_seed),
+            unlock,
+            vault_keys: None,
+            store: None,
             provider,
             signing: SigningKey::from_bytes(identity_seed),
             transport,
@@ -301,7 +408,104 @@ impl<P: HardwareKeyProvider> Node<P> {
 
     /// 相手の端末に与える許可を設定する。利用者の明示的な操作として呼ぶ。
     pub fn set_grant(&mut self, peer: &DeviceId, grant: Grant) {
+        self.grants.insert(peer.to_hex(), grant.clone());
         self.policy.set_grant(&peer.to_hex(), grant);
+    }
+
+    /// P2P 通信の接続鍵にも使う、端末の署名鍵の種。
+    pub fn identity_seed(&self) -> &[u8; 32] {
+        &self.identity_seed
+    }
+
+    /// 同期に応じるための項目の置き場をつなぐ。
+    pub fn attach_store(&mut self, store: Store) {
+        self.store = Some(store);
+    }
+
+    /// 分散 Vault の公開情報。鍵生成と一覧用の鍵の配布が済んでいれば返る。
+    pub fn vault_context(&self) -> Option<VaultContext> {
+        let active = self.active.as_ref()?;
+        let keys = self.vault_keys.as_ref()?;
+        let me = self.device_id();
+        Some(VaultContext {
+            vault_id: active.roster.vault_id.clone(),
+            key_epoch: active.roster.key_epoch,
+            threshold_public: active.group.public_key,
+            index_public: point(&keys.index_public)?,
+            recovery_public: recovery_engine::RecoveryPublicKey(point(&keys.recovery_public)?),
+            peers: active.roster.members.iter().map(|m| m.device).filter(|d| d != &me).collect(),
+        })
+    }
+
+    /// 一覧用の鍵を取り出す。解錠用の鍵が本人確認を求める場合はここで確認画面が出る。
+    pub fn open_index_secret(&self, reason: &str) -> Result<Zeroizing<Scalar>, SyncError> {
+        let keys = self.vault_keys.as_ref().ok_or(SyncError::NotReady)?;
+        let sealed = DeviceSealed::from_bytes(&keys.sealed_index_secret).map_err(|_| SyncError::State)?;
+        let bytes = open_on_device(&self.provider, &self.unlock, &[], b"nohack/index-key/v1", &sealed, reason)?;
+        let bytes: [u8; 32] = bytes.as_slice().try_into().map_err(|_| SyncError::State)?;
+        let secret = Option::<Scalar>::from(Scalar::from_canonical_bytes(bytes)).ok_or(SyncError::State)?;
+        Ok(Zeroizing::new(secret))
+    }
+
+    /// 一覧用の鍵を受け取って保存する。解錠用の鍵宛てに封印し直すので、以後は解錠しないと使えない。
+    fn install_vault_keys(
+        &mut self,
+        roster_hash: &[u8; 32],
+        keys: &VaultKeys,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<(), Refusal> {
+        let matches = self.active.as_ref().is_some_and(|a| &a.roster.hash() == roster_hash);
+        if !matches {
+            return Err(Refusal::NotReady);
+        }
+        // 既にある鍵を後から差し替えさせない。
+        if self.vault_keys.is_some() {
+            return Err(Refusal::Denied);
+        }
+        let sealed = DeviceSealed::from_bytes(&keys.sealed_index_secret).map_err(|_| Refusal::BadRequest)?;
+        let aad = index_aad(roster_hash, &self.device_id());
+        let secret = open_on_device(&self.provider, &self.transport, &[], &aad, &sealed, "一覧用の鍵の受け取り")
+            .map_err(|_| Refusal::BadRequest)?;
+        let scalar = <[u8; 32]>::try_from(secret.as_slice())
+            .ok()
+            .and_then(|b| Option::<Scalar>::from(Scalar::from_canonical_bytes(b)))
+            .ok_or(Refusal::BadRequest)?;
+        if RistrettoPoint::mul_base(&scalar).compress().to_bytes() != keys.index_public || point(&keys.recovery_public).is_none() {
+            return Err(Refusal::BadRequest);
+        }
+        let unlock_public = self.provider.public_key(&self.unlock).map_err(|_| Refusal::Internal)?;
+        let resealed = seal_to_public_key(&unlock_public, &[], b"nohack/index-key/v1", &secret, rng).map_err(|_| Refusal::Internal)?;
+        self.vault_keys = Some(VaultKeys {
+            index_public: keys.index_public,
+            recovery_public: keys.recovery_public,
+            sealed_index_secret: resealed.to_bytes(),
+        });
+        Ok(())
+    }
+
+    fn is_peer(&self, from: &DeviceId) -> Result<(), Refusal> {
+        let active = self.active.as_ref().ok_or(Refusal::NotReady)?;
+        (from != &self.device_id() && active.roster.member_by_device(from).is_some()).then_some(()).ok_or(Refusal::NotAMember)
+    }
+
+    fn sync_heads(&self) -> Result<Vec<(String, u64)>, Refusal> {
+        let store = self.store.as_ref().ok_or(Refusal::NotReady)?;
+        let rows = store.records(true).map_err(|_| Refusal::Internal)?;
+        Ok(rows.into_iter().map(|r| (r.id, r.version)).collect())
+    }
+
+    fn sync_rows(&self, ids: &[String]) -> Result<Vec<WireRow>, Refusal> {
+        let store = self.store.as_ref().ok_or(Refusal::NotReady)?;
+        if ids.len() > MAX_ROWS_PER_REQUEST {
+            return Err(Refusal::BadRequest);
+        }
+        let mut rows = Vec::new();
+        for id in ids {
+            if let Some(row) = store.record(id).map_err(|_| Refusal::Internal)? {
+                rows.push(row.into());
+            }
+        }
+        Ok(rows)
     }
 
     pub fn group(&self) -> Option<&GroupPublic> {
@@ -450,6 +654,13 @@ impl<P: HardwareKeyProvider> Node<P> {
             Request::Decrypt { record, envelope } => {
                 self.decryption_share(from, &record, &envelope, now, rng).map(Response::DecryptionShare)
             }
+            Request::VaultKeys { roster_hash, keys } => self
+                .approved_for(&roster_hash, from)
+                .map(|_| ())
+                .and_then(|()| self.install_vault_keys(&roster_hash, &keys, rng))
+                .map(|()| Response::Accepted),
+            Request::SyncList => self.is_peer(from).and_then(|()| self.sync_heads()).map(Response::SyncHeads),
+            Request::SyncGet { ids } => self.is_peer(from).and_then(|()| self.sync_rows(&ids)).map(Response::SyncRows),
         };
         result.unwrap_or_else(Response::Refused)
     }
@@ -544,6 +755,163 @@ pub fn run_dkg<P: HardwareKeyProvider>(
     me.group().cloned().ok_or(SyncError::NotReady)
 }
 
+/// 取りまとめ役として、一覧用の鍵と復旧鍵を作って全メンバーに配る。鍵生成の直後に 1 回だけ行う。
+///
+/// 復旧断片（2-of-3）を返す。ここでしか得られないので、利用者に控えてもらうこと。
+pub fn distribute_vault_keys<P: HardwareKeyProvider>(
+    me: &mut Node<P>,
+    network: &mut impl Network,
+    rng: &mut (impl RngCore + CryptoRng),
+) -> Result<Vec<Zeroizing<String>>, SyncError> {
+    let roster = me.active.as_ref().map(|a| a.roster.clone()).ok_or(SyncError::NotReady)?;
+    let roster_hash = roster.hash();
+    let my_id = me.device_id();
+
+    let index_secret = Zeroizing::new(Scalar::random(rng));
+    let index_public = RistrettoPoint::mul_base(&index_secret).compress().to_bytes();
+    let (recovery_secret, recovery_public) = recovery_engine::RecoverySecret::generate(rng);
+    let shares = recovery_secret
+        .split(2, 3, rng)
+        .map_err(|e| SyncError::Vault(e.to_string()))?
+        .iter()
+        .map(recovery_engine::RecoveryShare::encode)
+        .collect();
+    drop(recovery_secret);
+
+    for m in &roster.members {
+        let sealed = seal_to_public_key(&m.transport_key, &[], &index_aad(&roster_hash, &m.device), index_secret.as_bytes(), rng)?;
+        let keys = VaultKeys {
+            index_public,
+            recovery_public: recovery_public.0.compress().to_bytes(),
+            sealed_index_secret: sealed.to_bytes(),
+        };
+        let request = Request::VaultKeys { roster_hash, keys };
+        let response = if m.device == my_id { me.handle(&my_id, request, 0, rng) } else { network.call(&m.device, request)? };
+        expect(&m.device, response, |r| matches!(r, Response::Accepted).then_some(()))?;
+    }
+    Ok(shares)
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedGrant {
+    peer: String,
+    records: Vec<String>,
+    max_per_window: u64,
+    window_secs: u64,
+    max_distinct_records: u64,
+    expires_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedActive {
+    roster: Roster,
+    /// 受け取り用のハードウェア鍵宛てに封印した鍵断片。
+    sealed_share: Vec<u8>,
+    group: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    /// 受け取り用のハードウェア鍵宛てに封印した署名鍵の種。
+    sealed_identity: Vec<u8>,
+    transport: Vec<u8>,
+    unlock: Vec<u8>,
+    approved: Option<Roster>,
+    active: Option<SavedActive>,
+    vault_keys: Option<VaultKeys>,
+    grants: Vec<SavedGrant>,
+}
+
+const STATE_KEY: &str = "node";
+const IDENTITY_AAD: &[u8] = b"nohack/node/identity/v1";
+const SHARE_AAD: &[u8] = b"nohack/node/key-share/v1";
+
+impl<P: HardwareKeyProvider> Node<P> {
+    /// 状態を保存する。秘密（署名鍵の種、鍵断片）はこの端末のハードウェア鍵宛てに封印する。
+    pub fn save(&self, store: &Store, rng: &mut (impl RngCore + CryptoRng)) -> Result<(), SyncError> {
+        let seal = |aad: &[u8], secret: &[u8], rng: &mut _| -> Result<Vec<u8>, SyncError> {
+            Ok(seal_to_public_key(&self.transport_public, &[], aad, secret, rng)?.to_bytes())
+        };
+        let active = match &self.active {
+            Some(a) => Some(SavedActive {
+                roster: a.roster.clone(),
+                sealed_share: seal(SHARE_AAD, &a.share.to_bytes(), rng)?,
+                group: a.group.to_bytes(),
+            }),
+            None => None,
+        };
+        let saved = Saved {
+            sealed_identity: seal(IDENTITY_AAD, self.identity_seed.as_slice(), rng)?,
+            transport: self.transport.as_bytes().to_vec(),
+            unlock: self.unlock.as_bytes().to_vec(),
+            approved: self.approved.clone(),
+            active,
+            vault_keys: self.vault_keys.clone(),
+            grants: self
+                .grants
+                .iter()
+                .map(|(peer, g)| SavedGrant {
+                    peer: peer.clone(),
+                    records: g.records.iter().cloned().collect(),
+                    max_per_window: g.max_per_window as u64,
+                    window_secs: g.window_secs,
+                    max_distinct_records: g.max_distinct_records as u64,
+                    expires_at: g.expires_at,
+                })
+                .collect(),
+        };
+        store.set_header(STATE_KEY, &encode(&saved)).map_err(|_| SyncError::State)
+    }
+
+    /// 保存した状態から端末を復元する。保存がなければ None。別の端末のデータは開けない。
+    pub fn load(provider: P, store: &Store) -> Result<Option<Self>, SyncError> {
+        let Some(bytes) = store.header(STATE_KEY).map_err(|_| SyncError::State)? else { return Ok(None) };
+        let saved: Saved = decode(&bytes).ok_or(SyncError::State)?;
+        let transport = KeyHandle::from_bytes(KeyPurpose::KeyAgreement, saved.transport);
+        let transport_public = provider.public_key(&transport)?;
+        let open = |aad: &[u8], sealed: &[u8]| -> Result<Zeroizing<Vec<u8>>, SyncError> {
+            let sealed = DeviceSealed::from_bytes(sealed).map_err(|_| SyncError::State)?;
+            Ok(open_on_device(&provider, &transport, &[], aad, &sealed, "端末の状態の読み込み")?)
+        };
+        let seed: [u8; 32] = open(IDENTITY_AAD, &saved.sealed_identity)?.as_slice().try_into().map_err(|_| SyncError::State)?;
+        let active = match saved.active {
+            Some(a) => Some(Active {
+                share: KeyShare::from_bytes(&open(SHARE_AAD, &a.sealed_share)?).ok_or(SyncError::State)?,
+                group: GroupPublic::from_bytes(&a.group).ok_or(SyncError::State)?,
+                roster: a.roster,
+            }),
+            None => None,
+        };
+        let mut node = Self {
+            signing: SigningKey::from_bytes(&seed),
+            identity_seed: Zeroizing::new(seed),
+            transport,
+            transport_public,
+            unlock: KeyHandle::from_bytes(KeyPurpose::KeyAgreement, saved.unlock),
+            approved: saved.approved,
+            pending: None,
+            active,
+            policy: PeerAuthorizer::new(),
+            grants: BTreeMap::new(),
+            vault_keys: saved.vault_keys,
+            store: None,
+            provider,
+        };
+        for g in saved.grants {
+            let grant = Grant {
+                records: g.records.into_iter().collect(),
+                max_per_window: g.max_per_window as usize,
+                window_secs: g.window_secs,
+                max_distinct_records: g.max_distinct_records as usize,
+                expires_at: g.expires_at,
+            };
+            node.policy.set_grant(&g.peer, grant.clone());
+            node.grants.insert(g.peer, grant);
+        }
+        Ok(Some(node))
+    }
+}
+
 /// 相手に復号シェアを依頼する。
 pub fn request_decryption_share(
     network: &mut impl Network,
@@ -590,7 +958,7 @@ mod tests {
             eprintln!("Secure Enclave is not available here; skipping");
             return None;
         }
-        Some((0..n).map(|_| Node::new(SecureEnclave::new().unwrap(), &mut OsRng).unwrap()).collect())
+        Some((0..n).map(|_| Node::new(SecureEnclave::new().unwrap(), KeyProtection::DeviceOnly, &mut OsRng).unwrap()).collect())
     }
 
     fn roster(nodes: &[TestNode], threshold: u16) -> Roster {
@@ -691,7 +1059,7 @@ mod tests {
     fn outsiders_get_nothing() {
         let Some((mut nodes, roster)) = ready() else { return };
         let envelope = nodes[0].wrap(&record("github"), b"a", &mut OsRng).unwrap();
-        let outsider = Node::new(SecureEnclave::new().unwrap(), &mut OsRng).unwrap();
+        let outsider = Node::new(SecureEnclave::new().unwrap(), KeyProtection::DeviceOnly, &mut OsRng).unwrap();
         let outsider_id = outsider.device_id();
         let peer = &mut nodes[1];
         peer.set_grant(&outsider_id, grant(&["github"]));
@@ -708,7 +1076,7 @@ mod tests {
         let Some(mut nodes) = nodes(3) else { return };
         let honest = roster(&nodes, 2);
         // 取りまとめ役が、攻撃者の端末を紛れ込ませた名簿で鍵を作ろうとする
-        let attacker = Node::new(SecureEnclave::new().unwrap(), &mut OsRng).unwrap();
+        let attacker = Node::new(SecureEnclave::new().unwrap(), KeyProtection::DeviceOnly, &mut OsRng).unwrap();
         let mut padded = honest.clone();
         padded.members.push(attacker.member(4));
 
@@ -767,6 +1135,124 @@ mod tests {
         let wrong = Request::DkgCommit { roster_hash: hash, transcript: [0; 32] };
         assert_eq!(nodes[2].handle(&ids[0], wrong, 0, &mut OsRng), Response::Refused(Refusal::InvalidDkg));
         assert!(nodes[2].group().is_none());
+    }
+
+    /// `nodes[i]` を要求者にして、残りを通信相手にする。
+    fn as_requester<T>(
+        nodes: &mut [TestNode],
+        i: usize,
+        f: impl FnOnce(&mut TestNode, &mut LocalNetwork<'_, SecureEnclave, OsRng>) -> T,
+    ) -> T {
+        nodes.swap(0, i);
+        let result = {
+            let (me, mut network) = split(nodes);
+            f(me, &mut network)
+        };
+        nodes.swap(0, i);
+        result
+    }
+
+    fn item(title: &str, password: &str) -> vault_core::ItemInput {
+        vault_core::ItemInput {
+            title: title.into(),
+            username: "tester".into(),
+            url: format!("https://{title}.example"),
+            password: password.into(),
+            notes: "memo".into(),
+        }
+    }
+
+    fn wide_grant() -> Grant {
+        Grant {
+            records: Default::default(),
+            max_per_window: 100,
+            window_secs: 60,
+            max_distinct_records: 100,
+            expires_at: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn shared_vault_syncs_items_and_needs_a_peer_for_secrets() {
+        use crate::shared::SharedVault;
+        let Some((mut nodes, roster)) = ready() else { return };
+        let dir = std::path::PathBuf::from(format!("/tmp/nh-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = |i: usize| dir.join(format!("device-{i}.db"));
+        for (i, n) in nodes.iter_mut().enumerate() {
+            n.attach_store(Store::open(&db(i)).unwrap());
+        }
+        let mut vaults: Vec<SharedVault> = (0..3).map(|i| SharedVault::new(Store::open(&db(i)).unwrap())).collect();
+
+        // 一覧用の鍵と復旧鍵を配る。配布は 1 回だけで、後から差し替えられない。
+        assert!(nodes[1].vault_context().is_none());
+        let shares = as_requester(&mut nodes, 0, |me, net| distribute_vault_keys(me, net, &mut OsRng)).unwrap();
+        assert_eq!(shares.len(), 3);
+        assert!(nodes.iter().all(|n| n.vault_context().is_some()));
+        let again = as_requester(&mut nodes, 0, |me, net| distribute_vault_keys(me, net, &mut OsRng));
+        assert!(matches!(again, Err(SyncError::Refused { refusal: Refusal::Denied, .. })));
+
+        // 端末 0 で追加する。施錠中はできない。
+        assert_eq!(vaults[0].add(&nodes[0], &item("github", "hunter2"), &mut OsRng), Err(SyncError::Locked));
+        vaults[0].unlock(&nodes[0], "test").unwrap();
+        let id = vaults[0].add(&nodes[0], &item("github", "hunter2"), &mut OsRng).unwrap();
+
+        // 端末 1 が取り込み、単独で一覧を開ける
+        vaults[1].unlock(&nodes[1], "test").unwrap();
+        let from = nodes[0].device_id();
+        assert_eq!(as_requester(&mut nodes, 1, |me, net| vaults[1].pull(me, net, &from)), Ok(1));
+        assert_eq!(as_requester(&mut nodes, 1, |me, net| vaults[1].pull(me, net, &from)), Ok(0));
+        let listed = vaults[1].list(&nodes[1]).unwrap();
+        assert_eq!((listed[0].title.as_str(), listed[0].username.as_str()), ("github", "tester"));
+
+        // パスワードは、他の端末が許可するまで開けない
+        let reveal = |nodes: &mut [TestNode], vault: &SharedVault, i: usize| {
+            as_requester(nodes, i, |me, net| vault.reveal(me, net, &id, &mut OsRng).map(|s| s.password.clone()))
+        };
+        assert_eq!(reveal(&mut nodes, &vaults[1], 1), Err(SyncError::NoPeerAgreed));
+        let requester = nodes[1].device_id();
+        nodes[2].set_grant(&requester, Grant { records: [id.clone()].into(), ..wide_grant() });
+        assert_eq!(reveal(&mut nodes, &vaults[1], 1).as_deref(), Ok("hunter2"));
+
+        // 更新と削除も伝わる。古い版には戻らない。
+        vaults[0].update(&nodes[0], &id, &item("github", "new-password"), &mut OsRng).unwrap();
+        assert_eq!(as_requester(&mut nodes, 1, |me, net| vaults[1].pull(me, net, &from)), Ok(1));
+        assert_eq!(reveal(&mut nodes, &vaults[1], 1).as_deref(), Ok("new-password"));
+        let stale = nodes[2].device_id(); // 端末 2 はまだ何も持っていない
+        assert_eq!(as_requester(&mut nodes, 1, |me, net| vaults[1].pull(me, net, &stale)), Ok(0));
+        assert_eq!(reveal(&mut nodes, &vaults[1], 1).as_deref(), Ok("new-password"));
+
+        // 再起動: 端末 1 の状態を保存して読み込み直しても、同じ端末として動く
+        let store = Store::open(&db(1)).unwrap();
+        nodes[1].save(&store, &mut OsRng).unwrap();
+        let mut reloaded = Node::load(SecureEnclave::new().unwrap(), &store).unwrap().unwrap();
+        assert_eq!(reloaded.device_id(), requester);
+        assert_eq!(reloaded.group(), nodes[1].group());
+        reloaded.attach_store(Store::open(&db(1)).unwrap());
+        nodes[1] = reloaded;
+        vaults[1].lock();
+        assert_eq!(vaults[1].list(&nodes[1]), Err(SyncError::Locked));
+        vaults[1].unlock(&nodes[1], "test").unwrap();
+        assert_eq!(reveal(&mut nodes, &vaults[1], 1).as_deref(), Ok("new-password"));
+        // 保存した状態に、鍵断片や署名鍵の種がそのまま入っていない
+        let raw = store.header("node").unwrap().unwrap();
+        let seed = *nodes[1].identity_seed();
+        assert!(!raw.windows(32).any(|w| w == seed));
+
+        vaults[0].delete(&id).unwrap();
+        assert_eq!(as_requester(&mut nodes, 1, |me, net| vaults[1].pull(me, net, &from)), Ok(1));
+        assert!(vaults[1].list(&nodes[1]).unwrap().is_empty());
+        assert_eq!(reveal(&mut nodes, &vaults[1], 1), Err(SyncError::NotFound));
+
+        // 名簿にない端末は、項目の一覧も取れない
+        let outsider = Node::new(SecureEnclave::new().unwrap(), KeyProtection::DeviceOnly, &mut OsRng).unwrap();
+        assert_eq!(
+            nodes[0].handle(&outsider.device_id(), Request::SyncList, 0, &mut OsRng),
+            Response::Refused(Refusal::NotAMember)
+        );
+        let _ = roster;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

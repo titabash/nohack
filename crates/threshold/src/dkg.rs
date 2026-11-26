@@ -107,6 +107,54 @@ pub struct GroupPublic {
     pub transcript: [u8; 32],
 }
 
+impl KeyShare {
+    /// 保存用のバイト列。必ずハードウェア鍵で封印してから保存すること。
+    pub fn to_bytes(&self) -> zeroize::Zeroizing<Vec<u8>> {
+        let mut out = self.id.get().to_le_bytes().to_vec();
+        out.extend_from_slice(self.secret.as_bytes());
+        zeroize::Zeroizing::new(out)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let id = ParticipantId::new(u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?))?;
+        let secret = Option::<Scalar>::from(Scalar::from_canonical_bytes(bytes.get(2..)?.try_into().ok()?))?;
+        Some(Self { id, secret })
+    }
+}
+
+impl GroupPublic {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = (self.threshold as u16).to_le_bytes().to_vec();
+        out.extend_from_slice(self.public_key.compress().as_bytes());
+        out.extend_from_slice(&self.transcript);
+        out.extend_from_slice(&(self.verification_keys.len() as u16).to_le_bytes());
+        for (id, vk) in &self.verification_keys {
+            out.extend_from_slice(&id.get().to_le_bytes());
+            out.extend_from_slice(vk.compress().as_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        use curve25519_dalek::ristretto::CompressedRistretto;
+        let point = |b: &[u8]| CompressedRistretto::from_slice(b).ok()?.decompress();
+        let threshold = usize::from(u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?));
+        let public_key = point(bytes.get(2..34)?)?;
+        let transcript: [u8; 32] = bytes.get(34..66)?.try_into().ok()?;
+        let count = usize::from(u16::from_le_bytes(bytes.get(66..68)?.try_into().ok()?));
+        let rest = bytes.get(68..)?;
+        if rest.len() != count * 34 {
+            return None;
+        }
+        let mut verification_keys = BTreeMap::new();
+        for entry in rest.chunks_exact(34) {
+            let id = ParticipantId::new(u16::from_le_bytes([entry[0], entry[1]]))?;
+            verification_keys.insert(id, point(&entry[2..])?);
+        }
+        (verification_keys.len() == count).then_some(Self { threshold, public_key, verification_keys, transcript })
+    }
+}
+
 fn check_parameters(threshold: usize, participants: &[ParticipantId]) -> Result<(), ThresholdError> {
     let unique: BTreeSet<_> = participants.iter().collect();
     if unique.len() != participants.len() {
@@ -328,6 +376,17 @@ pub(crate) mod tests {
         broadcasts[2].proof_of_possession = broadcasts[1].proof_of_possession.clone();
         let err = finalize(b"s", participants[0], 2, &participants, &broadcasts, &mine).err();
         assert_eq!(err, Some(ThresholdError::InvalidBroadcast(3)));
+    }
+
+    #[test]
+    fn stored_forms_round_trip() {
+        let (shares, group) = run(b"s", 2, &ids(&[1, 2, 3]));
+        assert_eq!(GroupPublic::from_bytes(&group.to_bytes()), Some(group.clone()));
+        assert_eq!(GroupPublic::from_bytes(&group.to_bytes()[..70]), None);
+        let restored = KeyShare::from_bytes(&shares[0].to_bytes()).unwrap();
+        assert_eq!((restored.id, restored.secret), (shares[0].id, shares[0].secret));
+        assert!(KeyShare::from_bytes(&[0u8; 34]).is_none());
+        assert!(DealerBroadcast::from_bytes(&[1, 0, 2, 0]).is_none());
     }
 
     #[test]

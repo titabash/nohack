@@ -194,7 +194,7 @@ mod tests {
             return None;
         };
         let seed = SecretKey::generate().to_bytes();
-        let node = Node::with_identity(se, &seed).unwrap();
+        let node = Node::with_identity(se, &seed, hardware_security::KeyProtection::DeviceOnly).unwrap();
         Some(P2pNode::spawn(node, &seed, Connectivity::DirectOnly).await.unwrap())
     }
 
@@ -279,11 +279,88 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn shared_vault_works_over_quic() {
+        use storage::Store;
+        use sync_engine::shared::SharedVault;
+        use sync_engine::distribute_vault_keys;
+
+        let (Some(a), Some(b), Some(c)) = (device().await, device().await, device().await) else { return };
+        let devices = [&a, &b, &c];
+        let dir = std::path::PathBuf::from(format!("/tmp/nh-p2p-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = |i: usize| dir.join(format!("device-{i}.db"));
+
+        let roster = Roster {
+            vault_id: "vault-1".into(),
+            key_epoch: 1,
+            threshold: 2,
+            members: devices.iter().enumerate().map(|(i, d)| d.node().lock().unwrap().member(i as u16 + 1)).collect(),
+        };
+        for (i, d) in devices.iter().enumerate() {
+            let node = d.node();
+            let mut node = node.lock().unwrap();
+            node.approve_roster(roster.clone()).unwrap();
+            node.attach_store(Store::open(&db(i)).unwrap());
+        }
+
+        // a: 鍵生成 → 一覧用の鍵の配布 → 項目の追加
+        let (node_a, mut net_a, roster_a, db_a) = (a.node(), a.network([b.addr(), c.addr()]), roster.clone(), db(0));
+        let id = tokio::task::spawn_blocking(move || {
+            let mut me = node_a.lock().unwrap();
+            run_dkg(&mut me, &roster_a, &mut net_a, 0, &mut OsRng).unwrap();
+            assert_eq!(distribute_vault_keys(&mut me, &mut net_a, &mut OsRng).unwrap().len(), 3);
+            let mut vault = SharedVault::new(Store::open(&db_a).unwrap());
+            vault.unlock(&me, "test").unwrap();
+            let input = vault_core::ItemInput {
+                title: "github".into(),
+                username: "tester".into(),
+                url: "https://github.com".into(),
+                password: "hunter2".into(),
+                notes: String::new(),
+            };
+            vault.add(&me, &input, &mut OsRng).unwrap()
+        })
+        .await
+        .unwrap();
+
+        // c が b に、この項目だけを許可する
+        c.node().lock().unwrap().set_grant(
+            &b.device_id(),
+            Grant {
+                records: [id.clone()].into(),
+                max_per_window: 5,
+                window_secs: 60,
+                max_distinct_records: 5,
+                expires_at: u64::MAX,
+            },
+        );
+
+        // b: a から取り込み、一覧は単独で、パスワードは c の協力で開く
+        let (node_b, mut net_b, a_id, db_b) = (b.node(), b.network([a.addr(), c.addr()]), a.device_id(), db(1));
+        tokio::task::spawn_blocking(move || {
+            let me = node_b.lock().unwrap();
+            let mut vault = SharedVault::new(Store::open(&db_b).unwrap());
+            vault.unlock(&me, "test").unwrap();
+            assert_eq!(vault.pull(&me, &mut net_b, &a_id), Ok(1));
+            assert_eq!(vault.list(&me).unwrap()[0].title, "github");
+            assert_eq!(vault.reveal(&me, &mut net_b, &id, &mut OsRng).unwrap().password, "hunter2");
+        })
+        .await
+        .unwrap();
+
+        for d in [a, b, c] {
+            d.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn identity_must_match_and_unknown_peers_are_unreachable() {
         let Ok(se) = SecureEnclave::new() else { return };
         let seed = SecretKey::generate().to_bytes();
         let other = SecretKey::generate().to_bytes();
-        let node = Node::with_identity(se, &seed).unwrap();
+        let node = Node::with_identity(se, &seed, hardware_security::KeyProtection::DeviceOnly).unwrap();
         assert!(matches!(
             P2pNode::spawn(node, &other, Connectivity::DirectOnly).await,
             Err(TransportError::IdentityMismatch)
