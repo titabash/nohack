@@ -1,0 +1,17 @@
+[package]
+name = "cloud-microsoft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cloud-oauth.workspace = true
+recovery-engine.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "query"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+cloud-oauth = { workspace = true, features = ["fake-server"] }
+serde_json.workspace = true
+url.workspace = true

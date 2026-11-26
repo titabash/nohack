@@ -11,6 +11,9 @@
 //!   復旧できるが、そのクラウドを破られると開かれる（同期されるパスキーと同じ前提）。
 //! - クラウドなし: 端末に 1 個。残りの 2 個は利用者が控える。
 //!
+//! 「クラウドが 2 つ」と数えるのは、提供元（[`Provider`]）が異なる場合だけ。同じ提供元の
+//! 置き場所を 2 つ使っても、そのアカウントを破られれば両方とも失うので、1 つと数える。
+//!
 //! どの場合も、運営元のサーバーには何も置かない。
 
 use zeroize::Zeroizing;
@@ -24,10 +27,22 @@ pub enum StoreError {
     Failed(String),
 }
 
+/// 置き場所の提供元。守りの独立性を判定するのに使う。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Provider {
+    /// この端末の中。
+    Device,
+    Apple,
+    Google,
+    Microsoft,
+}
+
 /// 復旧断片を 1 か所に預ける先。1 つの Vault につき、複数の断片を番号付きで預けられる。
 pub trait ShareStore {
     /// 画面に出す名前（「この端末」「iCloud キーチェーン」など）。
     fn label(&self) -> &str;
+    /// 提供元。同じ提供元の置き場所は、独立した守りとして数えない。
+    fn provider(&self) -> Provider;
     /// いま使えるか。預ける前の確認に使う。
     fn is_available(&self) -> bool;
     fn put(&self, vault_id: &str, slot: u8, share: &str) -> Result<(), StoreError>;
@@ -68,7 +83,13 @@ pub fn place(
     device: &dyn ShareStore,
     clouds: &[&dyn ShareStore],
 ) -> Placement {
-    let available: Vec<&dyn ShareStore> = clouds.iter().copied().filter(|c| c.is_available()).collect();
+    // 使える置き場所のうち、提供元が重ならないものだけを順に選ぶ。
+    let mut available: Vec<&dyn ShareStore> = Vec::new();
+    for cloud in clouds.iter().copied().filter(|c| c.is_available() && c.provider() != Provider::Device) {
+        if !available.iter().any(|chosen| chosen.provider() == cloud.provider()) {
+            available.push(cloud);
+        }
+    }
     // (預け先, 番号) の割り当て。断片の順に対応する。
     let targets: Vec<Option<(&dyn ShareStore, u8)>> = match available.as_slice() {
         [a, b, ..] => vec![Some((device, 0)), Some((*a, 0)), Some((*b, 0))],
@@ -130,6 +151,7 @@ mod tests {
 
     /// テスト用の置き場所。`broken` なら書き込みに失敗する。
     struct Memory {
+        provider: Provider,
         label: &'static str,
         available: bool,
         broken: bool,
@@ -138,13 +160,22 @@ mod tests {
 
     impl Memory {
         fn new(label: &'static str) -> Self {
-            Self { label, available: true, broken: false, items: RefCell::default() }
+            let provider = match label {
+                "device" => Provider::Device,
+                "apple" | "apple-2" => Provider::Apple,
+                "microsoft" => Provider::Microsoft,
+                _ => Provider::Google,
+            };
+            Self { provider, label, available: true, broken: false, items: RefCell::default() }
         }
     }
 
     impl ShareStore for Memory {
         fn label(&self) -> &str {
             self.label
+        }
+        fn provider(&self) -> Provider {
+            self.provider
         }
         fn is_available(&self) -> bool {
             self.available
@@ -193,6 +224,26 @@ mod tests {
         assert!(recovers(&collect("v", &[&device, &google]), &public));
         // 別の Vault の断片は出てこない
         assert!(collect("other", &[&device, &apple, &google]).is_empty());
+    }
+
+    #[test]
+    fn two_stores_from_the_same_provider_count_as_one_cloud() {
+        let (device, apple, apple_2) = (Memory::new("device"), Memory::new("apple"), Memory::new("apple-2"));
+        let (shares, public) = shares();
+        let placed = place("v", shares, &device, &[&apple, &apple_2]);
+        // 同じ提供元を 2 つ並べても「2 つのクラウド」にはならず、2 つ目は使われない
+        assert_eq!(placed.tier, Tier::SingleCloud);
+        assert_eq!(placed.stored_in, ["device", "apple", "apple"]);
+        assert!(collect("v", &[&apple_2]).is_empty());
+        assert!(recovers(&collect("v", &[&apple]), &public));
+
+        // 提供元が違う置き場所が後ろにあれば、それが 2 つ目として選ばれる
+        let (device, apple, apple_2, microsoft) =
+            (Memory::new("device"), Memory::new("apple"), Memory::new("apple-2"), Memory::new("microsoft"));
+        let (shares, _) = self::shares();
+        let placed = place("v", shares, &device, &[&apple, &apple_2, &microsoft]);
+        assert_eq!(placed.tier, Tier::TwoClouds);
+        assert_eq!(placed.stored_in, ["device", "apple", "microsoft"]);
     }
 
     #[test]

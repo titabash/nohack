@@ -585,9 +585,33 @@ dependencies = [
 name = "cloud-google"
 version = "0.0.0"
 dependencies = [
+ "cloud-oauth",
+ "recovery-engine",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "cloud-microsoft"
+version = "0.0.0"
+dependencies = [
+ "cloud-oauth",
+ "recovery-engine",
+ "reqwest",
+ "serde_json",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "cloud-oauth"
+version = "0.0.0"
+dependencies = [
  "base64 0.22.1",
  "rand_core 0.6.4",
- "recovery-engine",
  "reqwest",
  "rustls",
  "serde",
@@ -1054,6 +1078,8 @@ dependencies = [
  "arboard",
  "browser-protocol",
  "cloud-google",
+ "cloud-microsoft",
+ "cloud-oauth",
  "hardware-security",
  "hex",
  "p2p-transport",

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use hardware_security::sealing::{open_on_device, seal_to_device, DeviceSealed};
 use hardware_security::{HardwareKeyProvider, KeyHandle, KeyProtection, KeyPurpose};
 use rand_core::OsRng;
-use recovery_engine::placement::{ShareStore, StoreError};
+use recovery_engine::placement::{Provider, ShareStore, StoreError};
 use zeroize::Zeroizing;
 
 const AAD: &[u8] = b"nohack/recovery-share/device/v1";
@@ -41,6 +41,10 @@ fn failed(what: &str) -> StoreError {
 impl<P: HardwareKeyProvider> ShareStore for DeviceShareStore<P> {
     fn label(&self) -> &str {
         "この端末"
+    }
+
+    fn provider(&self) -> Provider {
+        Provider::Device
     }
 
     fn is_available(&self) -> bool {

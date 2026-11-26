@@ -11,7 +11,7 @@
 //! 権限のない開発ビルドやテストでは「使えない」になり、何も読み書きしない。
 
 use hardware_security::keychain;
-use recovery_engine::placement::{ShareStore, StoreError};
+use recovery_engine::placement::{Provider, ShareStore, StoreError};
 use zeroize::Zeroizing;
 
 const SERVICE: &str = "com.moontechnica.nohack.recovery";
@@ -49,6 +49,15 @@ impl ShareStore for KeychainShareStore {
             "iCloud キーチェーン"
         } else {
             "この端末のキーチェーン"
+        }
+    }
+
+    fn provider(&self) -> Provider {
+        // 同期しない場合は、この端末の中にあるだけ。
+        if self.synchronizable {
+            Provider::Apple
+        } else {
+            Provider::Device
         }
     }
 
@@ -91,6 +100,9 @@ mod tests {
         impl ShareStore for Device {
             fn label(&self) -> &str {
                 "device"
+            }
+            fn provider(&self) -> Provider {
+                Provider::Device
             }
             fn is_available(&self) -> bool {
                 true

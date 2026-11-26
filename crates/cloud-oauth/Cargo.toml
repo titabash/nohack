@@ -1,0 +1,22 @@
+[package]
+name = "cloud-oauth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# テスト用の模擬サーバー（製品には入れない）。
+fake-server = []
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "form", "query", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rand_core.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zeroize.workspace = true
+base64 = "0.22"

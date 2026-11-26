@@ -100,6 +100,8 @@ enum Screen {
     Locked,
     Recover,
     List,
+    /// 復旧の守りやバックアップの状態。
+    Settings,
     Edit(Option<Item>),
 }
 
@@ -115,9 +117,19 @@ struct Ctx {
     shared: RwSignal<bool>,
     backup: RwSignal<String>,
     backup_found: RwSignal<bool>,
+    /// クラウドのアカウントの接続状況。
+    cloud: RwSignal<Option<CloudStatus>>,
 }
 
 impl Ctx {
+    fn refresh_cloud(self) {
+        spawn_local(async move {
+            if let Ok(found) = invoke::<CloudStatus>("cloud_status", &NoArgs {}).await {
+                self.cloud.set(Some(found));
+            }
+        })
+    }
+
     fn go(self, screen: Screen) {
         self.error.set(None);
         self.notice.set(None);
@@ -130,7 +142,7 @@ impl Ctx {
             self.go(Screen::List);
             let places = info.stored_in.join("、");
             self.notice.set(Some(format!(
-                "復旧の準備ができました（保存先: {places}）。控えるものはありません。iCloud キーチェーンが有効になっていることを、システム設定で確かめてください。"
+                "復旧の準備ができました（保存先: {places}）。控えるものはありません。iCloud キーチェーンを使っている場合は、システム設定で有効になっていることを確かめてください。"
             )));
         } else {
             self.go(Screen::Shares(info));
@@ -175,11 +187,19 @@ fn Field(
     value: RwSignal<String>,
     #[prop(default = "text")] kind: &'static str,
     #[prop(default = "")] placeholder: &'static str,
+    #[prop(default = false)] focus: bool,
 ) -> impl IntoView {
+    let input = NodeRef::<leptos::html::Input>::new();
+    if focus {
+        input.on_load(|el| {
+            let _ = el.focus();
+        });
+    }
     view! {
         <label class="field">
             <span>{label}</span>
             <input
+                node_ref=input
                 type=kind
                 placeholder=placeholder
                 autocomplete="off"
@@ -191,6 +211,31 @@ fn Field(
     }
 }
 
+/// 「取りやめる」を押すと、複数端末の準備をやめて最初の画面へ戻す見出し。
+#[component]
+fn PageHeadAction(title: &'static str, label: &'static str) -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let cancel = move |_| ctx.run("shared_cancel", NoArgs {}, move |_: ()| ctx.go(Screen::Setup));
+    view! {
+        <div class="page-head">
+            <h1>{title}</h1>
+            <button class="link end" type="button" on:click=cancel>{label}</button>
+        </div>
+    }
+}
+
+/// 戻るボタンつきの見出し。
+#[component]
+fn PageHead(title: &'static str, back: Screen) -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    view! {
+        <div class="page-head">
+            <button class="link back" type="button" on:click=move |_| ctx.go(back.clone())>"‹ 戻る"</button>
+            <h1>{title}</h1>
+        </div>
+    }
+}
+
 #[component]
 fn Setup() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
@@ -198,28 +243,44 @@ fn Setup() -> impl IntoView {
     let share = move |_| ctx.run("shared_start", NoArgs {}, move |_: ()| ctx.go(Screen::Pairing));
     view! {
         <div class="panel">
-            <h1>"Vault を作成"</h1>
+            <div class="brand">
+                <div class="logo" aria-hidden="true">"N"</div>
+                <h1>"NoHack へようこそ"</h1>
+            </div>
             <p class="hint">
-                "ロック解除は Touch ID、使えないときは Mac のログインパスワードで行います。アプリ専用のパスワードはありません。運営元は復元できません。"
+                "運営元にも預けずに守ります。ロック解除は Touch ID（使えないときは Mac のログインパスワード）で、アプリ専用のパスワードはありません。"
             </p>
             <Show when=move || ctx.backup_found.get()>
                 <div class="choice">
-                    <strong>"バックアップから復元する"</strong>
-                    <span>"以前の端末のバックアップが見つかりました。項目をこの Mac に復元します。"</span>
+                    <div class="choice-head">
+                        <strong>"バックアップから復元"</strong>
+                        <span class="tag">"見つかりました"</span>
+                    </div>
+                    <span>"以前の端末のバックアップを、この Mac に戻します。"</span>
                     <button class="primary" on:click=move |_| ctx.go(Screen::Restore)>"復元する"</button>
                 </div>
             </Show>
             <div class="choice">
-                <strong>"複数の端末で使う"</strong>
-                <span>
-                    "鍵を端末に分けて持ちます。パスワードを開くには、もう 1 台の端末の協力が必要です。1 台を乗っ取られても、パスワードをまとめて奪われません。"
-                </span>
-                <button class="primary" disabled=move || ctx.busy.get() on:click=share>"複数の端末で始める"</button>
+                <div class="choice-head">
+                    <strong>"この Mac だけで使う"</strong>
+                    <span class="tag">"かんたん"</span>
+                </div>
+                <span>"この Mac の Secure Enclave で守ります。解錠中に Mac を乗っ取られると、全項目を読まれます。"</span>
+                <button
+                    class:primary=move || !ctx.backup_found.get()
+                    disabled=move || ctx.busy.get()
+                    on:click=create
+                >
+                    "この Mac で始める"
+                </button>
             </div>
             <div class="choice">
-                <strong>"この Mac だけで使う"</strong>
-                <span>"この Mac の Secure Enclave だけで守ります。解錠中にこの Mac を乗っ取られると、全項目を読まれます。"</span>
-                <button disabled=move || ctx.busy.get() on:click=create>"この Mac だけで始める"</button>
+                <div class="choice-head">
+                    <strong>"複数の端末で使う"</strong>
+                    <span class="tag">"より安全"</span>
+                </div>
+                <span>"鍵を端末に分けて持ちます。1 台を乗っ取られても、まとめて奪われません。"</span>
+                <button disabled=move || ctx.busy.get() on:click=share>"複数の端末で始める"</button>
             </div>
         </div>
     }
@@ -255,7 +316,6 @@ fn PairingScreen() -> impl IntoView {
     let accept = move |_| ctx.run("shared_accept", NoArgs {}, move |_: ()| ctx.notice.set(None));
     let reject = move |_| ctx.run("shared_reject", NoArgs {}, move |_: ()| ctx.notice.set(None));
     let create = move |_| ctx.run("shared_create", NoArgs {}, move |info: RecoveryInfo| ctx.show_recovery(info));
-    let cancel = move |_| ctx.run("shared_cancel", NoArgs {}, move |_: ()| ctx.go(Screen::Setup));
 
     let roster = |title: &'static str, r: Roster| {
         view! {
@@ -269,7 +329,7 @@ fn PairingScreen() -> impl IntoView {
 
     view! {
         <div class="panel">
-            <h1>"端末をつなぐ"</h1>
+            <PageHeadAction title="端末をつなぐ" label="取りやめる" />
             {move || match pairing() {
                 None => view! { <p class="hint">"準備しています…"</p> }.into_any(),
                 // 他の端末から構成が届いている: 確認コードを確かめて承認する
@@ -305,14 +365,14 @@ fn PairingScreen() -> impl IntoView {
                 }
                 // まだ何も決まっていない: コードを交換する
                 Some(p) => view! {
-                    <p class="hint">
-                        "1. 各端末でこの画面を開き、それぞれのコードをコピーします。2. どれか 1 台に、他の端末のコードを貼り付けて構成を作ります。"
-                    </p>
-                    <div class="share">
-                        <span>"この端末のコード"</span>
-                        <code class="code">{p.code}</code>
-                    </div>
-                    <button disabled=move || ctx.busy.get() on:click=copy>"この端末のコードをコピー"</button>
+                    <section class="card">
+                        <h2>"手順 1　この端末のコードを渡す"</h2>
+                        <p class="hint small">"各端末でこの画面を開き、それぞれのコードをコピーして、構成を作る 1 台に送ります。"</p>
+                        <code class="code box">{p.code}</code>
+                        <button disabled=move || ctx.busy.get() on:click=copy>"この端末のコードをコピー"</button>
+                    </section>
+                    <section class="card">
+                    <h2>"手順 2　構成を作る（1 台だけで行う）"</h2>
                     <label class="field">
                         <span>"他の端末のコード（1 行に 1 つ）"</span>
                         <textarea
@@ -324,10 +384,10 @@ fn PairingScreen() -> impl IntoView {
                         ></textarea>
                     </label>
                     <button class="primary" disabled=move || ctx.busy.get() on:click=propose>"この構成を他の端末に送る"</button>
+                    </section>
                 }
                 .into_any(),
             }}
-            <button class="link" type="button" on:click=cancel>"取りやめる"</button>
         </div>
     }
 }
@@ -356,7 +416,7 @@ fn Shares(info: RecoveryInfo) -> impl IntoView {
                 .map(|(i, share)| {
                     view! {
                         <div class="share">
-                            <span>{format!("断片 {}", i + 1)}</span>
+                            <span>{format!("断片 {} / {}", i + 1, count)}</span>
                             <code>{share}</code>
                         </div>
                     }
@@ -377,16 +437,21 @@ fn Shares(info: RecoveryInfo) -> impl IntoView {
 fn Locked() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let unlock = move |_| ctx.run("unlock", NoArgs {}, move |_: ()| ctx.go(Screen::List));
+    let button = NodeRef::<leptos::html::Button>::new();
+    button.on_load(|el| {
+        let _ = el.focus();
+    });
     view! {
-        <div class="panel">
-            <h1>"ロック中"</h1>
+        <div class="panel center">
+            <div class="lock-icon" aria-hidden="true">"🔒"</div>
+            <h1>"NoHack はロック中です"</h1>
             <p class="hint">"Touch ID、または Mac のログインパスワードで解除します。"</p>
-            <button class="primary" disabled=move || ctx.busy.get() on:click=unlock>
-                {move || if ctx.busy.get() { "本人確認を待っています…" } else { "ロック解除" }}
+            <button node_ref=button class="primary big" disabled=move || ctx.busy.get() on:click=unlock>
+                {move || if ctx.busy.get() { "本人確認を待っています…" } else { "ロックを解除" }}
             </button>
             <Show when=move || !ctx.shared.get()>
                 <button class="link" type="button" on:click=move |_| ctx.go(Screen::Recover)>
-                    "復旧断片で復旧する"
+                    "解除できないときは、復旧断片で復旧する"
                 </button>
             </Show>
         </div>
@@ -409,14 +474,13 @@ fn Recover() -> impl IntoView {
     };
     view! {
         <form class="panel" on:submit=submit>
-            <h1>"復旧"</h1>
+            <PageHead title="復旧" back=Screen::Locked />
             <p class="hint">
                 "復旧断片で Vault を開き直し、この Mac の新しい鍵に結び付けます。完了すると古い断片は使えなくなり、新しい断片が発行されます。"
             </p>
-            <Field label="復旧断片（1 個目）" value=first placeholder="nhr1-…" />
+            <Field label="復旧断片（1 個目）" value=first placeholder="nhr1-…" focus=true />
             <Field label="復旧断片（2 個目。この Mac に保存した断片が残っていれば不要）" value=second placeholder="nhr1-…" />
-            <button class="primary" type="submit" disabled=move || ctx.busy.get()>"復旧する"</button>
-            <button class="link" type="button" on:click=move |_| ctx.go(Screen::Locked)>"戻る"</button>
+            <button class="primary big" type="submit" disabled=move || ctx.busy.get()>"復旧する"</button>
         </form>
     }
 }
@@ -438,70 +502,144 @@ fn Restore() -> impl IntoView {
     };
     view! {
         <form class="panel" on:submit=submit>
-            <h1>"バックアップから復元"</h1>
+            <PageHead title="バックアップから復元" back=Screen::Setup />
             <p class="hint">
                 "バックアップと復旧断片で、項目をこの Mac に復元します。復旧断片が iCloud キーチェーンなどに保存されていれば、何も入力せずに「復元する」を押してください。"
             </p>
             <Field label="復旧断片（控えている場合）" value=first placeholder="nhr1-…" />
             <Field label="復旧断片（2 個目）" value=second placeholder="nhr1-…" />
-            <button class="primary" type="submit" disabled=move || ctx.busy.get()>"復元する"</button>
-            <button class="link" type="button" on:click=move |_| ctx.go(Screen::Setup)>"戻る"</button>
+            <button class="primary big" type="submit" disabled=move || ctx.busy.get()>"復元する"</button>
         </form>
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Deserialize)]
-struct GoogleStatus {
+#[derive(Clone, PartialEq, Deserialize)]
+struct AccountStatus {
+    id: String,
+    name: String,
     configured: bool,
     connected: bool,
 }
 
-/// 復旧の守りを強くする案内。Google の接続が設定されたビルドで、単独の Vault のときだけ出す。
+#[derive(Clone, PartialEq, Deserialize)]
+struct CloudStatus {
+    apple: bool,
+    accounts: Vec<AccountStatus>,
+}
+
+#[derive(Serialize)]
+struct AccountArgs {
+    account: String,
+}
+
+/// 接続済みのアカウントと、まだ接続できるアカウント。
+fn cloud_summary(found: &CloudStatus) -> (Vec<AccountStatus>, Vec<AccountStatus>, usize) {
+    let connected: Vec<AccountStatus> = found.accounts.iter().filter(|a| a.connected).cloned().collect();
+    let offered: Vec<AccountStatus> = found.accounts.iter().filter(|a| a.configured && !a.connected).cloned().collect();
+    let clouds = usize::from(found.apple) + connected.len();
+    (connected, offered, clouds)
+}
+
+/// 復旧の守りを強くできる状態か（単独の Vault で、提供元の違うクラウドが 2 つ未満で、接続できる先がある）。
+fn can_strengthen(ctx: Ctx) -> bool {
+    !ctx.shared.get()
+        && ctx.cloud.get().is_some_and(|found| {
+            let (_, offered, clouds) = cloud_summary(&found);
+            clouds < 2 && !offered.is_empty()
+        })
+}
+
+/// 復旧断片をどこに預けているかと、接続するアカウントの操作。単独の Vault のときだけ出す。
 #[component]
 fn RecoveryStrength() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
-    let google = RwSignal::new(None::<GoogleStatus>);
-    let refresh = move || {
-        spawn_local(async move {
-            if let Ok(status) = invoke::<GoogleStatus>("google_status", &NoArgs {}).await {
-                google.set(Some(status));
-            }
-        })
-    };
-    refresh();
-    let connect = move |_| {
-        ctx.notice.set(Some("ブラウザが開きます。Google アカウントでサインインし、アクセスを許可してください。".into()));
-        ctx.run("google_connect", NoArgs {}, move |info: RecoveryInfo| {
+    let connect = move |account: AccountStatus| {
+        ctx.notice.set(Some(format!("ブラウザが開きます。{}でサインインし、アクセスを許可してください。", account.name)));
+        ctx.run("cloud_connect", AccountArgs { account: account.id }, move |info: RecoveryInfo| {
             ctx.show_recovery(info);
-            refresh();
+            ctx.refresh_cloud();
         });
     };
-    let disconnect = move |_| {
-        ctx.run("google_disconnect", NoArgs {}, move |info: RecoveryInfo| {
+    let disconnect = move |account: AccountStatus| {
+        ctx.run("cloud_disconnect", AccountArgs { account: account.id }, move |info: RecoveryInfo| {
             ctx.show_recovery(info);
-            refresh();
+            ctx.refresh_cloud();
         });
     };
     view! {
-        {move || match google.get() {
-            Some(GoogleStatus { configured: true, connected: false }) if !ctx.shared.get() => view! {
-                <div class="choice">
-                    <span>
-                        "復旧の守りを強くできます。Google アカウントを接続すると、復旧断片を Apple と Google に分けて保存し、どちらか片方を破られても開けなくなります。"
-                    </span>
-                    <button disabled=move || ctx.busy.get() on:click=connect>"Google アカウントを接続"</button>
-                </div>
+        {move || {
+            let Some(found) = ctx.cloud.get() else { return ().into_any() };
+            if ctx.shared.get() {
+                return view! {
+                    <section class="card">
+                        <h2>"復旧の守り"</h2>
+                        <p class="hint">"複数の端末で使っているため、鍵は端末に分かれています。クラウドのアカウントは使いません。"</p>
+                    </section>
+                }
+                .into_any();
             }
-            .into_any(),
-            Some(GoogleStatus { connected: true, .. }) if !ctx.shared.get() => view! {
-                <p class="hint">
-                    "復旧: Google アカウントに接続済み "
-                    <button class="link" type="button" on:click=disconnect>"接続を解除"</button>
-                </p>
+            let (connected, offered, clouds) = cloud_summary(&found);
+            let level = if clouds >= 2 {
+                view! { <p class="ok">"強化: 別々の会社に分けて保存しています。どちらか 1 社を破られても開けません。"</p> }.into_any()
+            } else if clouds == 1 {
+                view! { <p class="hint">"標準: 1 つのクラウドに保存しています。もう 1 社のアカウントを足すと、より安全になります。"</p> }.into_any()
+            } else {
+                view! { <p class="hint">"クラウドには保存していません。足りない分は、控えた復旧断片で復旧します。"</p> }.into_any()
+            };
+            view! {
+                <section class="card">
+                    <h2>"復旧の守り"</h2>
+                    {level}
+                    {found.apple.then(|| view! { <p class="hint small">"iCloud キーチェーン: 使えます"</p> })}
+                    {connected.into_iter().map(|account| {
+                        let label = format!("{}: 接続済み", account.name);
+                        view! {
+                            <div class="status-line">
+                                <span class="small">{label}</span>
+                                <button class="link" type="button" on:click=move |_| disconnect(account.clone())>"接続を解除"</button>
+                            </div>
+                        }
+                    }).collect_view()}
+                    {(clouds < 2).then(|| offered.into_iter().map(|account| {
+                        let label = format!("{}を接続", account.name);
+                        view! {
+                            <button disabled=move || ctx.busy.get() on:click=move |_| connect(account.clone())>{label}</button>
+                        }
+                    }).collect_view())}
+                </section>
             }
-            .into_any(),
-            _ => ().into_any(),
+            .into_any()
         }}
+    }
+}
+
+#[component]
+fn Settings() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    ctx.refresh_cloud();
+    view! {
+        <div class="panel">
+            <PageHead title="設定" back=Screen::List />
+            <RecoveryStrength />
+            <section class="card">
+                <h2>"バックアップ"</h2>
+                {move || match ctx.backup.get().as_str() {
+                    "ok" => view! { <p class="ok">"最新の状態を保存しています。"</p> }.into_any(),
+                    "failed" => view! { <p class="banner error">"バックアップを保存できませんでした。"</p> }.into_any(),
+                    _ => view! { <p class="hint">"保存先がないため、バックアップは作っていません。"</p> }.into_any(),
+                }}
+            </section>
+            <section class="card">
+                <h2>"この端末"</h2>
+                <p class="hint">
+                    {move || if ctx.shared.get() {
+                        "複数の端末で使うモードです。"
+                    } else {
+                        "この Mac だけで使うモードです。"
+                    }}
+                </p>
+            </section>
+        </div>
     }
 }
 
@@ -510,12 +648,28 @@ struct IdArgs {
     id: String,
 }
 
+/// 項目の頭文字と、題名から決まる色の番号。
+fn avatar(title: &str) -> (String, String) {
+    let letter = title.trim().chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".to_string());
+    let hue = title.chars().fold(0u32, |acc, c| acc.wrapping_mul(31).wrapping_add(c as u32)) % 6;
+    (letter, format!("avatar h{hue}"))
+}
+
 #[component]
 fn List() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let items = RwSignal::new(Vec::<Item>::new());
     let query = RwSignal::new(String::new());
-    ctx.run("list_items", NoArgs {}, move |list: Vec<Item>| items.set(list));
+    let loaded = RwSignal::new(false);
+    ctx.run("list_items", NoArgs {}, move |list: Vec<Item>| {
+        items.set(list);
+        loaded.set(true);
+    });
+    ctx.refresh_cloud();
+    let search = NodeRef::<leptos::html::Input>::new();
+    search.on_load(|el| {
+        let _ = el.focus();
+    });
 
     let filtered = move || {
         let q = query.get().to_lowercase();
@@ -531,35 +685,70 @@ fn List() -> impl IntoView {
             .collect::<Vec<_>>()
     };
     let lock = move |_| ctx.run("lock", NoArgs {}, move |_: ()| ctx.go(Screen::Locked));
+    let add = move |_| ctx.go(Screen::Edit(None));
+    let copy_password = move |id: String| {
+        ctx.run("copy_password", IdArgs { id }, move |_: ()| {
+            ctx.notice.set(Some("パスワードをコピーしました。30 秒後に消去します。".into()))
+        })
+    };
+    // 検索して Enter で、先頭の項目のパスワードをコピーする。
+    let on_enter = move |ev: leptos::ev::KeyboardEvent| {
+        if ev.key() == "Enter" && !query.get_untracked().is_empty() {
+            if let Some(first) = filtered().into_iter().next() {
+                copy_password(first.id);
+            }
+        }
+    };
 
     view! {
         <div class="list">
-            <header>
+            <header class="bar">
                 <input
+                    node_ref=search
                     class="search"
                     type="search"
                     placeholder="検索"
+                    aria-label="項目を検索"
                     prop:value=move || query.get()
                     on:input:target=move |ev| query.set(ev.target().value())
+                    on:keydown=on_enter
                 />
-                <button title="項目を追加" on:click=move |_| ctx.go(Screen::Edit(None))>"追加"</button>
-                <button title="今すぐロック" on:click=lock>"ロック"</button>
+                <button class="icon primary" aria-label="項目を追加" title="項目を追加" on:click=add>"＋"</button>
+                <button class="icon" aria-label="今すぐロック" title="今すぐロック" on:click=lock>"🔒"</button>
+                <button class="icon" aria-label="設定" title="設定" on:click=move |_| ctx.go(Screen::Settings)>"⚙"</button>
             </header>
+            {move || {
+                let q = query.get();
+                if q.is_empty() {
+                    return ().into_any();
+                }
+                filtered().into_iter().next().map(|first| {
+                    view! { <p class="hint small">{format!("Enter で「{}」のパスワードをコピー", first.title)}</p> }
+                }).into_any()
+            }}
             <ul>
                 {move || {
                     let rows = filtered();
                     if rows.is_empty() {
-                        let text = if items.with(Vec::is_empty) { "まだ項目がありません。" } else { "一致する項目がありません。" };
-                        return view! { <li class="empty">{text}</li> }.into_any();
+                        if !loaded.get() {
+                            return view! { <li class="empty">"読み込み中…"</li> }.into_any();
+                        }
+                        if items.with(Vec::is_empty) {
+                            return view! {
+                                <li class="empty">
+                                    <div class="art" aria-hidden="true">"🗝"</div>
+                                    <strong>"まだ項目がありません"</strong>
+                                    <span>"ログイン情報を追加すると、ここに並びます。"</span>
+                                    <button class="primary" on:click=add>"最初の項目を追加"</button>
+                                </li>
+                            }
+                            .into_any();
+                        }
+                        return view! { <li class="empty"><strong>"一致する項目がありません"</strong></li> }.into_any();
                     }
                     rows.into_iter()
                         .map(|item| {
                             let (id, username, edit) = (item.id.clone(), item.username.clone(), item.clone());
-                            let copy_password = move |_| {
-                                ctx.run("copy_password", IdArgs { id: id.clone() }, move |_: ()| {
-                                    ctx.notice.set(Some("パスワードをコピーしました。30 秒後に消去します。".into()))
-                                })
-                            };
                             let copy_username = move |_| {
                                 #[derive(Serialize)]
                                 struct Args {
@@ -569,14 +758,27 @@ fn List() -> impl IntoView {
                                     ctx.notice.set(Some("ユーザー名をコピーしました。".into()))
                                 })
                             };
+                            let (letter, class) = avatar(&item.title);
+                            let has_username = !item.username.is_empty();
                             view! {
                                 <li>
-                                    <button class="row" title="編集" on:click=move |_| ctx.go(Screen::Edit(Some(edit.clone())))>
+                                    <div class=class aria-hidden="true">{letter}</div>
+                                    <button class="row" title="開いて編集" on:click=move |_| ctx.go(Screen::Edit(Some(edit.clone())))>
                                         <strong>{item.title}</strong>
-                                        <span>{item.username}</span>
+                                        <span>{if has_username { item.username } else { "ユーザー名なし".to_string() }}</span>
                                     </button>
-                                    <button title="ユーザー名をコピー" on:click=copy_username>"ID"</button>
-                                    <button class="primary" title="パスワードをコピー" on:click=copy_password>"コピー"</button>
+                                    <button
+                                        class="act square"
+                                        title="ユーザー名をコピー"
+                                        aria-label="ユーザー名をコピー"
+                                        disabled=!has_username
+                                        on:click=copy_username
+                                    >
+                                        "👤"
+                                    </button>
+                                    <button class="act primary" title="パスワードをコピー" on:click=move |_| copy_password(id.clone())>
+                                        "パスワード"
+                                    </button>
                                 </li>
                             }
                         })
@@ -584,12 +786,15 @@ fn List() -> impl IntoView {
                         .into_any()
                 }}
             </ul>
-            <RecoveryStrength />
-            {move || match ctx.backup.get().as_str() {
-                "ok" => view! { <p class="hint">"バックアップ: 保存済み"</p> }.into_any(),
-                "failed" => view! { <p class="banner error">"バックアップを保存できませんでした。"</p> }.into_any(),
-                _ => ().into_any(),
-            }}
+            {move || can_strengthen(ctx).then(|| view! {
+                <button class="nudge" on:click=move |_| ctx.go(Screen::Settings)>
+                    <span>"復旧の守りを強くできます"</span>
+                    <span aria-hidden="true">"›"</span>
+                </button>
+            })}
+            {move || (ctx.backup.get() == "failed").then(|| view! {
+                <p class="banner error">"バックアップを保存できませんでした。設定で確かめてください。"</p>
+            })}
         </div>
     }
 }
@@ -668,8 +873,8 @@ fn Edit(item: Option<Item>) -> impl IntoView {
 
     view! {
         <form class="panel" on:submit=submit>
-            <h1>{if is_existing { "項目を編集" } else { "項目を追加" }}</h1>
-            <Field label="題名" value=title />
+            <PageHead title=if is_existing { "項目を編集" } else { "項目を追加" } back=Screen::List />
+            <Field label="題名" value=title focus=!is_existing />
             <Field label="ユーザー名" value=username />
             <Field label="URL" value=url placeholder="https://" />
             <div class="field">
@@ -683,7 +888,7 @@ fn Edit(item: Option<Item>) -> impl IntoView {
                         prop:value=move || password.get()
                         on:input:target=move |ev| password.set(ev.target().value())
                     />
-                    <button type="button" on:click=move |_| show.update(|s| *s = !*s)>
+                    <button type="button" aria-pressed=move || show.get().to_string() on:click=move |_| show.update(|s| *s = !*s)>
                         {move || if show.get() { "隠す" } else { "表示" }}
                     </button>
                     <button type="button" on:click=generate>"生成"</button>
@@ -697,14 +902,16 @@ fn Edit(item: Option<Item>) -> impl IntoView {
                     on:input:target=move |ev| notes.set(ev.target().value())
                 ></textarea>
             </label>
-            <button class="primary" type="submit" disabled=move || ctx.busy.get()>"保存"</button>
-            <div class="inline">
-                <button type="button" on:click=move |_| ctx.go(Screen::List)>"キャンセル"</button>
-                <Show when=move || is_existing>
-                    <button class="danger" type="button" on:click=delete.clone()>
-                        {move || if confirm_delete.get() { "本当に削除する" } else { "削除" }}
-                    </button>
-                </Show>
+            <div class="actions">
+                <button class="primary big" type="submit" disabled=move || ctx.busy.get()>"保存"</button>
+                <div class="inline">
+                    <button type="button" on:click=move |_| ctx.go(Screen::List)>"キャンセル"</button>
+                    <Show when=move || is_existing>
+                        <button class="danger" class:armed=move || confirm_delete.get() type="button" on:click=delete.clone()>
+                            {move || if confirm_delete.get() { "もう一度押すと削除します" } else { "削除" }}
+                        </button>
+                    </Show>
+                </div>
             </div>
         </form>
     }
@@ -715,6 +922,11 @@ fn Edit(item: Option<Item>) -> impl IntoView {
 fn Approve(approval: Approval) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let id = approval.id;
+    let deny = NodeRef::<leptos::html::Button>::new();
+    // 誤って許可しないよう、最初の選択は「拒否」にしておく。
+    deny.on_load(|el| {
+        let _ = el.focus();
+    });
     let answer = move |allow: bool| {
         #[derive(Serialize)]
         struct Args {
@@ -740,8 +952,9 @@ fn Approve(approval: Approval) -> impl IntoView {
                 <p class="hint">
                     "ブラウザで自分が選んだ覚えがなければ「拒否」を押してください。30 秒たつと自動で拒否します。"
                 </p>
+                <div class="countdown" aria-hidden="true"></div>
                 <div class="inline">
-                    <button on:click=move |_| answer(false)>"拒否"</button>
+                    <button node_ref=deny on:click=move |_| answer(false)>"拒否"</button>
                     <button class="primary" on:click=move |_| answer(true)>"許可して入力"</button>
                 </div>
             </div>
@@ -761,6 +974,7 @@ fn App() -> impl IntoView {
         shared: RwSignal::new(false),
         backup: RwSignal::new(String::new()),
         backup_found: RwSignal::new(false),
+        cloud: RwSignal::new(None),
     };
     provide_context(ctx);
 
@@ -802,16 +1016,41 @@ fn App() -> impl IntoView {
     refresh();
     set_interval(refresh, Duration::from_secs(1));
 
+    // 通知は、読める長さの間だけ出して自動で消す。
+    Effect::new(move |_| {
+        if let Some(message) = ctx.notice.get() {
+            let seconds = (3 + message.chars().count() / 12).min(14) as u64;
+            set_timeout(
+                move || {
+                    if ctx.notice.get_untracked().as_deref() == Some(message.as_str()) {
+                        ctx.notice.set(None);
+                    }
+                },
+                Duration::from_secs(seconds),
+            );
+        }
+    });
+    // Esc で、ひとつ前の画面（または通知）に戻る。編集中の内容を失わないよう、編集画面では使わない。
+    window_event_listener(leptos::ev::keydown, move |ev| {
+        if ev.key() != "Escape" || ctx.approval.get_untracked().is_some() {
+            return;
+        }
+        if ctx.error.get_untracked().is_some() {
+            ctx.error.set(None);
+            return;
+        }
+        match ctx.screen.get_untracked() {
+            Screen::Settings => ctx.go(Screen::List),
+            Screen::Recover => ctx.go(Screen::Locked),
+            Screen::Restore => ctx.go(Screen::Setup),
+            _ => {}
+        }
+    });
+
     view! {
         <main>
             // 確認を出している間は、背後の画面をキーボードや読み上げから操作できないようにする。
             <div class="content" inert=move || ctx.approval.get().is_some()>
-            <Show when=move || ctx.error.get().is_some()>
-                <p class="banner error" role="alert">{move || ctx.error.get()}</p>
-            </Show>
-            <Show when=move || ctx.notice.get().is_some()>
-                <p class="banner notice" role="status">{move || ctx.notice.get()}</p>
-            </Show>
             {move || match ctx.screen.get() {
                 Screen::Loading => view! { <p class="hint">"読み込み中…"</p> }.into_any(),
                 Screen::Setup => view! { <Setup /> }.into_any(),
@@ -821,8 +1060,22 @@ fn App() -> impl IntoView {
                 Screen::Locked => view! { <Locked /> }.into_any(),
                 Screen::Recover => view! { <Recover /> }.into_any(),
                 Screen::List => view! { <List /> }.into_any(),
+                Screen::Settings => view! { <Settings /> }.into_any(),
                 Screen::Edit(item) => view! { <Edit item /> }.into_any(),
             }}
+            </div>
+            <div class="toasts">
+                <Show when=move || ctx.error.get().is_some()>
+                    <div class="toast error" role="alert">
+                        <span>{move || ctx.error.get()}</span>
+                        <button class="x" aria-label="閉じる" on:click=move |_| ctx.error.set(None)>"×"</button>
+                    </div>
+                </Show>
+                <Show when=move || ctx.notice.get().is_some()>
+                    <div class="toast notice" role="status">
+                        <span>{move || ctx.notice.get()}</span>
+                    </div>
+                </Show>
             </div>
             {move || ctx.approval.get().map(|approval| view! { <Approve approval /> })}
             <footer>"開発版・未監査。実際の認証情報は入れないでください。"</footer>
