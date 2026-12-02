@@ -24,6 +24,8 @@
 	<false/>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Face ID で Vault のロックを解除します。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>2 段階認証の QR コードを読み取ります。</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

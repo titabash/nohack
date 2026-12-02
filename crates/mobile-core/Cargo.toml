@@ -21,6 +21,7 @@ required-features = ["bindgen"]
 [dependencies]
 uniffi = "0.33"
 vault-core.workspace = true
+totp.workspace = true
 hardware-security.workspace = true
 recovery-engine.workspace = true
 rand_core.workspace = true

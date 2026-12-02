@@ -99,24 +99,8 @@ final class AppModel: ObservableObject {
     func reload() async {
         if let list = await run({ try $0.list() }) {
             items = list
-            await registerIdentities(list)
+            await IdentityRegistrar.register(list)
         }
-    }
-
-    /// OS の自動入力の候補に出すため、サイトとユーザー名だけを登録する（パスワードは渡さない）。
-    private func registerIdentities(_ list: [Item]) async {
-        let store = ASCredentialIdentityStore.shared
-        let state = await store.state()
-        guard state.isEnabled else { return }
-        let identities = list.compactMap { item -> ASPasswordCredentialIdentity? in
-            guard let host = VaultLocation.host(of: item.url), !item.username.isEmpty else { return nil }
-            return ASPasswordCredentialIdentity(
-                serviceIdentifier: ASCredentialServiceIdentifier(identifier: host, type: .domain),
-                user: item.username,
-                recordIdentifier: item.id
-            )
-        }
-        try? await store.replaceCredentialIdentities(identities)
     }
 
     func recover(_ shares: [String]) async {
@@ -141,6 +125,16 @@ final class AppModel: ObservableObject {
 
     func secret(_ id: String) async -> ItemSecret? {
         await run { try $0.reveal(id: id) }
+    }
+
+    func copyCode(_ id: String) async {
+        guard let code = await totpCode(id) else { return }
+        // 残りわずかのコードは、貼る前に切れやすい。次のコードまで待たずに、残り時間を知らせる。
+        copy(code.code, label: code.secondsLeft <= 5 ? "確認コード（あと \(code.secondsLeft) 秒）" : "確認コード", clearAfter: 30)
+    }
+
+    func totpCode(_ id: String) async -> TotpCode? {
+        await run { try $0.totpCode(id: id) }
     }
 
     func generate() -> String { generatePassword(length: 20) }

@@ -365,6 +365,7 @@ mod tests {
                 url: "https://github.com".into(),
                 password: "hunter2".into(),
                 notes: String::new(),
+                totp: String::new(),
             };
             vault.add(&me.vault_context().unwrap(), &input, &mut OsRng).unwrap()
         })

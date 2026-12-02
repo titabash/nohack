@@ -635,6 +635,7 @@ fn save_item(state: State<'_, AppState>, id: Option<String>, form: ItemForm) -> 
             url: form.url.trim().to_owned(),
             password: form.password.clone(),
             notes: form.notes.clone(),
+            totp: String::new(),
         };
         if let (Some(id), true) = (&id, input.password.is_empty()) {
             input.password = shared.reveal(id)?.0;
@@ -648,9 +649,12 @@ fn save_item(state: State<'_, AppState>, id: Option<String>, form: ItemForm) -> 
             url: form.url.trim().to_owned(),
             password: form.password.clone(),
             notes: form.notes.clone(),
+            totp: String::new(),
         };
         match &id {
             Some(id) => {
+                // デスクトップの画面にはまだ 2FA の欄が無い。スマホで入れた秘密鍵を消さない。
+                input.totp = v.reveal(id)?.totp.clone();
                 if input.password.is_empty() {
                     input.password = v.reveal(id)?.password.clone();
                 }

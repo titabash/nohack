@@ -32,6 +32,7 @@ targets:
         CFBundleDisplayName: NoHack
         UILaunchScreen: {}
         NSFaceIDUsageDescription: Face ID で Vault のロックを解除します。
+        NSCameraUsageDescription: 2 段階認証の QR コードを読み取ります。
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         ITSAppUsesNonExemptEncryption: false
     settings:

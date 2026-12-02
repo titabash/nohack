@@ -195,6 +195,7 @@ mod tests {
                 url: url.into(),
                 password: password.into(),
                 notes: String::new(),
+                totp: String::new(),
             };
             vault.add(&input, &mut OsRng).unwrap()
         };
@@ -244,6 +245,7 @@ mod tests {
             url: "https://github.com/login".into(),
             password: "github-password".into(),
             notes: String::new(),
+            totp: String::new(),
         };
         vault.update(&github, &moved, &mut OsRng).unwrap();
         assert_eq!(

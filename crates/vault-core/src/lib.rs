@@ -84,6 +84,8 @@ pub struct ItemInput {
     pub url: String,
     pub password: String,
     pub notes: String,
+    /// 確認コード（2FA）の秘密鍵、または otpauth:// の URI。なければ空。
+    pub totp: String,
 }
 
 /// 一覧に出す情報。パスワードは含まない。
@@ -93,6 +95,8 @@ pub struct ItemSummary {
     pub title: String,
     pub username: String,
     pub url: String,
+    /// 確認コード（2FA）の秘密鍵があるか。一覧にコードのボタンを出すために持つ。
+    pub has_totp: bool,
     pub updated_at: u64,
 }
 
@@ -101,6 +105,8 @@ struct MetaPart {
     title: String,
     username: String,
     url: String,
+    #[serde(default)]
+    has_totp: bool,
 }
 
 /// 項目の秘密の部分。Drop 時に消す。
@@ -108,6 +114,9 @@ struct MetaPart {
 pub struct ItemSecret {
     pub password: String,
     pub notes: String,
+    /// 確認コード（2FA）の秘密鍵、または otpauth:// の URI。なければ空。以前の版で作った項目には無い。
+    #[serde(default)]
+    pub totp: String,
 }
 
 struct Header {
@@ -439,8 +448,8 @@ impl<P: HardwareKeyProvider> Vault<P> {
     pub fn add(&mut self, input: &ItemInput, rng: &mut (impl RngCore + CryptoRng)) -> Result<String, VaultError> {
         self.secret()?;
         let id = random_id(rng);
-        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone() };
-        let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone() };
+        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty() };
+        let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone() };
         self.store.put_record(&self.keys().seal_row(&id, 1, 1, &meta, &secret, rng)?)?;
         Ok(id)
     }
@@ -449,8 +458,8 @@ impl<P: HardwareKeyProvider> Vault<P> {
     pub fn update(&mut self, id: &str, input: &ItemInput, rng: &mut (impl RngCore + CryptoRng)) -> Result<(), VaultError> {
         self.secret()?;
         let row = self.live_row(id)?;
-        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone() };
-        let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone() };
+        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty() };
+        let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone() };
         self.store.put_record(&self.keys().seal_row(id, row.version + 1, row.key_epoch, &meta, &secret, rng)?)?;
         Ok(())
     }
@@ -482,6 +491,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
                 title: meta.title.clone(),
                 username: meta.username.clone(),
                 url: meta.url.clone(),
+                has_totp: meta.has_totp,
                 updated_at: row.updated_at,
             });
         }
@@ -707,8 +717,8 @@ pub mod records {
         input: &ItemInput,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<RecordRow, VaultError> {
-        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone() };
-        let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone() };
+        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty() };
+        let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone() };
         keys.keys().seal_row(id, version, key_epoch, &meta, &secret, rng)
     }
 
@@ -720,6 +730,7 @@ pub mod records {
             title: meta.title.clone(),
             username: meta.username.clone(),
             url: meta.url.clone(),
+            has_totp: meta.has_totp,
             updated_at: row.updated_at,
         })
     }
@@ -781,6 +792,7 @@ mod tests {
             url: format!("https://{title}.example"),
             password: password.into(),
             notes: "note".into(),
+            totp: String::new(),
         }
     }
 
@@ -971,8 +983,8 @@ mod tests {
         let genuine = vault.export_backup().unwrap();
         // クラウドに書き込める攻撃者は公開鍵を知っているので、正しく暗号化された偽の項目を作れる。
         let keys = vault.keys();
-        let meta = MetaPart { title: "bank".into(), username: "victim".into(), url: "https://bank.example".into() };
-        let secret = ItemSecret { password: "attacker-chosen".into(), notes: String::new() };
+        let meta = MetaPart { title: "bank".into(), username: "victim".into(), url: "https://bank.example".into(), has_totp: false };
+        let secret = ItemSecret { password: "attacker-chosen".into(), notes: String::new(), totp: String::new() };
         let planted = keys.seal_row("planted", 1, 1, &meta, &secret, &mut OsRng).unwrap();
         let mut body = backup::parse(&genuine).unwrap();
         body.records.push(planted.into());

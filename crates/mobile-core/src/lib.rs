@@ -97,6 +97,7 @@ pub struct Item {
     pub title: String,
     pub username: String,
     pub url: String,
+    pub has_totp: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -106,12 +107,31 @@ pub struct ItemForm {
     pub url: String,
     pub password: String,
     pub notes: String,
+    /// 確認コード（2FA）の秘密鍵、または otpauth:// の URI。なければ空。
+    pub totp: String,
 }
 
 #[derive(uniffi::Record)]
 pub struct ItemSecret {
     pub password: String,
     pub notes: String,
+    pub totp: String,
+}
+
+/// まだ保存していない秘密鍵（QR から読んだ直後など）のコードを出して、正しいか確かめる。
+#[uniffi::export]
+pub fn totp_preview(secret: String) -> Result<TotpCode, MobileError> {
+    let t = totp::Totp::parse(secret.trim()).map_err(|_| MobileError::failed("2FA の秘密鍵の形式が正しくありません。"))?;
+    let c = t.at(now());
+    Ok(TotpCode { code: c.code, seconds_left: c.seconds_left, period: c.period })
+}
+
+/// いまの確認コードと、あと何秒で切り替わるか。
+#[derive(uniffi::Record)]
+pub struct TotpCode {
+    pub code: String,
+    pub seconds_left: u64,
+    pub period: u64,
 }
 
 /// 復旧断片をどこに預けたかと、利用者が控える必要がある断片。
@@ -166,8 +186,16 @@ impl MobileVault {
     }
 }
 
-fn input(form: ItemForm) -> ItemInput {
-    ItemInput { title: form.title, username: form.username, url: form.url, password: form.password, notes: form.notes }
+fn input(form: ItemForm) -> Result<ItemInput, MobileError> {
+    let totp = form.totp.trim().to_owned();
+    if !totp.is_empty() && totp::Totp::parse(&totp).is_err() {
+        return Err(MobileError::failed("2FA の秘密鍵の形式が正しくありません。英数字の秘密鍵か、otpauth:// で始まる文字列を入れてください。"));
+    }
+    Ok(ItemInput { title: form.title, username: form.username, url: form.url, password: form.password, notes: form.notes, totp })
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 #[uniffi::export]
@@ -208,18 +236,18 @@ impl MobileVault {
         self.with_vault(|v| {
             Ok(v.list()?
                 .into_iter()
-                .map(|i| Item { id: i.id, title: i.title, username: i.username, url: i.url })
+                .map(|i| Item { id: i.id, title: i.title, username: i.username, url: i.url, has_totp: i.has_totp })
                 .collect())
         })
     }
 
     pub fn add(&self, form: ItemForm) -> Result<String, MobileError> {
-        let input = input(form);
+        let input = input(form)?;
         self.with_vault(|v| v.add(&input, &mut OsRng))
     }
 
     pub fn update(&self, id: String, form: ItemForm) -> Result<(), MobileError> {
-        let input = input(form);
+        let input = input(form)?;
         self.with_vault(|v| v.update(&id, &input, &mut OsRng))
     }
 
@@ -231,7 +259,22 @@ impl MobileVault {
     pub fn reveal(&self, id: String) -> Result<ItemSecret, MobileError> {
         self.with_vault(|v| {
             let secret = v.reveal(&id)?;
-            Ok(ItemSecret { password: secret.password.clone(), notes: secret.notes.clone() })
+            Ok(ItemSecret { password: secret.password.clone(), notes: secret.notes.clone(), totp: secret.totp.clone() })
+        })
+    }
+
+    /// 項目の確認コード（2FA）。コードは Vault を開いたまま、その場で計算する。
+    pub fn totp_code(&self, id: String) -> Result<TotpCode, MobileError> {
+        self.with_vault(|v| {
+            let secret = v.reveal(&id)?;
+            if secret.totp.is_empty() {
+                return Ok(None);
+            }
+            Ok(totp::Totp::parse(&secret.totp).ok().map(|t| t.at(now())))
+        })
+        .and_then(|code| match code {
+            Some(c) => Ok(TotpCode { code: c.code, seconds_left: c.seconds_left, period: c.period }),
+            None => Err(MobileError::failed("この項目には 2FA が設定されていません。")),
         })
     }
 
@@ -290,7 +333,7 @@ mod tests {
     use super::*;
 
     fn form(title: &str, password: &str) -> ItemForm {
-        ItemForm { title: title.into(), username: "me".into(), url: "https://example.com".into(), password: password.into(), notes: "memo".into() }
+        ItemForm { title: title.into(), username: "me".into(), url: "https://example.com".into(), password: password.into(), notes: "memo".into(), totp: String::new() }
     }
 
     #[test]
@@ -310,6 +353,16 @@ mod tests {
         vault.update(id.clone(), form("GitHub", "n3w")).unwrap();
         assert_eq!(vault.list().unwrap().len(), 1);
         assert_eq!(vault.reveal(id.clone()).unwrap().password, "n3w");
+
+        // 2FA: 不正な秘密鍵は弾き、正しければコードが出る
+        let mut bad = form("GitHub", "n3w");
+        bad.totp = "!!!".into();
+        assert!(vault.update(id.clone(), bad).is_err());
+        assert!(vault.totp_code(id.clone()).is_err());
+        let mut good = form("GitHub", "n3w");
+        good.totp = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into();
+        vault.update(id.clone(), good).unwrap();
+        assert_eq!(vault.totp_code(id.clone()).unwrap().code.len(), 6);
 
         vault.lock();
         assert!(matches!(vault.reveal(id.clone()), Err(MobileError::Locked)));

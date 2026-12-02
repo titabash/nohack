@@ -7,13 +7,14 @@ import UIKit
 /// 入力のたびに、Face ID（使えなければパスコード）で本人確認をしてから、選んだ 1 件のパスワードだけを
 /// 読み出して渡す。一覧に出すのは題名とユーザー名だけ。OS の識別子の登録には、パスワードを入れない。
 final class AutofillStatus: ObservableObject {
-    @Published var text = "準備中…"
+    @Published var text = "確認しています…"
 }
 
 final class CredentialProviderViewController: ASCredentialProviderViewController {
     private let status = AutofillStatus()
     private var vault: MobileVault?
     private var received = false
+    private var wantsCode = false
 
     /// Vault がまだ作られていないか（作られていなければ、案内の画面を出す）。
     private func vaultExists() async -> Bool {
@@ -38,6 +39,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             unlock: { [weak self] in await self?.unlock() ?? false },
             list: { [weak self] in await self?.list() ?? [] },
             pick: { [weak self] id in await self?.complete(id: id) },
+            title: wantsCode ? "確認コードを入れる項目" : nil,
             cancel: { [weak self] in self?.cancel(.userCanceled) }
         ))
     }
@@ -107,7 +109,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         received = true
         Task {
             guard await vaultExists() else { return showNoVault() }
-            status.text = "Vault を開いています…"
+            status.text = "確認しています…"
             let opened = await Task.detached { () -> Result<MobileVault, Error> in
                 Result { try MobileVault(dataDir: VaultLocation.dataDirectory().path) }
             }.value
@@ -116,24 +118,31 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 return
             }
             self.vault = vault
-            status.text = "本人確認（Face ID）を待っています…"
+            status.text = "Face ID で確認してください"
             do {
                 try await Task.detached { try vault.unlock() }.value
                 AutofillLog.write("unlock ok")
             } catch {
                 AutofillLog.write("unlock error \(error)")
-                status.text = "解除に失敗しました: \(error)"
+                status.text = "ロックを解除できませんでした"; AutofillLog.write("unlock error \(error)")
                 return
             }
-            status.text = "パスワードを取り出しています…"
+            status.text = "入力しています…"
             await complete(id: id)
         }
     }
 
 
     // 他の入口が呼ばれたときに、記録して閉じる（原因調べ用）
+    @available(iOS 18.0, *)
     override func prepareOneTimeCodeCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
-        AutofillLog.write("prepareOneTimeCodeCredentialList"); cancel(.failed)
+        AutofillLog.write("prepareOneTimeCodeCredentialList ids=\(serviceIdentifiers.map(\.identifier))")
+        let hosts = serviceIdentifiers.compactMap { id -> String? in
+            id.type == .domain ? id.identifier.lowercased() : VaultLocation.host(of: id.identifier)
+        }
+        received = true
+        wantsCode = true
+        Task { await showList(hosts: hosts) }
     }
 
     override func prepareInterfaceForUserChoosingTextToInsert() {
@@ -163,11 +172,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     private func list() async -> [Item] {
         guard let vault = openVault() else { return [] }
-        return (try? await Task.detached { try vault.list() }.value) ?? []
+        let items = (try? await Task.detached { try vault.list() }.value) ?? []
+        await IdentityRegistrar.register(items)
+        return items
     }
 
     private func complete(id: String) async {
         guard let vault = openVault() else { return cancel(.failed) }
+        if wantsCode { return await completeCode(id: id, vault: vault) }
         let found = try? await Task.detached { () -> (String, String)? in
             guard let item = try vault.list().first(where: { $0.id == id }) else { return nil }
             return (item.username, try vault.reveal(id: id).password)
@@ -175,6 +187,23 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         guard let (user, password) = found else { return cancel(.credentialIdentityNotFound) }
         vault.lock()
         extensionContext.completeRequest(withSelectedCredential: ASPasswordCredential(user: user, password: password))
+    }
+
+    private func completeCode(id: String, vault: MobileVault) async {
+        let code = try? await Task.detached { try vault.totpCode(id: id).code }.value
+        guard let code else {
+            return show(AutofillMessageView(
+                title: "確認コードがありません",
+                message: "この項目には 2FA が設定されていません。NoHack アプリで秘密鍵を追加してください。",
+                close: { [weak self] in self?.cancel(.userCanceled) }
+            ))
+        }
+        vault.lock()
+        if #available(iOS 18.0, *) {
+            await extensionContext.completeOneTimeCodeRequest(using: ASOneTimeCodeCredential(code: code))
+        } else {
+            cancel(.failed)
+        }
     }
 
     private func cancel(_ code: ASExtensionError.Code) {
@@ -213,6 +242,7 @@ struct AutofillListView: View {
     let unlock: () async -> Bool
     let list: () async -> [Item]
     let pick: (String) async -> Void
+    var title: String? = nil
     let cancel: () -> Void
 
     @State private var items: [Item] = []
@@ -255,7 +285,7 @@ struct AutofillListView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .navigationTitle("NoHack")
+            .navigationTitle(title ?? "NoHack")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("キャンセル", action: cancel) } }
         }

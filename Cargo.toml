@@ -23,6 +23,7 @@ vault-core = { path = "crates/vault-core" }
 browser-protocol = { path = "crates/browser-protocol" }
 sync-engine = { path = "crates/sync-engine" }
 cloud-oauth = { path = "crates/cloud-oauth" }
+totp = { path = "crates/totp" }
 cloud-google = { path = "crates/cloud-google" }
 cloud-microsoft = { path = "crates/cloud-microsoft" }
 
@@ -30,6 +31,7 @@ curve25519-dalek = { version = "4.1", features = ["rand_core", "digest", "zeroiz
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
+sha1 = "0.10"
 hkdf = "0.12"
 hmac = "0.12"
 chacha20poly1305 = "0.10"

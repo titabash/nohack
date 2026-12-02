@@ -1269,6 +1269,7 @@ mod tests {
             url: format!("https://{title}.example"),
             password: password.into(),
             notes: "memo".into(),
+            totp: String::new(),
         }
     }
 
