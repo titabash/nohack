@@ -141,6 +141,11 @@ Google の登録（Google Cloud コンソール）: Google Drive API を有効�
 - ビルド: `brew install xcodegen` のうえで `cd apps/ios && xcodegen generate` し、`NoHack.xcodeproj` を開きます（Rust のコアは Xcode のビルド前の手順で作ります。`scripts/build-ios-core.sh`）。
 - **シミュレーターでは Secure Enclave がないため、シミュレーター向けのビルドだけがソフトウェア鍵を使います**（`insecure-software-keys`。実機のビルドには入らず、実機で黙って切り替えることもしません）。そのため、シミュレーターで確認できるのは画面と処理の流れまでで、本人確認と鍵の保護は実機で確かめる必要があります（未確認）。
 - 実機の自動確認: デバッグビルドを起動引数 `-- -nohack-selftest` で起動すると、一時的な Vault を作って、鍵の作成（Secure Enclave）・iCloud キーチェーンへの預け入れ・項目の追加と読み出し・施錠後の拒否を確かめ、後始末をして `SELFTEST` の行を出力します（`xcrun devicectl device process launch --console`）。解錠（Face ID）は人の操作が要るため対象外です。iPhone 15 Pro の実機で通ることを確認済みです。
+- パスワードの自動入力（Safari や他のアプリのログイン画面）: 拡張 `NoHackAutofill` を同梱しています。アプリと拡張は App Group `group.com.moontechnica.nohack` の共有フォルダーで同じ Vault を使います（既存データは初回起動時に自動で移ります）。
+  - 開発者アカウントの準備: Apple Developer で App Group を作り、本体（`com.moontechnica.nohack`）と拡張（`com.moontechnica.nohack.autofill`）の App ID に紐づけます。拡張の App ID では AutoFill Credential Provider を有効にします。
+  - 使うとき: iPhone の「設定 → 一般 → 自動入力とパスワード」で NoHack をオンにします。ログイン画面で候補をタップするか、キーボードの鍵のアイコンから呼び出すと、Face ID の確認のあとに選んだ 1 件だけが入力されます。
+  - OS に登録するのはサイトとユーザー名だけで、パスワードは渡しません。iOS 17 以降が必要です。
+  - 今は 1 台のみの構成が対象で、複数端末（共有）構成の自動入力は未対応です。
 - 未対応: パスワードの自動入力（Credential Provider 拡張）、デスクトップとの端末ペアリング、クラウドのアカウントの接続、Android。
 
 ### バックアップと復元

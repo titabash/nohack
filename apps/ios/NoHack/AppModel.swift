@@ -1,3 +1,4 @@
+import AuthenticationServices
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -26,8 +27,7 @@ final class AppModel: ObservableObject {
     private var didAutoUnlock = false
 
     init() {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let dir = support.appendingPathComponent("NoHack", isDirectory: true)
+        let dir = VaultLocation.dataDirectory()
         do {
             vault = try MobileVault(dataDir: dir.path)
             // 端末のパスコードを入力するまで読めないファイルにする。
@@ -97,7 +97,26 @@ final class AppModel: ObservableObject {
     }
 
     func reload() async {
-        if let list = await run({ try $0.list() }) { items = list }
+        if let list = await run({ try $0.list() }) {
+            items = list
+            await registerIdentities(list)
+        }
+    }
+
+    /// OS の自動入力の候補に出すため、サイトとユーザー名だけを登録する（パスワードは渡さない）。
+    private func registerIdentities(_ list: [Item]) async {
+        let store = ASCredentialIdentityStore.shared
+        let state = await store.state()
+        guard state.isEnabled else { return }
+        let identities = list.compactMap { item -> ASPasswordCredentialIdentity? in
+            guard let host = VaultLocation.host(of: item.url), !item.username.isEmpty else { return nil }
+            return ASPasswordCredentialIdentity(
+                serviceIdentifier: ASCredentialServiceIdentifier(identifier: host, type: .domain),
+                user: item.username,
+                recordIdentifier: item.id
+            )
+        }
+        try? await store.replaceCredentialIdentities(identities)
     }
 
     func recover(_ shares: [String]) async {
