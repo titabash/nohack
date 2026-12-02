@@ -140,7 +140,13 @@ impl Ctx {
     fn show_recovery(self, info: RecoveryInfo) {
         if info.manual.is_empty() {
             self.go(Screen::List);
-            let places = info.stored_in.join("、");
+            let mut unique: Vec<&str> = Vec::new();
+            for name in &info.stored_in {
+                if !unique.contains(&name.as_str()) {
+                    unique.push(name);
+                }
+            }
+            let places = unique.join("、");
             self.notice.set(Some(format!(
                 "復旧の準備ができました（保存先: {places}）。控えるものはありません。iCloud キーチェーンを使っている場合は、システム設定で有効になっていることを確かめてください。"
             )));

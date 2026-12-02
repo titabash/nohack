@@ -26,7 +26,7 @@
 
 pub mod backup;
 pub mod device_store;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod keychain_store;
 
 use std::path::Path;

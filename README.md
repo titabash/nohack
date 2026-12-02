@@ -132,6 +132,17 @@ Microsoft の登録（Microsoft Entra 管理センター → アプリの登録�
 
 Google の登録（Google Cloud コンソール）: Google Drive API を有効にし、同意画面にスコープ `drive.appdata` を足して、「デスクトップ アプリ」の OAuth クライアントを作ります。
 
+### iPhone アプリ（開発中）
+
+`apps/ios`（SwiftUI）。暗号・Vault・復旧断片の処理は、デスクトップと同じ Rust の実装を `crates/mobile-core`（UniFFI）経由で呼びます。画面は鍵も Vault も持ちません。
+
+- 作れるもの: Vault の作成、解錠（Face ID、使えなければパスコード）、項目の追加・編集・削除・検索、パスワードの生成、復旧断片での復旧。復旧断片は端末と iCloud キーチェーンに預けます（デスクトップと同じ置き場所の仕組み）。
+- バックグラウンドに回ると、すぐ施錠します。クリップボードは 30 秒で消え、他の端末へは共有しません。
+- ビルド: `brew install xcodegen` のうえで `cd apps/ios && xcodegen generate` し、`NoHack.xcodeproj` を開きます（Rust のコアは Xcode のビルド前の手順で作ります。`scripts/build-ios-core.sh`）。
+- **シミュレーターでは Secure Enclave がないため、シミュレーター向けのビルドだけがソフトウェア鍵を使います**（`insecure-software-keys`。実機のビルドには入らず、実機で黙って切り替えることもしません）。そのため、シミュレーターで確認できるのは画面と処理の流れまでで、本人確認と鍵の保護は実機で確かめる必要があります（未確認）。
+- 実機の自動確認: デバッグビルドを起動引数 `-- -nohack-selftest` で起動すると、一時的な Vault を作って、鍵の作成（Secure Enclave）・iCloud キーチェーンへの預け入れ・項目の追加と読み出し・施錠後の拒否を確かめ、後始末をして `SELFTEST` の行を出力します（`xcrun devicectl device process launch --console`）。解錠（Face ID）は人の操作が要るため対象外です。iPhone 15 Pro の実機で通ることを確認済みです。
+- 未対応: パスワードの自動入力（Credential Provider 拡張）、デスクトップとの端末ペアリング、クラウドのアカウントの接続、Android。
+
 ### バックアップと復元
 
 「この Mac だけで使う」モードでは、項目を追加・変更・削除するたびに、バックアップのファイル（`nohack-<Vault の識別子>.nhbackup`）を作り直します。

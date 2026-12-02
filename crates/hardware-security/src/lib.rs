@@ -4,7 +4,7 @@
 //! 対応しない機器でソフトウェア鍵に黙って切り替えることはしない。その場合は
 //! [`HardwareError::Unavailable`] を返し、どうするかは呼び出し側が利用者に示す。
 //!
-//! いまあるのは macOS の Secure Enclave だけ。TPM 2.0、Android Keystore、iOS は未実装。
+//! いまあるのは macOS と iOS の Secure Enclave だけ。TPM 2.0 と Android Keystore は未実装。
 //!
 //! Secure Enclave が扱えるのは P-256 の署名と ECDH で、Ristretto255 上の閾値演算は
 //! 実行できない。閾値鍵の断片は Secure Enclave の鍵で包んで保存し、使うときに
@@ -18,12 +18,20 @@ use zeroize::Zeroizing;
 
 pub mod sealing;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod keychain;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod secure_enclave;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use secure_enclave::SecureEnclave;
+
+/// ソフトウェアの鍵。**ハードウェアの保護がない**ので、製品には使わない。
+/// iOS のシミュレーターには Secure Enclave がないため、画面の確認と自動テストのためだけに
+/// 用意している。機能 `insecure-software-keys` を明示的に有効にしたときだけ入る。
+#[cfg(feature = "insecure-software-keys")]
+pub mod insecure_software;
+#[cfg(feature = "insecure-software-keys")]
+pub use insecure_software::InsecureSoftwareKeys;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum HardwareError {
@@ -111,7 +119,7 @@ pub trait HardwareKeyProvider {
 }
 
 /// この端末で使えるハードウェア鍵ストアを返す。なければ `Unavailable`。
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn platform_provider() -> Result<SecureEnclave, HardwareError> {
     SecureEnclave::new()
 }

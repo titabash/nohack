@@ -1,0 +1,32 @@
+import Foundation
+
+#if DEBUG
+/// 実機での自動確認用（デバッグビルドで、起動引数 `-nohack-selftest` を付けたときだけ動く）。
+/// 利用者のデータには触れず、一時的な場所に Vault を作って、本人確認が要らない範囲を確かめる。
+/// 解錠（Face ID）は人の操作が要るので、ここでは確かめない。
+enum SelfTest {
+    static var requested: Bool { CommandLine.arguments.contains("-nohack-selftest") }
+
+    static func run() {
+        func log(_ s: String) { print("SELFTEST \(s)"); fflush(stdout) }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nohack-selftest-\(UUID().uuidString)")
+        do {
+            let vault = try MobileVault(dataDir: dir.path)
+            log("opened, exists=\(vault.status().exists)")
+            let info = try vault.create()
+            log("created tier=\(info.tier) manual=\(info.manual.count) storedIn=\(info.storedIn)")
+            let id = try vault.add(form: ItemForm(title: "t", username: "u", url: "https://x.example", password: "p@ss", notes: "n"))
+            log("added")
+            let secret = try vault.reveal(id: id)
+            log("reveal ok=\(secret.password == "p@ss")")
+            vault.lock()
+            do { _ = try vault.list(); log("list after lock: UNEXPECTEDLY OK") } catch { log("list after lock: refused (\(error))") }
+            try vault.destroyForTesting()
+            log("cleaned up shares and data")
+            log("DONE")
+        } catch {
+            log("FAILED \(error)")
+        }
+    }
+}
+#endif

@@ -169,7 +169,12 @@ public func nhKcDelete(_ service: UnsafePointer<CChar>?, _ account: UnsafePointe
 /// 何も読み書きせずに確かめる。1 = ある、0 = ない。
 @_cdecl("nh_kc_entitled")
 public func nhKcEntitled() -> Int32 {
+    #if os(macOS)
     guard let task = SecTaskCreateFromSelf(nil) else { return 0 }
     let value = SecTaskCopyValueForEntitlement(task, "keychain-access-groups" as CFString, nil)
     return (value as? [String])?.isEmpty == false ? 1 : 0
+    #else
+    // iOS のアプリは、キーチェーンを自分のグループで使える。権限の不足は、読み書きの失敗として返る。
+    return 1
+    #endif
 }

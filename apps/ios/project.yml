@@ -1,0 +1,47 @@
+name: NoHack
+options:
+  bundleIdPrefix: com.moontechnica
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  NoHack:
+    type: application
+    platform: iOS
+    sources:
+      - NoHack
+      - path: Generated/mobile_core.swift
+    info:
+      path: NoHack/Info.plist
+      properties:
+        CFBundleDisplayName: NoHack
+        UILaunchScreen: {}
+        NSFaceIDUsageDescription: Face ID で Vault のロックを解除します。
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.moontechnica.nohack
+        GENERATE_INFOPLIST_FILE: NO
+        # Rust のコア。結び付けコードの取り込み口と、静的ライブラリ。
+        OTHER_SWIFT_FLAGS: "-Xcc -fmodule-map-file=$(SRCROOT)/Generated/mobile_coreFFI.modulemap"
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/Generated"
+        OTHER_LDFLAGS: "-lmobile_core"
+        LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]: "$(SRCROOT)/../../target/aarch64-apple-ios-sim/debug"
+        LIBRARY_SEARCH_PATHS[sdk=iphoneos*]: "$(SRCROOT)/../../target/aarch64-apple-ios/debug"
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    preBuildScripts:
+      - name: Build Rust core
+        script: |
+          case "$PLATFORM_NAME" in
+            iphonesimulator) where=simulator ;;
+            *) where=device ;;
+          esac
+          "$SRCROOT/../../scripts/build-ios-core.sh" "$where" debug
+        basedOnDependencyAnalysis: false
