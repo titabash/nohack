@@ -10,7 +10,7 @@ settings:
     ENABLE_DEBUG_DYLIB: NO
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     MARKETING_VERSION: "0.0.0"
-    CURRENT_PROJECT_VERSION: "1"
+    CURRENT_PROJECT_VERSION: "7"
 targets:
   NoHack:
     type: application
@@ -74,7 +74,7 @@ targets:
         NSFaceIDUsageDescription: Face ID で Vault のロックを解除します。
         NSExtension:
           NSExtensionPointIdentifier: com.apple.authentication-services-credential-provider-ui
-          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).CredentialProviderViewController
+          NSExtensionMainStoryboard: MainInterface
           NSExtensionAttributes:
             ASCredentialProviderExtensionCapabilities:
               ProvidesPasswords: true

@@ -6,24 +6,33 @@ import UIKit
 ///
 /// 入力のたびに、Face ID（使えなければパスコード）で本人確認をしてから、選んだ 1 件のパスワードだけを
 /// 読み出して渡す。一覧に出すのは題名とユーザー名だけ。OS の識別子の登録には、パスワードを入れない。
-final class CredentialProviderViewController: ASCredentialProviderViewController {
-    private var vault: MobileVault?
+final class AutofillStatus: ObservableObject {
+    @Published var text = "準備中…"
+}
 
-    private func openVault() -> MobileVault? {
-        if vault == nil { vault = try? MobileVault(dataDir: VaultLocation.dataDirectory().path) }
-        return vault
+final class CredentialProviderViewController: ASCredentialProviderViewController {
+    private let status = AutofillStatus()
+    private var vault: MobileVault?
+    private var received = false
+
+    /// Vault がまだ作られていないか（作られていなければ、案内の画面を出す）。
+    private func vaultExists() async -> Bool {
+        await Task.detached { () -> Bool in
+            (try? MobileVault(dataDir: VaultLocation.dataDirectory().path).status().exists) ?? false
+        }.value
     }
 
-    // MARK: 一覧から選ぶ
+    private func showNoVault() {
+        AutofillLog.write("no vault")
+        show(AutofillMessageView(
+            title: "まだ Vault がありません",
+            message: "NoHack アプリを開いて、Vault を作成してください。",
+            close: { [weak self] in self?.cancel(.userCanceled) }
+        ))
+    }
 
-    override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
-        let hosts = serviceIdentifiers.compactMap { id -> String? in
-            switch id.type {
-            case .domain: return id.identifier.lowercased()
-            case .URL: return VaultLocation.host(of: id.identifier)
-            @unknown default: return nil
-            }
-        }
+    private func showList(hosts: [String]) async {
+        guard await vaultExists() else { return showNoVault() }
         show(AutofillListView(
             hosts: hosts,
             unlock: { [weak self] in await self?.unlock() ?? false },
@@ -33,22 +42,116 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         ))
     }
 
+    private func openVault() -> MobileVault? {
+        if vault == nil { vault = try? MobileVault(dataDir: VaultLocation.dataDirectory().path) }
+        return vault
+    }
+
+    // MARK: 一覧から選ぶ
+
+    override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
+        AutofillLog.write("prepareCredentialList ids=\(serviceIdentifiers.map(\.identifier))")
+        let hosts = serviceIdentifiers.compactMap { id -> String? in
+            switch id.type {
+            case .domain: return id.identifier.lowercased()
+            case .URL: return VaultLocation.host(of: id.identifier)
+            @unknown default: return nil
+            }
+        }
+        received = true
+        Task { await showList(hosts: hosts) }
+    }
+
     // MARK: キーボード上の候補から（本人確認が要るので、必ず画面を出す）
 
     override func provideCredentialWithoutUserInteraction(for credentialRequest: any ASCredentialRequest) {
+        AutofillLog.write("provideWithoutUI(request) \(type(of: credentialRequest))")
         cancel(.userInteractionRequired)
     }
 
+    // 古い形式の呼び出し口（OS によってはこちらが呼ばれる）
+    override func provideCredentialWithoutUserInteraction(for credentialIdentity: ASPasswordCredentialIdentity) {
+        AutofillLog.write("provideWithoutUI(identity)")
+        cancel(.userInteractionRequired)
+    }
+
+    override func prepareInterfaceToProvideCredential(for credentialIdentity: ASPasswordCredentialIdentity) {
+        AutofillLog.write("prepare(identity)")
+        provide(id: credentialIdentity.recordIdentifier ?? "")
+    }
+
     override func prepareInterfaceToProvideCredential(for credentialRequest: any ASCredentialRequest) {
+        AutofillLog.write("prepare(request) \(type(of: credentialRequest)) / \(type(of: credentialRequest.credentialIdentity))")
         guard let identity = credentialRequest.credentialIdentity as? ASPasswordCredentialIdentity else {
             return cancel(.failed)
         }
-        let id = identity.recordIdentifier ?? ""
-        show(AutofillWorkingView(cancel: { [weak self] in self?.cancel(.userCanceled) }))
+        provide(id: identity.recordIdentifier ?? "")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        AutofillLog.write("viewDidLoad")
+        // どの入口も来なかったときの保険: 少し待って、一覧（または Vault が無い案内）に進む。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, !self.received else { return }
+            AutofillLog.write("no entry received; fallback list")
+            Task { await self.showList(hosts: []) }
+        }
+        // どの呼び出し口も来なかったときに、真っ黒な画面にならないようにする。
+        show(AutofillWorkingView(status: status, cancel: { [weak self] in self?.cancel(.userCanceled) }))
+    }
+
+    private func provide(id: String) {
+        AutofillLog.write("provide id=\(id.prefix(6))")
+        show(AutofillWorkingView(status: status, cancel: { [weak self] in self?.cancel(.userCanceled) }))
+        received = true
         Task {
-            guard await unlock() else { return cancel(.userCanceled) }
+            guard await vaultExists() else { return showNoVault() }
+            status.text = "Vault を開いています…"
+            let opened = await Task.detached { () -> Result<MobileVault, Error> in
+                Result { try MobileVault(dataDir: VaultLocation.dataDirectory().path) }
+            }.value
+            guard case .success(let vault) = opened else {
+                if case .failure(let error) = opened { status.text = "Vault を開けませんでした: \(error)" }
+                return
+            }
+            self.vault = vault
+            status.text = "本人確認（Face ID）を待っています…"
+            do {
+                try await Task.detached { try vault.unlock() }.value
+                AutofillLog.write("unlock ok")
+            } catch {
+                AutofillLog.write("unlock error \(error)")
+                status.text = "解除に失敗しました: \(error)"
+                return
+            }
+            status.text = "パスワードを取り出しています…"
             await complete(id: id)
         }
+    }
+
+
+    // 他の入口が呼ばれたときに、記録して閉じる（原因調べ用）
+    override func prepareOneTimeCodeCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
+        AutofillLog.write("prepareOneTimeCodeCredentialList"); cancel(.failed)
+    }
+
+    override func prepareInterfaceForUserChoosingTextToInsert() {
+        AutofillLog.write("prepareInterfaceForUserChoosingTextToInsert"); cancel(.failed)
+    }
+
+    override func prepareInterfaceForExtensionConfiguration() {
+        AutofillLog.write("prepareInterfaceForExtensionConfiguration"); extensionContext.completeExtensionConfigurationRequest()
+    }
+
+    @available(iOS 26.2, *)
+    override func prepareInterface(for generatePasswordsRequest: ASGeneratePasswordsRequest) {
+        AutofillLog.write("prepareInterface(generatePasswords)"); cancel(.failed)
+    }
+
+    @available(iOS 26.2, *)
+    override func prepareInterface(for savePasswordRequest: ASSavePasswordRequest) {
+        AutofillLog.write("prepareInterface(savePassword)"); cancel(.failed)
     }
 
     // MARK: Vault の操作（本人確認の画面が出るので、画面を止めない別スレッドで）
@@ -93,11 +196,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 // MARK: 画面
 
 struct AutofillWorkingView: View {
+    @ObservedObject var status: AutofillStatus
     let cancel: () -> Void
     var body: some View {
         VStack(spacing: 16) {
             ProgressView()
-            Text("本人確認を待っています…").foregroundStyle(.secondary)
+            Text(status.text).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
             Button("キャンセル", action: cancel)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -172,5 +276,21 @@ struct AutofillListView: View {
             items = await list()
             unlocked = true
         }
+    }
+}
+
+
+struct AutofillMessageView: View {
+    let title: String
+    let message: String
+    let close: () -> Void
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "lock.slash").font(.system(size: 40)).foregroundStyle(.secondary)
+            Text(title).font(.title3.bold())
+            Text(message).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
+            Button("閉じる", action: close).buttonStyle(.borderedProminent).controlSize(.large)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
