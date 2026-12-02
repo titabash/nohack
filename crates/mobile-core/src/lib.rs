@@ -98,6 +98,33 @@ pub struct Item {
     pub username: String,
     pub url: String,
     pub has_totp: bool,
+    pub has_passkey: bool,
+}
+
+/// OS に登録するパスキーの情報。秘密鍵は含まない。
+#[derive(uniffi::Record)]
+pub struct PasskeyInfo {
+    pub item_id: String,
+    pub credential_id: Vec<u8>,
+    pub rp_id: String,
+    pub user_name: String,
+    pub user_handle: Vec<u8>,
+}
+
+/// パスキーを作ったときに OS へ返すもの。
+#[derive(uniffi::Record)]
+pub struct PasskeyRegistration {
+    pub credential_id: Vec<u8>,
+    pub attestation_object: Vec<u8>,
+}
+
+/// パスキーでログインするときに OS へ返すもの。
+#[derive(uniffi::Record)]
+pub struct PasskeyAssertion {
+    pub credential_id: Vec<u8>,
+    pub user_handle: Vec<u8>,
+    pub authenticator_data: Vec<u8>,
+    pub signature: Vec<u8>,
 }
 
 #[derive(uniffi::Record)]
@@ -194,6 +221,12 @@ fn input(form: ItemForm) -> Result<ItemInput, MobileError> {
     Ok(ItemInput { title: form.title, username: form.username, url: form.url, password: form.password, notes: form.notes, totp })
 }
 
+/// 項目の URL が、パスキーのサイト（rp_id）に当たるか。サブドメインは含める。
+fn host_matches(url: &str, rp_id: &str) -> bool {
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', ':', '?']).next().unwrap_or("").to_lowercase();
+    !host.is_empty() && (host == rp_id || host.ends_with(&format!(".{rp_id}")))
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -236,7 +269,7 @@ impl MobileVault {
         self.with_vault(|v| {
             Ok(v.list()?
                 .into_iter()
-                .map(|i| Item { id: i.id, title: i.title, username: i.username, url: i.url, has_totp: i.has_totp })
+                .map(|i| Item { id: i.id, title: i.title, username: i.username, url: i.url, has_totp: i.has_totp, has_passkey: i.has_passkey })
                 .collect())
         })
     }
@@ -249,6 +282,73 @@ impl MobileVault {
     pub fn update(&self, id: String, form: ItemForm) -> Result<(), MobileError> {
         let input = input(form)?;
         self.with_vault(|v| v.update(&id, &input, &mut OsRng))
+    }
+
+    /// 登録済みのパスキー（OS の候補に出すため）。
+    pub fn passkeys(&self) -> Result<Vec<PasskeyInfo>, MobileError> {
+        self.with_vault(|v| {
+            Ok(v.passkeys()?
+                .into_iter()
+                .map(|(item_id, p)| PasskeyInfo {
+                    item_id,
+                    credential_id: p.credential_id.clone(),
+                    rp_id: p.rp_id.clone(),
+                    user_name: p.user_name.clone(),
+                    user_handle: p.user_handle.clone(),
+                })
+                .collect())
+        })
+    }
+
+    /// サイトでパスキーを作る。同じサイトとユーザー名の項目があればそこに足し、なければ新しい項目を作る。
+    pub fn passkey_create(
+        &self,
+        rp_id: String,
+        user_name: String,
+        display_name: String,
+        user_handle: Vec<u8>,
+        client_data_hash: Vec<u8>,
+    ) -> Result<PasskeyRegistration, MobileError> {
+        let (passkey, registration) =
+            passkey::Passkey::create(&rp_id, &user_name, &display_name, &user_handle, &client_data_hash, now(), &mut OsRng)
+                .map_err(|e| MobileError::failed(&e.to_string()))?;
+        let rp = passkey.rp_id.clone();
+        self.with_vault(|v| {
+            let existing = v
+                .list()?
+                .into_iter()
+                .find(|i| host_matches(&i.url, &rp) && i.username.eq_ignore_ascii_case(&user_name))
+                .map(|i| i.id);
+            let id = match existing {
+                Some(id) => id,
+                None => v.add(
+                    &ItemInput {
+                        title: rp.clone(),
+                        username: user_name.clone(),
+                        url: format!("https://{rp}"),
+                        password: String::new(),
+                        notes: String::new(),
+                        totp: String::new(),
+                    },
+                    &mut OsRng,
+                )?,
+            };
+            v.add_passkey(&id, passkey, &mut OsRng)
+        })?;
+        Ok(PasskeyRegistration { credential_id: registration.credential_id, attestation_object: registration.attestation_object })
+    }
+
+    /// パスキーでログインする（署名する）。
+    pub fn passkey_assert(&self, rp_id: String, credential_id: Vec<u8>, client_data_hash: Vec<u8>) -> Result<PasskeyAssertion, MobileError> {
+        let rp = rp_id.trim().to_lowercase();
+        let found = self.with_vault(|v| Ok(v.passkeys()?.into_iter().map(|(_, p)| p).find(|p| p.credential_id == credential_id && p.rp_id == rp)))?;
+        let passkey = found.ok_or_else(|| MobileError::failed("このパスキーは Vault にありません。"))?;
+        let a = passkey.assert(&client_data_hash).map_err(|e| MobileError::failed(&e.to_string()))?;
+        Ok(PasskeyAssertion { credential_id: a.credential_id, user_handle: a.user_handle, authenticator_data: a.authenticator_data, signature: a.signature })
+    }
+
+    pub fn remove_passkey(&self, item_id: String, credential_id: Vec<u8>) -> Result<(), MobileError> {
+        self.with_vault(|v| v.remove_passkey(&item_id, &credential_id, &mut OsRng))
     }
 
     pub fn delete(&self, id: String) -> Result<(), MobileError> {
@@ -363,6 +463,28 @@ mod tests {
         good.totp = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into();
         vault.update(id.clone(), good).unwrap();
         assert_eq!(vault.totp_code(id.clone()).unwrap().code.len(), 6);
+
+        // パスキー: 同じサイト・ユーザー名の項目に足され、署名でき、画面から編集しても残る
+        let hash = vec![9u8; 32];
+        let reg = vault.passkey_create("example.com".into(), "me".into(), "Me".into(), b"handle".to_vec(), hash.clone()).unwrap();
+        assert_eq!(vault.list().unwrap().len(), 1);
+        assert!(vault.list().unwrap()[0].has_passkey);
+        let listed = vault.passkeys().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].item_id, id);
+        assert_eq!(listed[0].credential_id, reg.credential_id);
+        let asserted = vault.passkey_assert("example.com".into(), reg.credential_id.clone(), hash.clone()).unwrap();
+        assert_eq!(asserted.user_handle, b"handle");
+        assert!(vault.passkey_assert("evil.example".into(), reg.credential_id.clone(), hash.clone()).is_err());
+        vault.update(id.clone(), form("GitHub", "n3w")).unwrap();
+        assert_eq!(vault.passkeys().unwrap().len(), 1);
+        // 別のユーザー名なら別の項目になる
+        vault.passkey_create("example.com".into(), "other".into(), "O".into(), b"h2".to_vec(), hash).unwrap();
+        let items = vault.list().unwrap();
+        assert_eq!(items.len(), 2);
+        // 後の確認を単純にするため、別項目は消しておく
+        vault.delete(items.iter().find(|i| i.title == "example.com").unwrap().id.clone()).unwrap();
+        assert_eq!(vault.list().unwrap().len(), 1);
 
         vault.lock();
         assert!(matches!(vault.reveal(id.clone()), Err(MobileError::Locked)));

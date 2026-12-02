@@ -99,7 +99,8 @@ final class AppModel: ObservableObject {
     func reload() async {
         if let list = await run({ try $0.list() }) {
             items = list
-            await IdentityRegistrar.register(list)
+            let passkeys = await run({ try $0.passkeys() }) ?? []
+            await IdentityRegistrar.register(list, passkeys: passkeys)
         }
     }
 

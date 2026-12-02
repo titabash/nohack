@@ -3369,6 +3369,7 @@ name = "mobile-core"
 version = "0.0.0"
 dependencies = [
  "hardware-security",
+ "passkey",
  "rand_core 0.6.4",
  "recovery-engine",
  "thiserror 2.0.21",
@@ -4096,6 +4097,19 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "passkey"
+version = "0.0.0"
+dependencies = [
+ "ciborium",
+ "p256",
+ "rand_core 0.6.4",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -6799,6 +6813,7 @@ dependencies = [
  "hardware-security",
  "hex",
  "hmac",
+ "passkey",
  "rand_core 0.6.4",
  "recovery-engine",
  "serde",

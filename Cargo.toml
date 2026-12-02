@@ -24,6 +24,7 @@ browser-protocol = { path = "crates/browser-protocol" }
 sync-engine = { path = "crates/sync-engine" }
 cloud-oauth = { path = "crates/cloud-oauth" }
 totp = { path = "crates/totp" }
+passkey = { path = "crates/passkey" }
 cloud-google = { path = "crates/cloud-google" }
 cloud-microsoft = { path = "crates/cloud-microsoft" }
 

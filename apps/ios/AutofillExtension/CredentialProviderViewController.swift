@@ -84,6 +84,10 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     override func prepareInterfaceToProvideCredential(for credentialRequest: any ASCredentialRequest) {
         AutofillLog.write("prepare(request) \(type(of: credentialRequest)) / \(type(of: credentialRequest.credentialIdentity))")
+        if let request = credentialRequest as? ASPasskeyCredentialRequest,
+           let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity {
+            return assertPasskey(rpId: identity.relyingPartyIdentifier, credentialID: identity.credentialID, clientDataHash: request.clientDataHash)
+        }
         guard let identity = credentialRequest.credentialIdentity as? ASPasswordCredentialIdentity else {
             return cancel(.failed)
         }
@@ -133,6 +137,92 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
 
 
+    // MARK: パスキー
+
+    /// サイトでパスキーを作る（「パスキーを作成」を押したとき）。
+    override func prepareInterface(forPasskeyRegistration registrationRequest: any ASCredentialRequest) {
+        AutofillLog.write("prepareInterface(forPasskeyRegistration)")
+        guard let request = registrationRequest as? ASPasskeyCredentialRequest,
+              let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity else { return cancel(.failed) }
+        received = true
+        Task {
+            guard await vaultExists() else { return showNoVault() }
+            show(PasskeyConfirmView(
+                site: identity.relyingPartyIdentifier,
+                user: identity.userName,
+                create: { [weak self] in await self?.createPasskey(request: request, identity: identity) },
+                cancel: { [weak self] in self?.cancel(.userCanceled) }
+            ))
+        }
+    }
+
+    private func createPasskey(request: ASPasskeyCredentialRequest, identity: ASPasskeyCredentialIdentity) async {
+        guard await unlock(), let vault = openVault() else { return }   // 本人確認をやめたら、確認の画面に戻る
+        let created = try? await Task.detached { () -> (PasskeyRegistration, [Item], [PasskeyInfo]) in
+            let registration = try vault.passkeyCreate(
+                rpId: identity.relyingPartyIdentifier, userName: identity.userName, displayName: identity.userName,
+                userHandle: identity.userHandle, clientDataHash: request.clientDataHash
+            )
+            return (registration, try vault.list(), try vault.passkeys())
+        }.value
+        vault.lock()
+        guard let (registration, items, passkeys) = created else { return cancel(.failed) }
+        await IdentityRegistrar.register(items, passkeys: passkeys)
+        await extensionContext.completeRegistrationRequest(using: ASPasskeyRegistrationCredential(
+            relyingParty: identity.relyingPartyIdentifier,
+            clientDataHash: request.clientDataHash,
+            credentialID: registration.credentialId,
+            attestationObject: registration.attestationObject
+        ))
+    }
+
+    /// パスキーでログインする（署名して返す）。
+    private func assertPasskey(rpId: String, credentialID: Data, clientDataHash: Data) {
+        AutofillLog.write("assertPasskey rp=\(rpId)")
+        received = true
+        show(AutofillWorkingView(status: status, cancel: { [weak self] in self?.cancel(.userCanceled) }))
+        Task {
+            guard await vaultExists() else { return showNoVault() }
+            status.text = "Face ID で確認してください"
+            guard await unlock(), let vault = openVault() else { status.text = "ロックを解除できませんでした"; return }
+            let assertion = try? await Task.detached {
+                try vault.passkeyAssert(rpId: rpId, credentialId: credentialID, clientDataHash: clientDataHash)
+            }.value
+            vault.lock()
+            guard let assertion else { return cancel(.credentialIdentityNotFound) }
+            await extensionContext.completeAssertionRequest(using: ASPasskeyAssertionCredential(
+                userHandle: assertion.userHandle, relyingParty: rpId, signature: assertion.signature,
+                clientDataHash: clientDataHash, authenticatorData: assertion.authenticatorData, credentialID: assertion.credentialId
+            ))
+        }
+    }
+
+    /// 「パスキーでログイン」で、候補から選ぶ（キーボード上の候補から選ばなかったとき）。
+    override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier], requestParameters: ASPasskeyCredentialRequestParameters) {
+        AutofillLog.write("prepareCredentialList(passkey) rp=\(requestParameters.relyingPartyIdentifier)")
+        received = true
+        let rp = requestParameters.relyingPartyIdentifier.lowercased()
+        let allowed = requestParameters.allowedCredentials
+        let hosts = [rp]
+        Task {
+            guard await vaultExists() else { return showNoVault() }
+            show(PasskeyListView(
+                site: rp,
+                unlock: { [weak self] in await self?.unlock() ?? false },
+                load: { [weak self] in
+                    guard let vault = self?.openVault() else { return [] }
+                    let all = (try? await Task.detached { try vault.passkeys() }.value) ?? []
+                    return all.filter { $0.rpId == rp && (allowed.isEmpty || allowed.contains($0.credentialId)) }
+                },
+                pick: { [weak self] info in
+                    self?.assertPasskey(rpId: rp, credentialID: info.credentialId, clientDataHash: requestParameters.clientDataHash)
+                },
+                usePassword: { [weak self] in Task { await self?.showList(hosts: hosts) } },
+                cancel: { [weak self] in self?.cancel(.userCanceled) }
+            ))
+        }
+    }
+
     // 他の入口が呼ばれたときに、記録して閉じる（原因調べ用）
     @available(iOS 18.0, *)
     override func prepareOneTimeCodeCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier]) {
@@ -173,7 +263,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     private func list() async -> [Item] {
         guard let vault = openVault() else { return [] }
         let items = (try? await Task.detached { try vault.list() }.value) ?? []
-        await IdentityRegistrar.register(items)
+        let passkeys = (try? await Task.detached { try vault.passkeys() }.value) ?? []
+        await IdentityRegistrar.register(items, passkeys: passkeys)
         return items
     }
 
@@ -322,5 +413,83 @@ struct AutofillMessageView: View {
             Button("閉じる", action: close).buttonStyle(.borderedProminent).controlSize(.large)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+
+/// パスキーを作る前の確認。何のサイトに、どのユーザーで作るかを見せる。
+struct PasskeyConfirmView: View {
+    let site: String
+    let user: String
+    let create: () async -> Void
+    let cancel: () -> Void
+    @State private var working = false
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "person.badge.key.fill").font(.system(size: 44)).foregroundStyle(Color.accentColor)
+            Text("パスキーを作成").font(.title3.bold())
+            VStack(spacing: 4) {
+                Text(site).font(.headline)
+                Text(user).foregroundStyle(.secondary)
+            }
+            Text("このパスキーは NoHack の Vault に暗号化して保存され、あなたの端末だけで使えます。")
+                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
+            Button {
+                working = true
+                Task { await create(); working = false }
+            } label: { Text("Face ID で作成").frame(maxWidth: .infinity) }
+                .buttonStyle(.borderedProminent).controlSize(.large).disabled(working).padding(.horizontal, 32)
+            Button("キャンセル", action: cancel)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// パスキーでログインするときの候補。該当するサイトのパスキーだけを出す。
+struct PasskeyListView: View {
+    let site: String
+    let unlock: () async -> Bool
+    let load: () async -> [PasskeyInfo]
+    let pick: (PasskeyInfo) -> Void
+    let usePassword: () -> Void
+    let cancel: () -> Void
+
+    @State private var passkeys: [PasskeyInfo] = []
+    @State private var unlocked = false
+    @State private var asked = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if !unlocked {
+                    VStack(spacing: 14) {
+                        Image(systemName: "lock.fill").font(.system(size: 40)).foregroundStyle(.secondary)
+                        Button("ロックを解除") { Task { await start() } }.buttonStyle(.borderedProminent).controlSize(.large)
+                    }
+                } else {
+                    List {
+                        Section("\(site) のパスキー") {
+                            ForEach(passkeys, id: \.credentialId) { info in
+                                Button { pick(info) } label: {
+                                    Label(info.userName.isEmpty ? "ユーザー名なし" : info.userName, systemImage: "person.badge.key.fill")
+                                }
+                            }
+                        }
+                        Section { Button("パスワードを使う", action: usePassword) }
+                    }
+                    .overlay { if passkeys.isEmpty { Text("このサイトのパスキーはありません").foregroundStyle(.secondary) } }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("NoHack")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("キャンセル", action: cancel) } }
+        }
+        .task { if !asked { asked = true; await start() } }
+    }
+
+    private func start() async {
+        if await unlock() { passkeys = await load(); unlocked = true }
     }
 }

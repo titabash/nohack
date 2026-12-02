@@ -79,6 +79,8 @@ targets:
           NSExtensionAttributes:
             ASCredentialProviderExtensionCapabilities:
               ProvidesPasswords: true
+              ProvidesPasskeys: true
+              ProvidesOneTimeCodes: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.moontechnica.nohack.autofill

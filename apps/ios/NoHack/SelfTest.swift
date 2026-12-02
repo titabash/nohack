@@ -22,6 +22,10 @@ enum SelfTest {
             let id2 = try vault.add(form: ItemForm(title: "2fa", username: "u", url: "https://x.example", password: "p", notes: "", totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"))
             let code = try vault.totpCode(id: id2)
             log("totp digits=\(code.code.count) period=\(code.period) ok=\(code.code.count == 6)")
+            let hash = Data(repeating: 3, count: 32)
+            let reg = try vault.passkeyCreate(rpId: "example.com", userName: "u", displayName: "u", userHandle: Data("h".utf8), clientDataHash: hash)
+            let asserted = try vault.passkeyAssert(rpId: "example.com", credentialId: reg.credentialId, clientDataHash: hash)
+            log("passkey create+assert ok=\(!reg.attestationObject.isEmpty && asserted.authenticatorData.count == 37 && !asserted.signature.isEmpty) listed=\(try vault.passkeys().count)")
             vault.lock()
             do { _ = try vault.list(); log("list after lock: UNEXPECTEDLY OK") } catch { log("list after lock: refused (\(error))") }
             try vault.destroyForTesting()

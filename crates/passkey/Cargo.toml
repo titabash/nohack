@@ -1,0 +1,15 @@
+[package]
+name = "passkey"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+p256.workspace = true
+sha2.workspace = true
+ciborium.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+rand_core.workspace = true
