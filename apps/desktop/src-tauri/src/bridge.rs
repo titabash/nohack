@@ -71,6 +71,8 @@ pub fn plan(
         Request::Status => return Plan::Respond(Response::Status { exists: vault_exists, unlocked: unlocked.is_some() }),
         Request::Query { origin } => (None, origin),
         Request::Fill { id, origin } => (Some(id), origin),
+        // パスキーは `passkey_bridge` が扱う。ここには来ない。
+        Request::PasskeyCreate { .. } | Request::PasskeyGet { .. } => return error(ErrorCode::BadRequest),
     };
     // 正規化して変わる値や、対象外のページ（https 以外など）は受け付けない。
     if web_origin(origin).as_deref() != Some(origin.as_str()) {

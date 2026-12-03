@@ -97,6 +97,12 @@ final class AppModel: ObservableObject {
     }
 
     func reload() async {
+        #if DEBUG
+        // 画面の確認用: 起動引数 -nohack-seedpasskey で、パスキーを 1 件作る（まだ無いときだけ）
+        if CommandLine.arguments.contains("-nohack-seedpasskey"), (await run { try $0.passkeys() })?.isEmpty == true {
+            _ = await run { try $0.passkeyCreate(rpId: "example.com", userName: "alice", displayName: "Alice", userHandle: Data("a".utf8), clientDataHash: Data(repeating: 1, count: 32)) }
+        }
+        #endif
         if let list = await run({ try $0.list() }) {
             items = list
             let passkeys = await run({ try $0.passkeys() }) ?? []
@@ -132,6 +138,16 @@ final class AppModel: ObservableObject {
         guard let code = await totpCode(id) else { return }
         // 残りわずかのコードは、貼る前に切れやすい。次のコードまで待たずに、残り時間を知らせる。
         copy(code.code, label: code.secondsLeft <= 5 ? "確認コード（あと \(code.secondsLeft) 秒）" : "確認コード", clearAfter: 30)
+    }
+
+    func passkeys(of itemId: String) async -> [PasskeyInfo] {
+        (await run { try $0.passkeys() } ?? []).filter { $0.itemId == itemId }
+    }
+
+    func removePasskey(itemId: String, credentialId: Data) async -> Bool {
+        let ok: Bool? = await run { try $0.removePasskey(itemId: itemId, credentialId: credentialId); return true }
+        if ok == true { await reload() }
+        return ok == true
     }
 
     func totpCode(_ id: String) async -> TotpCode? {

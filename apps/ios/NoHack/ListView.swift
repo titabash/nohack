@@ -70,8 +70,13 @@ struct Row: View {
                 .frame(width: 38, height: 38).background(color, in: RoundedRectangle(cornerRadius: 9))
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title).font(.body.weight(.semibold)).lineLimit(1)
-                Text(item.username.isEmpty ? "ユーザー名なし" : item.username)
-                    .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 4) {
+                    if item.hasPasskey {
+                        Image(systemName: "person.badge.key.fill").imageScale(.small).accessibilityLabel("パスキーあり")
+                    }
+                    Text(item.username.isEmpty ? "ユーザー名なし" : item.username).lineLimit(1)
+                }
+                .font(.footnote).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
             if item.hasTotp {
@@ -109,6 +114,8 @@ struct EditView: View {
     @State private var totp = ""
     @State private var scanning = false
     @State private var typingSecret = false
+    @State private var passkeys: [PasskeyInfo] = []
+    @State private var removing: PasskeyInfo?
     @State private var showPassword = false
     @State private var confirmDelete = false
 
@@ -140,6 +147,30 @@ struct EditView: View {
                     Button("パスワードを生成") { password = model.generate(); showPassword = true }
                 }
                 TotpSection(totp: $totp, scanning: $scanning, typing: $typingSecret, adopt: adopt)
+                if let item, !passkeys.isEmpty {
+                    Section {
+                        ForEach(passkeys, id: \.credentialId) { info in
+                            HStack {
+                                Label(info.userName.isEmpty ? info.rpId : "\(info.rpId)（\(info.userName)）", systemImage: "person.badge.key.fill")
+                                Spacer()
+                                Button(role: .destructive) { removing = info } label: { Image(systemName: "trash") }
+                                    .buttonStyle(.borderless).accessibilityLabel("このパスキーを削除")
+                            }
+                        }
+                    } header: { Text("パスキー") } footer: {
+                        Text("サイトでパスキーを削除しても、ここには残ります。不要になったものはここで削除してください。")
+                    }
+                    .confirmationDialog("このパスキーを削除しますか？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
+                        Button("削除", role: .destructive) {
+                            guard let info = removing else { return }
+                            Task {
+                                if await model.removePasskey(itemId: item.id, credentialId: info.credentialId) {
+                                    passkeys = await model.passkeys(of: item.id)
+                                }
+                            }
+                        }
+                    } message: { Text("削除すると、このパスキーでのログインはできなくなります。") }
+                }
                 Section("メモ") { TextEditor(text: $notes).frame(minHeight: 80) }
                 if item != nil {
                     Section {
@@ -174,6 +205,7 @@ struct EditView: View {
                 guard let item else { return }
                 title = item.title; username = item.username; url = item.url
                 // 既存の項目は、編集画面を開いたときにだけ秘密を読み込む。
+                passkeys = item.hasPasskey ? await model.passkeys(of: item.id) : []
                 if let secret = await model.secret(item.id) { password = secret.password; notes = secret.notes; totp = secret.totp }
             }
         }

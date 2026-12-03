@@ -35,6 +35,20 @@ pub enum Request {
     Query { origin: String },
     /// 1 項目の認証情報。項目のオリジンが `origin` と一致するときだけ返る。
     Fill { id: String, origin: String },
+    /// パスキーを作る。バイト列は base64url（パディングなし）。
+    /// `origin` は拡張がブラウザの報告から取った値。`rp_id` はページの申告なので、アプリが `origin` と照らして確かめる。
+    PasskeyCreate {
+        origin: String,
+        rp_id: String,
+        challenge: String,
+        user_name: String,
+        user_display: String,
+        user_handle: String,
+        /// すでに持っているパスキーの資格情報 ID（excludeCredentials）。
+        exclude: Vec<String>,
+    },
+    /// パスキーでログインする（署名する）。
+    PasskeyGet { origin: String, rp_id: String, challenge: String, allow: Vec<String> },
 }
 
 /// 仲介プログラムがデスクトップアプリへ送る形。`caller` は Chrome が渡した呼び出し元。
@@ -68,6 +82,8 @@ pub enum ErrorCode {
     /// 利用者がデスクトップアプリで許可しなかった（時間切れ、確認待ちが重なった場合を含む）。
     Denied,
     BadRequest,
+    /// このサイトに、すでに同じ利用者のパスキーがある（excludeCredentials に当たった）。
+    Excluded,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +92,16 @@ pub enum Response {
     Status { exists: bool, unlocked: bool },
     Items { items: Vec<MatchedItem> },
     Credentials { username: String, password: String },
+    /// パスキーを作った。ページに返す値（すべて base64url）。
+    PasskeyCreated { credential_id: String, client_data_json: String, attestation_object: String },
+    /// パスキーで署名した。ページに返す値（すべて base64url）。
+    PasskeyAsserted {
+        credential_id: String,
+        user_handle: String,
+        client_data_json: String,
+        authenticator_data: String,
+        signature: String,
+    },
     Error { code: ErrorCode },
 }
 
@@ -134,6 +160,60 @@ pub fn web_origin(input: &str) -> Option<String> {
         _ => return None,
     }
     Some(url.origin().ascii_serialization())
+}
+
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// base64url（パディングなし）に符号化する。
+pub fn b64url_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..=chunk.len() {
+            out.push(char::from(B64URL[((n >> (18 - 6 * i)) & 63) as usize]));
+        }
+    }
+    out
+}
+
+/// base64url（パディングなし）を厳密に復号する。他の文字や、余りビットが 0 でないものは受け付けない。
+pub fn b64url_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = B64URL.iter().position(|&x| x == c)? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    (acc == 0).then_some(out)
+}
+
+/// clientDataJSON を作る。ブラウザが作るものと同じ形（type / challenge / origin / crossOrigin）。
+/// 作るのはアプリで、`origin` は検証済みの値、`challenge` は base64url として確かめた値だけを入れる。
+pub fn client_data_json(kind: ClientDataKind, challenge: &str, origin: &str) -> Option<String> {
+    b64url_decode(challenge)?;
+    if web_origin(origin).as_deref() != Some(origin) {
+        return None;
+    }
+    let kind = match kind {
+        ClientDataKind::Create => "webauthn.create",
+        ClientDataKind::Get => "webauthn.get",
+    };
+    Some(format!(r#"{{"type":"{kind}","challenge":"{challenge}","origin":"{origin}","crossOrigin":false}}"#))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientDataKind {
+    Create,
+    Get,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -260,6 +340,41 @@ mod tests {
             serde_json::to_string(&Response::error(ErrorCode::Locked)).unwrap(),
             r#"{"type":"error","code":"locked"}"#
         );
+    }
+
+    #[test]
+    fn base64url_round_trips_and_is_strict() {
+        for bytes in [&b""[..], b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar", &[0xfb, 0xff, 0xfe]] {
+            assert_eq!(b64url_decode(&b64url_encode(bytes)).unwrap(), bytes);
+        }
+        assert_eq!(b64url_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(b64url_encode(&[0xfb, 0xff, 0xfe]), "-__-");
+        // パディング、標準の記号、空白、余りビットが 0 でないもの、長さが 4n+1 のものは受け付けない
+        for bad in ["Zg==", "a+b/", "Zm9v YmFy", "Zh", "Z", "Zm9vY"] {
+            assert_eq!(b64url_decode(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn client_data_has_the_browser_shape() {
+        let json = client_data_json(ClientDataKind::Get, "Zm9vYmFy", "https://example.com").unwrap();
+        assert_eq!(json, r#"{"type":"webauthn.get","challenge":"Zm9vYmFy","origin":"https://example.com","crossOrigin":false}"#);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["origin"], "https://example.com");
+        // 引用符などを含むチャレンジや、正規化されていないオリジンでは作らない
+        assert_eq!(client_data_json(ClientDataKind::Get, "a\"b", "https://example.com"), None);
+        assert_eq!(client_data_json(ClientDataKind::Create, "Zm9v", "https://Example.com/"), None);
+        assert_eq!(client_data_json(ClientDataKind::Create, "Zm9v", "https://a.example\",\"x\":\""), None);
+    }
+
+    #[test]
+    fn passkey_requests_use_the_wire_names() {
+        let r: Request = serde_json::from_str(
+            r#"{"type":"passkey_get","origin":"https://a.example","rp_id":"a.example","challenge":"Zm9v","allow":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(r, Request::PasskeyGet { .. }));
+        assert_eq!(serde_json::to_string(&Response::error(ErrorCode::Excluded)).unwrap(), r#"{"type":"error","code":"excluded"}"#);
     }
 
     #[test]

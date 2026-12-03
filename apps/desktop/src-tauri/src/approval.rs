@@ -23,6 +23,8 @@ pub struct ApprovalView {
     pub origin: String,
     pub title: String,
     pub username: String,
+    /// "fill"（入力）| "passkey_create" | "passkey_get"
+    pub kind: &'static str,
 }
 
 struct Pending {
@@ -49,6 +51,19 @@ impl Approvals {
     /// 利用者に確認を求め、答えが出るまで待つ。許可されたときだけ真。
     /// `notify` は確認待ちを登録した直後に呼ぶ（ウィンドウを前面に出すなど）。
     pub fn request(&self, origin: &str, title: &str, username: &str, timeout: Duration, notify: impl FnOnce()) -> bool {
+        self.request_kind("fill", origin, title, username, timeout, notify)
+    }
+
+    /// 種類（入力・パスキーの作成・パスキーでのログイン）を指定して確認を求める。
+    pub fn request_kind(
+        &self,
+        kind: &'static str,
+        origin: &str,
+        title: &str,
+        username: &str,
+        timeout: Duration,
+        notify: impl FnOnce(),
+    ) -> bool {
         let (reply, answer) = mpsc::channel();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         {
@@ -56,7 +71,7 @@ impl Approvals {
             if pending.is_some() {
                 return false;
             }
-            let view = ApprovalView { id, origin: origin.to_owned(), title: title.to_owned(), username: username.to_owned() };
+            let view = ApprovalView { id, origin: origin.to_owned(), title: title.to_owned(), username: username.to_owned(), kind };
             *pending = Some(Pending { view, reply });
         }
         notify();

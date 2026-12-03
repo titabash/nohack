@@ -79,6 +79,7 @@ impl From<VaultError> for MobileError {
             VaultError::Corrupt(_) => "Vault のデータを検証できません。",
             VaultError::Storage(_) => "データベースの読み書きに失敗しました。",
             VaultError::Hardware(_) => "Secure Enclave の操作に失敗しました。",
+            VaultError::Passkey(_) => "パスキーの処理に失敗しました。",
         };
         Self::failed(message)
     }
@@ -221,12 +222,6 @@ fn input(form: ItemForm) -> Result<ItemInput, MobileError> {
     Ok(ItemInput { title: form.title, username: form.username, url: form.url, password: form.password, notes: form.notes, totp })
 }
 
-/// 項目の URL が、パスキーのサイト（rp_id）に当たるか。サブドメインは含める。
-fn host_matches(url: &str, rp_id: &str) -> bool {
-    let host = url.split("://").nth(1).unwrap_or(url).split(['/', ':', '?']).next().unwrap_or("").to_lowercase();
-    !host.is_empty() && (host == rp_id || host.ends_with(&format!(".{rp_id}")))
-}
-
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -309,41 +304,15 @@ impl MobileVault {
         user_handle: Vec<u8>,
         client_data_hash: Vec<u8>,
     ) -> Result<PasskeyRegistration, MobileError> {
-        let (passkey, registration) =
-            passkey::Passkey::create(&rp_id, &user_name, &display_name, &user_handle, &client_data_hash, now(), &mut OsRng)
-                .map_err(|e| MobileError::failed(&e.to_string()))?;
-        let rp = passkey.rp_id.clone();
-        self.with_vault(|v| {
-            let existing = v
-                .list()?
-                .into_iter()
-                .find(|i| host_matches(&i.url, &rp) && i.username.eq_ignore_ascii_case(&user_name))
-                .map(|i| i.id);
-            let id = match existing {
-                Some(id) => id,
-                None => v.add(
-                    &ItemInput {
-                        title: rp.clone(),
-                        username: user_name.clone(),
-                        url: format!("https://{rp}"),
-                        password: String::new(),
-                        notes: String::new(),
-                        totp: String::new(),
-                    },
-                    &mut OsRng,
-                )?,
-            };
-            v.add_passkey(&id, passkey, &mut OsRng)
+        let registration = self.with_vault(|v| {
+            v.create_passkey(&rp_id, &user_name, &display_name, &user_handle, &client_data_hash, now(), &mut OsRng)
         })?;
         Ok(PasskeyRegistration { credential_id: registration.credential_id, attestation_object: registration.attestation_object })
     }
 
     /// パスキーでログインする（署名する）。
     pub fn passkey_assert(&self, rp_id: String, credential_id: Vec<u8>, client_data_hash: Vec<u8>) -> Result<PasskeyAssertion, MobileError> {
-        let rp = rp_id.trim().to_lowercase();
-        let found = self.with_vault(|v| Ok(v.passkeys()?.into_iter().map(|(_, p)| p).find(|p| p.credential_id == credential_id && p.rp_id == rp)))?;
-        let passkey = found.ok_or_else(|| MobileError::failed("このパスキーは Vault にありません。"))?;
-        let a = passkey.assert(&client_data_hash).map_err(|e| MobileError::failed(&e.to_string()))?;
+        let a = self.with_vault(|v| v.sign_passkey(&rp_id, &credential_id, &client_data_hash))?;
         Ok(PasskeyAssertion { credential_id: a.credential_id, user_handle: a.user_handle, authenticator_data: a.authenticator_data, signature: a.signature })
     }
 

@@ -28,6 +28,12 @@ zeroize.workspace = true
 serde.workspace = true
 tauri = { version = "2", features = ["tray-icon", "image-png", "custom-protocol"] }
 arboard = "3"
+url.workspace = true
+psl = "2"
+sha2.workspace = true
+passkey.workspace = true
 
 [dev-dependencies]
+ciborium.workspace = true
+p256.workspace = true
 tauri = { version = "2", features = ["test"] }

@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod approval;
+mod passkey_bridge;
 mod bridge;
 mod shared;
 
@@ -117,6 +118,7 @@ fn message(e: VaultError) -> String {
         VaultError::Corrupt(what) => format!("Vault のデータを検証できません（{what}）。"),
         VaultError::Storage(_) => "データベースの読み書きに失敗しました。".into(),
         VaultError::Hardware(_) => "Secure Enclave の操作に失敗しました。".into(),
+        VaultError::Passkey(_) => "パスキーの処理に失敗しました。".into(),
     }
 }
 
@@ -751,6 +753,54 @@ fn generate_password(length: usize) -> String {
     out
 }
 
+/// ブラウザ拡張からのパスキーの作成・ログイン。判断は `passkey_bridge`、確認は利用者。
+fn handle_passkey(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    allowed: &[String],
+    envelope: &browser_protocol::Envelope,
+) -> browser_protocol::Response {
+    use browser_protocol::{ErrorCode, Response};
+    if !allowed.contains(&envelope.caller) {
+        return Response::error(ErrorCode::NotAllowed);
+    }
+    // 分散モードの Vault はパスキーを保てないので、ブラウザ標準の動作に任せる。
+    if state.shared().is_some() {
+        return Response::error(ErrorCode::Unavailable);
+    }
+    let parsed = match passkey_bridge::parse(&envelope.request) {
+        Ok(p) => p,
+        Err(code) => return Response::error(code),
+    };
+    let described = {
+        let inner = state.lock();
+        let exists = inner.vault.is_some() || DeviceVault::exists(&state.vault_path);
+        match inner.vault.as_ref().filter(|v| v.is_unlocked()) {
+            None => return Response::error(if exists { ErrorCode::Locked } else { ErrorCode::NoVault }),
+            Some(vault) => match passkey_bridge::describe(vault, &parsed) {
+                Ok(d) => d,
+                Err(code) => return Response::error(code),
+            },
+        }
+    };
+    let kind = match parsed.kind {
+        passkey_bridge::Kind::Create { .. } => "passkey_create",
+        passkey_bridge::Kind::Get { .. } => "passkey_get",
+    };
+    let notify_app = app.clone();
+    let ok = state.approvals.request_kind(kind, &parsed.origin, &described.title, &described.username, APPROVAL_TIMEOUT, move || {
+        show_main(&notify_app)
+    });
+    if !ok {
+        return Response::error(ErrorCode::Denied);
+    }
+    let mut inner = state.lock();
+    match inner.vault.as_mut().filter(|v| v.is_unlocked()) {
+        Some(vault) => passkey_bridge::finish(vault, &parsed, &described),
+        None => Response::error(ErrorCode::Locked),
+    }
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -907,6 +957,9 @@ fn main() {
             let socket = app.state::<AppState>().vault_path.with_file_name("bridge.sock");
             let listening = bridge::listen(&socket, move |envelope| {
                 let state = handle.state::<AppState>();
+                if matches!(envelope.request, browser_protocol::Request::PasskeyCreate { .. } | browser_protocol::Request::PasskeyGet { .. }) {
+                    return handle_passkey(&handle, &state, &allowed, &envelope);
+                }
                 // 項目の出どころ（単独の Vault か分散 Vault）を選んで処理する。
                 // 分散 Vault は他の端末との通信を待つので、その間は状態の鍵を握らない。
                 let with_source = |touch: bool, f: &dyn Fn(Option<&dyn bridge::ItemSource>, bool) -> bridge::Plan| {

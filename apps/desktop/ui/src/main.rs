@@ -77,6 +77,9 @@ struct Approval {
     origin: String,
     title: String,
     username: String,
+    /// "fill" | "passkey_create" | "passkey_get"
+    #[serde(default)]
+    kind: String,
 }
 
 #[derive(Clone, PartialEq, Deserialize)]
@@ -946,13 +949,18 @@ fn Approve(approval: Approval) -> impl IntoView {
             }
         });
     };
+    let (heading, label, go) = match approval.kind.as_str() {
+        "passkey_create" => ("このサイトのパスキーを作りますか？", "作成するパスキー", "許可して作成"),
+        "passkey_get" => ("このサイトにパスキーでログインしますか？", "使うパスキー", "許可してログイン"),
+        _ => ("このサイトに入力しますか？", "入力する項目", "許可して入力"),
+    };
     view! {
         <div class="overlay" role="alertdialog" aria-labelledby="approve-title">
             <div class="dialog">
-                <h1 id="approve-title">"このサイトに入力しますか？"</h1>
+                <h1 id="approve-title">{heading}</h1>
                 <p class="origin">{approval.origin}</p>
                 <div class="share">
-                    <span>"入力する項目"</span>
+                    <span>{label}</span>
                     <code>{approval.title}" / "{approval.username}</code>
                 </div>
                 <p class="hint">
@@ -961,7 +969,7 @@ fn Approve(approval: Approval) -> impl IntoView {
                 <div class="countdown" aria-hidden="true"></div>
                 <div class="inline">
                     <button node_ref=deny on:click=move |_| answer(false)>"拒否"</button>
-                    <button class="primary" on:click=move |_| answer(true)>"許可して入力"</button>
+                    <button class="primary" on:click=move |_| answer(true)>{go}</button>
                 </div>
             </div>
         </div>

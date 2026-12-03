@@ -82,7 +82,32 @@ async function fill({ tabId, origin, id }) {
   }
 }
 
+// パスキー。ページの中継スクリプトからの依頼を、デスクトップアプリへ渡す。
+// オリジンは、ブラウザが報告した送信元（sender.url）から取る。ページの言い分は使わない。
+const PASSKEY_FIELDS = {
+  passkey_create: ["rp_id", "challenge", "user_name", "user_display", "user_handle", "exclude"],
+  passkey_get: ["rp_id", "challenge", "allow"],
+};
+async function passkey(message, sender) {
+  const unavailable = { type: "error", code: "unavailable" };
+  const request = message.request;
+  const fields = PASSKEY_FIELDS[request?.type];
+  const origin = originOf({ url: sender.url });
+  if (!fields || !origin || sender.frameId !== 0) return unavailable;
+  const body = { type: request.type, origin };
+  for (const key of fields) body[key] = request[key];
+  try {
+    return await chrome.runtime.sendNativeMessage(HOST, body);
+  } catch {
+    return unavailable;
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender.id === chrome.runtime.id && sender.tab && message?.type === "passkey") {
+    passkey(message, sender).then(sendResponse, () => sendResponse({ type: "error", code: "unavailable" }));
+    return true;
+  }
   // 拡張自身のページ（ポップアップ）からの依頼だけを受ける。タブの中のスクリプトからは受けない。
   if (sender.id !== chrome.runtime.id || sender.tab || message?.type !== "fill") return false;
   if (!Number.isInteger(message.tabId) || typeof message.origin !== "string" || typeof message.id !== "string") {

@@ -50,6 +50,12 @@ const SCHEMA_SECRET: u32 = 2;
 const RECOVERY_THRESHOLD: usize = 2;
 const RECOVERY_SHARES: u8 = 3;
 
+/// 項目の URL が、パスキーのサイト（rp_id）に当たるか。サブドメインは含める。
+fn url_host_matches(url: &str, rp_id: &str) -> bool {
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', ':', '?']).next().unwrap_or("").to_lowercase();
+    !host.is_empty() && (host == rp_id || host.ends_with(&format!(".{rp_id}")))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum VaultError {
     #[error("vault is locked")]
@@ -74,6 +80,8 @@ pub enum VaultError {
     Hardware(#[from] HardwareError),
     #[error(transparent)]
     Recovery(#[from] RecoveryError),
+    #[error(transparent)]
+    Passkey(#[from] passkey::PasskeyError),
 }
 
 /// 項目の入力。Drop 時に消す。
@@ -507,6 +515,51 @@ impl<P: HardwareKeyProvider> Vault<P> {
         }
         items.sort_by_key(|item| item.title.to_lowercase());
         Ok(items)
+    }
+
+    /// サイトでパスキーを作る。同じサイトとユーザー名の項目があればそこに足し、なければ新しい項目を作る。
+    /// 返すのは、ブラウザや OS に渡す登録情報（秘密鍵は含まない）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_passkey(
+        &mut self,
+        rp_id: &str,
+        user_name: &str,
+        display_name: &str,
+        user_handle: &[u8],
+        client_data_hash: &[u8],
+        now: u64,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<passkey::Registration, VaultError> {
+        let (passkey, registration) = passkey::Passkey::create(rp_id, user_name, display_name, user_handle, client_data_hash, now, rng)?;
+        let rp = passkey.rp_id.clone();
+        let existing = self
+            .list()?
+            .into_iter()
+            .find(|i| url_host_matches(&i.url, &rp) && i.username.eq_ignore_ascii_case(user_name))
+            .map(|i| i.id);
+        let id = match existing {
+            Some(id) => id,
+            None => self.add(
+                &ItemInput {
+                    title: rp.clone(),
+                    username: user_name.to_owned(),
+                    url: format!("https://{rp}"),
+                    password: String::new(),
+                    notes: String::new(),
+                    totp: String::new(),
+                },
+                rng,
+            )?,
+        };
+        self.add_passkey(&id, passkey, rng)?;
+        Ok(registration)
+    }
+
+    /// パスキーで署名する。サイトと資格情報 ID が一致するものだけが対象。
+    pub fn sign_passkey(&self, rp_id: &str, credential_id: &[u8], client_data_hash: &[u8]) -> Result<passkey::Assertion, VaultError> {
+        let rp = rp_id.trim().to_lowercase();
+        let found = self.passkeys()?.into_iter().map(|(_, p)| p).find(|p| p.credential_id == credential_id && p.rp_id == rp);
+        Ok(found.ok_or(VaultError::NotFound)?.assert(client_data_hash)?)
     }
 
     /// 項目にパスキーを足す。同じサイトの同じユーザーのパスキーがあれば置き換える（WebAuthn の決まり）。
