@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "verification/poc", "apps/desktop/src-tauri", "apps/browser-extension/native-host"]
+members = ["crates/*", "services/*", "verification/poc", "apps/desktop/src-tauri", "apps/browser-extension/native-host"]
 # UI は WASM 向けに trunk でビルドするので、ワークスペースには入れない。
 exclude = ["apps/desktop/ui"]
 
@@ -29,6 +29,7 @@ cloud-google = { path = "crates/cloud-google" }
 cloud-microsoft = { path = "crates/cloud-microsoft" }
 signed-approval = { path = "crates/signed-approval" }
 approval-link = { path = "crates/approval-link" }
+agent-gateway = { path = "crates/agent-gateway" }
 
 curve25519-dalek = { version = "4.1", features = ["rand_core", "digest", "zeroize"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }

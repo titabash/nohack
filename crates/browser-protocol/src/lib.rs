@@ -49,7 +49,49 @@ pub enum Request {
     },
     /// パスキーでログインする（署名する）。
     PasskeyGet { origin: String, rp_id: String, challenge: String, allow: Vec<String> },
+    /// AI エージェントの窓口（MCP サーバー）からの依頼: いま開いているページにログイン情報を入力する。
+    /// どのサイトかは、アプリがブラウザに聞いて決める。エージェントの言い分は使わない。
+    /// 応答に認証情報は含めない。入力はアプリ（または拡張）が行う。
+    AgentFill {
+        via: AgentBrowser,
+        /// 候補が複数あったときに選んだ項目。
+        #[serde(default)]
+        item: Option<String>,
+        /// 入力のあと、そのまま送信（Enter）まで行う。
+        #[serde(default)]
+        submit: bool,
+    },
+    /// 拡張が、エージェントの依頼による作業を待つ。作業が来るか、しばらく経つと返る。
+    AgentWait,
+    /// 拡張が、作業の結果を返す。
+    AgentResult {
+        job: u64,
+        #[serde(default)]
+        origin: Option<String>,
+        #[serde(default)]
+        tab: Option<i64>,
+        #[serde(default)]
+        outcome: Option<String>,
+    },
 }
+
+/// エージェントが動かしているブラウザへの届き方。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentBrowser {
+    /// NoHack の拡張を入れたブラウザ。前面のタブが対象。
+    Extension,
+    /// 拡張のないブラウザ。デバッグ接続（CDP）で届ける。`endpoint` はこの端末の中だけ。
+    Cdp {
+        endpoint: String,
+        /// 対象のページ（ID か、URL の先頭）。ページが 1 つなら省ける。
+        #[serde(default)]
+        target: Option<String>,
+    },
+}
+
+/// エージェントの窓口が名乗る呼び出し元の先頭。後ろに、エージェントが名乗った名前が続く。
+pub const AGENT_CALLER_PREFIX: &str = "agent:";
 
 /// 仲介プログラムがデスクトップアプリへ送る形。`caller` は Chrome が渡した呼び出し元。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +105,13 @@ pub struct MatchedItem {
     pub id: String,
     pub title: String,
     pub username: String,
+}
+
+/// デバッグ接続の先で開いているページ。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPage {
+    pub id: String,
+    pub url: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +133,12 @@ pub enum ErrorCode {
     BadRequest,
     /// このサイトに、すでに同じ利用者のパスキーがある（excludeCredentials に当たった）。
     Excluded,
+    /// エージェントのブラウザに届かない（拡張がつながっていない、デバッグ接続に入れない）。
+    NoBrowser,
+    /// ページにパスワードの欄がない。
+    NoField,
+    /// 待っている間に、ページが別の場所へ移った。
+    Navigated,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +157,29 @@ pub enum Response {
         authenticator_data: String,
         signature: String,
     },
+    /// エージェントの依頼で入力した。`outcome` は "submitted" | "filled"。
+    AgentFilled { origin: String, title: String, username: String, outcome: String },
+    /// このページに使える項目が複数ある。エージェントが 1 つ選んで、もう一度頼む。
+    AgentChoose { origin: String, items: Vec<MatchedItem> },
+    /// デバッグ接続の先にページが複数ある。エージェントが 1 つ選んで、もう一度頼む。
+    AgentPages { pages: Vec<AgentPage> },
+    /// 拡張への作業。`action` は "locate"（前面のタブの場所を答える）| "fill"（入力する）。
+    AgentJob {
+        job: u64,
+        action: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        tab: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        origin: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        username: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        password: Option<String>,
+        #[serde(default)]
+        submit: bool,
+    },
+    /// 拡張への作業は、いまは無い。
+    AgentIdle,
     Error { code: ErrorCode },
 }
 

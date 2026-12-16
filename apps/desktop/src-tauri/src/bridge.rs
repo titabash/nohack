@@ -73,6 +73,8 @@ pub fn plan(
         Request::Fill { id, origin } => (Some(id), origin),
         // パスキーは `passkey_bridge` が扱う。ここには来ない。
         Request::PasskeyCreate { .. } | Request::PasskeyGet { .. } => return error(ErrorCode::BadRequest),
+        // エージェントの依頼は `agent` が扱う。ここには来ない。
+        Request::AgentFill { .. } | Request::AgentWait | Request::AgentResult { .. } => return error(ErrorCode::BadRequest),
     };
     // 正規化して変わる値や、対象外のページ（https 以外など）は受け付けない。
     if web_origin(origin).as_deref() != Some(origin.as_str()) {

@@ -1,0 +1,139 @@
+//! 拡張への作業の受け渡し。
+//!
+//! 拡張は「作業を待つ」要求を出し続ける。アプリは作業をここに置き、拡張が持っていって結果を返す。
+//! 作業は同時に 1 つだけ。受け取り手がいないまま時間が過ぎた作業は、パスワードごと捨てる。
+
+use std::collections::HashMap;
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// 拡張が最後に「待つ」を出してからこれ以上経っていたら、つながっていないと見なす。
+const ALIVE: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Job {
+    /// 前面のタブの場所を答える。
+    Locate,
+    /// タブに入力する。
+    Fill { tab: i64, origin: String, username: String, password: String, submit: bool },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobResult {
+    pub origin: Option<String>,
+    pub tab: Option<i64>,
+    pub outcome: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    next: u64,
+    job: Option<(u64, Job)>,
+    /// 拡張に渡して、結果を待っている作業。
+    waiting: Option<u64>,
+    results: HashMap<u64, JobResult>,
+    last_wait: Option<Instant>,
+}
+
+#[derive(Default)]
+pub struct Channel {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Channel {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 拡張がつながっているか。
+    pub fn connected(&self) -> bool {
+        self.state().last_wait.is_some_and(|t| t.elapsed() < ALIVE)
+    }
+
+    /// 拡張の「待つ」。作業が来たら渡す。
+    pub fn wait(&self, timeout: Duration) -> Option<(u64, Job)> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state();
+        loop {
+            state.last_wait = Some(Instant::now());
+            if let Some((id, job)) = state.job.take() {
+                state.waiting = Some(id);
+                return Some((id, job));
+            }
+            let left = deadline.checked_duration_since(Instant::now())?;
+            state = self.changed.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// 拡張からの結果。頼んでいない作業の結果は捨てる。
+    pub fn deliver(&self, id: u64, result: JobResult) {
+        let mut state = self.state();
+        if state.waiting == Some(id) {
+            state.waiting = None;
+            state.results.insert(id, result);
+            self.changed.notify_all();
+        }
+    }
+
+    /// 作業を頼んで、結果を待つ。別の作業が進んでいるとき、拡張が応じないときは None。
+    pub fn run(&self, job: Job, timeout: Duration) -> Option<JobResult> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state();
+        if state.job.is_some() || state.waiting.is_some() {
+            return None;
+        }
+        state.next += 1;
+        let id = state.next;
+        state.job = Some((id, job));
+        self.changed.notify_all();
+        loop {
+            if let Some(result) = state.results.remove(&id) {
+                return Some(result);
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                // 片付ける。まだ渡していない作業は、ここで消える。
+                if state.job.as_ref().is_some_and(|(j, _)| *j == id) {
+                    state.job = None;
+                }
+                if state.waiting == Some(id) {
+                    state.waiting = None;
+                }
+                return None;
+            };
+            state = self.changed.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_job_reaches_the_extension_and_its_result_comes_back() {
+        let channel = Arc::new(Channel::default());
+        assert!(!channel.connected());
+        let c = Arc::clone(&channel);
+        let extension = std::thread::spawn(move || {
+            let (id, job) = c.wait(Duration::from_secs(5)).unwrap();
+            assert_eq!(job, Job::Locate);
+            c.deliver(id + 1, JobResult { outcome: Some("forged".into()), ..Default::default() });
+            c.deliver(id, JobResult { origin: Some("https://example.com".into()), tab: Some(7), outcome: None });
+        });
+        let result = channel.run(Job::Locate, Duration::from_secs(5)).unwrap();
+        extension.join().unwrap();
+        assert_eq!((result.origin.as_deref(), result.tab, result.outcome), (Some("https://example.com"), Some(7), None));
+        assert!(channel.connected());
+    }
+
+    #[test]
+    fn an_unclaimed_job_is_dropped() {
+        let channel = Channel::default();
+        let fill = Job::Fill { tab: 1, origin: "https://example.com".into(), username: "u".into(), password: "p".into(), submit: true };
+        assert_eq!(channel.run(fill, Duration::from_millis(50)), None);
+        // 捨てたあとに拡張が来ても、古い作業（パスワード）は出てこない。
+        assert_eq!(channel.wait(Duration::from_millis(50)), None);
+    }
+}

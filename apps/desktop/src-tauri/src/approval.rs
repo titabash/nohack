@@ -23,8 +23,10 @@ pub struct ApprovalView {
     pub origin: String,
     pub title: String,
     pub username: String,
-    /// "fill"（入力）| "passkey_create" | "passkey_get"
+    /// "fill"（入力）| "passkey_create" | "passkey_get" | "agent_fill"（AI エージェントの依頼による入力）
     pub kind: &'static str,
+    /// AI エージェントの依頼のとき、エージェントが名乗った名前。それ以外は空。
+    pub agent: String,
 }
 
 struct Pending {
@@ -64,6 +66,21 @@ impl Approvals {
         timeout: Duration,
         notify: impl FnOnce(),
     ) -> bool {
+        self.request_from(kind, "", origin, title, username, timeout, notify)
+    }
+
+    /// AI エージェントの依頼による入力の確認を求める。`agent` は、エージェントが名乗った名前。
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_from(
+        &self,
+        kind: &'static str,
+        agent: &str,
+        origin: &str,
+        title: &str,
+        username: &str,
+        timeout: Duration,
+        notify: impl FnOnce(),
+    ) -> bool {
         let (reply, answer) = mpsc::channel();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         {
@@ -71,7 +88,7 @@ impl Approvals {
             if pending.is_some() {
                 return false;
             }
-            let view = ApprovalView { id, origin: origin.to_owned(), title: title.to_owned(), username: username.to_owned(), kind };
+            let view = ApprovalView { id, origin: origin.to_owned(), title: title.to_owned(), username: username.to_owned(), kind, agent: agent.to_owned() };
             *pending = Some(Pending { view, reply });
         }
         notify();

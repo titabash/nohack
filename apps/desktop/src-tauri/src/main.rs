@@ -8,6 +8,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
 mod approval;
 mod passkey_bridge;
 mod bridge;
@@ -1168,8 +1169,13 @@ fn main() {
             let handle = app.handle().clone();
             let allowed = vec![browser_protocol::extension_origin(browser_protocol::DEV_EXTENSION_ID)];
             let socket = app.state::<AppState>().vault_path.with_file_name("bridge.sock");
+            let gateway = agent_gateway::Gateway::new(allowed.clone());
             let listening = bridge::listen(&socket, move |envelope| {
                 let state = handle.state::<AppState>();
+                // AI エージェントの依頼と、拡張がその作業を受け取るやり取り。
+                if let Some(response) = gateway.handle(&agent::AppHost { app: &handle, state: &state }, &envelope) {
+                    return response;
+                }
                 if matches!(envelope.request, browser_protocol::Request::PasskeyCreate { .. } | browser_protocol::Request::PasskeyGet { .. }) {
                     return handle_passkey(&handle, &state, &allowed, &envelope);
                 }

@@ -138,9 +138,12 @@ struct Approval {
     origin: String,
     title: String,
     username: String,
-    /// "fill" | "passkey_create" | "passkey_get"
+    /// "fill" | "passkey_create" | "passkey_get" | "agent_fill"
     #[serde(default)]
     kind: String,
+    /// AI エージェントの依頼のとき、エージェントが名乗った名前。
+    #[serde(default)]
+    agent: String,
 }
 
 #[derive(Clone, PartialEq, Deserialize)]
@@ -1178,7 +1181,15 @@ fn Approve(approval: Approval) -> impl IntoView {
     let (heading, label, go, glyph) = match approval.kind.as_str() {
         "passkey_create" => ("このサイトのパスキーを作りますか？", "作成するパスキー", "許可して作成", "passkey"),
         "passkey_get" => ("このサイトにパスキーでログインしますか？", "使うパスキー", "許可してログイン", "passkey"),
+        "agent_fill" => ("AI エージェントの依頼で入力しますか？", "入力する項目", "許可して入力", "key"),
         _ => ("このサイトに入力しますか？", "入力する項目", "許可して入力", "key"),
+    };
+    let from_agent = approval.kind == "agent_fill";
+    let agent = approval.agent.clone();
+    let hint = if from_agent {
+        "AI に作業を頼んだ覚えがなければ「拒否」を押してください。パスワードは NoHack がページに入力し、AI には渡しません。30 秒たつと自動で拒否します。"
+    } else {
+        "ブラウザで自分が選んだ覚えがなければ「拒否」を押してください。30 秒たつと自動で拒否します。"
     };
     let (letter, avatar_class) = avatar(&approval.title);
     let username = if approval.username.is_empty() { "ユーザー名なし".to_string() } else { approval.username.clone() };
@@ -1197,9 +1208,13 @@ fn Approve(approval: Approval) -> impl IntoView {
                         <span class="row-text"><strong>{approval.title}</strong><span>{username}</span></span>
                     </div>
                 </div>
-                <p class="hint">
-                    "ブラウザで自分が選んだ覚えがなければ「拒否」を押してください。30 秒たつと自動で拒否します。"
-                </p>
+                <Show when=move || from_agent>
+                    <div class="kv">
+                        <span>"依頼元（名乗り）"</span>
+                        <div class="row"><span class="row-text"><strong>{agent.clone()}</strong><span>"AI エージェント"</span></span></div>
+                    </div>
+                </Show>
+                <p class="hint">{hint}</p>
                 <div class="grow"></div>
                 <div class="countdown" aria-hidden="true"></div>
                 <div class="inline">

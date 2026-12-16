@@ -166,6 +166,22 @@ pub fn use_operation(op: &str, origin: &str, item_id: Option<&str>, title: &str,
     }
 }
 
+/// AI エージェントの依頼による入力。端末の画面に、エージェントの依頼であることが出る。
+pub fn agent_operation(agent: &str, origin: &str, item_id: &str, title: &str, username: &str) -> Operation {
+    Operation {
+        kind: "use".into(),
+        op: "agent_fill".into(),
+        agent_id: Some(agent.to_owned()),
+        item_id: Some(item_id.to_owned()),
+        origin: Some(origin.to_owned()),
+        method: None,
+        path: None,
+        body_hash: None,
+        params: None,
+        summary: format!("AI エージェント（{agent}）の依頼: {origin} に {title}（{username}）を入力"),
+    }
+}
+
 pub fn admin_operation(op: &str, summary: &str, params: serde_json::Value) -> Operation {
     Operation {
         kind: "admin".into(),

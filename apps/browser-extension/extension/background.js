@@ -103,7 +103,95 @@ async function passkey(message, sender) {
   }
 }
 
+// エージェント（AI）の依頼による入力。
+// デスクトップアプリが「作業」を出すのを待ち、前面のタブの場所を答えたり、タブに入力したりする。
+// どの項目を使うか、許可するかはアプリが決める。ここは、ブラウザの報告を伝えて、言われたタブに入れるだけ。
+// パスワードを受け取るのは、アプリで利用者が許可したあとの 1 件だけ。ページへ渡したら手放す。
+async function ask(tabId, message) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
+  } catch {
+    return null;
+  }
+}
+
+// 対象のタブを決める。前面のタブにログイン欄があればそれ。なければ、ログイン欄のあるタブが 1 つだけのときに限ってそれ。
+async function locate() {
+  const [front] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const here = front ? await ask(front.id, { type: "nohack_locate" }) : null;
+  if (here?.hasField) return { origin: here.origin, tab: front.id };
+  const found = [];
+  for (const tab of await chrome.tabs.query({})) {
+    if (tab.id === front?.id) continue;
+    const there = await ask(tab.id, { type: "nohack_locate" });
+    if (there?.hasField) found.push({ origin: there.origin, tab: tab.id });
+  }
+  if (found.length === 1) return found[0];
+  return here ? { origin: here.origin, tab: front.id, outcome: "no_field" } : {};
+}
+
+async function agentJob(job) {
+  const result = { type: "agent_result", job: job.job };
+  if (job.action === "locate") return { ...result, ...(await locate()) };
+  if (job.action === "fill" && Number.isInteger(job.tab) && typeof job.origin === "string") {
+    const outcome = await ask(job.tab, {
+      type: "nohack_fill",
+      origin: job.origin,
+      username: job.username ?? "",
+      password: job.password ?? "",
+      submit: job.submit === true,
+    });
+    return { ...result, outcome: typeof outcome === "string" ? outcome : "navigated" };
+  }
+  return { ...result, outcome: "bad_request" };
+}
+
+let agentPort = null;
+function agentConnect() {
+  if (agentPort) return;
+  let port;
+  try {
+    port = chrome.runtime.connectNative(HOST);
+  } catch {
+    return;
+  }
+  agentPort = port;
+  const wait = () => {
+    try {
+      port.postMessage({ type: "agent_wait" });
+    } catch {
+      // 切れている。onDisconnect が片付ける。
+    }
+  };
+  port.onMessage.addListener((message) => {
+    if (message?.type === "agent_job") {
+      agentJob(message).then(
+        (result) => port.postMessage(result),
+        () => port.postMessage({ type: "agent_result", job: message.job, outcome: "bad_request" }),
+      );
+    } else if (message?.type === "error") {
+      // アプリが動いていない、など。少し置いてから待ち直す。
+      setTimeout(wait, 5000);
+    } else {
+      wait();
+    }
+  });
+  port.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+    agentPort = null;
+  });
+  wait();
+}
+chrome.runtime.onStartup.addListener(agentConnect);
+chrome.runtime.onInstalled.addListener(agentConnect);
+agentConnect();
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // ページを開くたびに届く合図。接続が切れていたら張り直す。
+  if (sender.id === chrome.runtime.id && message?.type === "wake") {
+    agentConnect();
+    return false;
+  }
   if (sender.id === chrome.runtime.id && sender.tab && message?.type === "passkey") {
     passkey(message, sender).then(sendResponse, () => sendResponse({ type: "error", code: "unavailable" }));
     return true;
