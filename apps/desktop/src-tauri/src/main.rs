@@ -11,6 +11,7 @@
 mod approval;
 mod passkey_bridge;
 mod bridge;
+mod link;
 mod shared;
 
 use std::path::PathBuf;
@@ -65,6 +66,8 @@ struct AppState {
     backup_dir: Option<PathBuf>,
     /// 直近のバックアップの結果: "off" | "ok" | "failed"
     backup_state: Mutex<&'static str>,
+    /// 端末（iPhone）による承認。使い始めるまで通信は始めない。
+    link: Mutex<Option<Arc<link::Link>>>,
 }
 
 impl AppState {
@@ -86,6 +89,39 @@ impl AppState {
 
     fn shared_or_err(&self) -> Result<Arc<shared::SharedMode>, String> {
         self.shared().ok_or_else(|| "分散モードが開始されていません。".to_string())
+    }
+
+    fn link(&self) -> Option<Arc<link::Link>> {
+        self.link.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 端末による承認の通信を（まだなら）始める。
+    fn ensure_link(&self) -> Result<Arc<link::Link>, String> {
+        let mut slot = self.link.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(link) = slot.as_ref() {
+            return Ok(Arc::clone(link));
+        }
+        let dir = self.vault_path.parent().ok_or("データ置き場が見つかりません。")?;
+        let connectivity = match self.connectivity {
+            p2p_transport::Connectivity::DirectOnly => approval_link::Connectivity::DirectOnly,
+            p2p_transport::Connectivity::PublicRelays => approval_link::Connectivity::PublicRelays,
+        };
+        let link = link::Link::start(dir, connectivity)?;
+        *slot = Some(Arc::clone(&link));
+        Ok(link)
+    }
+
+    /// 端末の署名を求める状態なら、その仕組み。画面の確認では許可できない。
+    fn device_guard(&self) -> Option<Arc<link::Link>> {
+        self.link().filter(|l| l.guards_fill())
+    }
+
+    /// 利用者が今この Mac の前にいて、Vault を開いている（本人確認を通した）か。
+    fn user_present(&self) -> bool {
+        if let Some(shared) = self.shared_ready() {
+            return shared.is_unlocked();
+        }
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).vault.as_ref().is_some_and(DeviceVault::is_unlocked)
     }
 
     fn shared_path(&self) -> PathBuf {
@@ -135,6 +171,15 @@ struct Status {
     pairing: Option<PairingStatus>,
     /// ブラウザ拡張への入力の確認待ち。あれば画面は確認を最優先で出す。
     approval: Option<approval::ApprovalView>,
+    /// 端末（iPhone）による承認の状態。
+    link: LinkBrief,
+}
+
+#[derive(Serialize)]
+struct LinkBrief {
+    /// 端末が 1 台でも登録されている（署名なしでは許可しない）。
+    strict: bool,
+    devices: usize,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +208,16 @@ struct PairingStatus {
     proposal: Option<shared::ProposalView>,
 }
 
+fn link_brief(state: &AppState) -> LinkBrief {
+    match state.link() {
+        Some(link) => {
+            let devices = link.host().devices().iter().filter(|d| d.rec.revoked_at.is_none()).count();
+            LinkBrief { strict: devices > 0, devices }
+        }
+        None => LinkBrief { strict: false, devices: 0 },
+    }
+}
+
 #[tauri::command(async)]
 fn status(state: State<'_, AppState>) -> Status {
     // 状態の問い合わせは「操作」に数えない（画面が定期的に呼ぶため）。
@@ -173,6 +228,7 @@ fn status(state: State<'_, AppState>) -> Status {
             exists: ready,
             unlocked: ready && shared.is_unlocked(),
             approval: state.approvals.view(),
+            link: link_brief(&state),
             mode: if ready { "shared" } else { "pairing" },
             // 分散モードでは、他の端末がバックアップの役割を持つ。
             backup: "off",
@@ -190,6 +246,7 @@ fn status(state: State<'_, AppState>) -> Status {
         exists,
         unlocked: inner.vault.as_ref().is_some_and(DeviceVault::is_unlocked),
         approval: state.approvals.view(),
+        link: link_brief(&state),
         mode: if exists { "standard" } else { "none" },
         pairing: None,
         backup: *state.backup_state.lock().unwrap_or_else(|e| e.into_inner()),
@@ -266,6 +323,138 @@ fn sync_now(state: State<'_, AppState>) -> usize {
 fn answer_approval(state: State<'_, AppState>, id: u64, allow: bool) {
     drop(state.lock()); // 利用者の操作として数える
     state.approvals.answer(id, allow);
+}
+
+#[derive(Serialize)]
+struct DeviceView {
+    id: String,
+    name: String,
+    enrolled_at: u64,
+}
+
+#[derive(Serialize)]
+struct PairingProgress {
+    /// 端末が参加したら、端末が名乗った名前（信用しない。確認コードで本人確認する）。
+    phone_name: Option<String>,
+    /// 端末が参加したら、6 桁の確認コード。端末の画面のものと一致するか確かめる。
+    sas: Option<String>,
+}
+
+#[derive(Serialize)]
+struct LinkStatus {
+    devices: Vec<DeviceView>,
+    strict: bool,
+    /// ブラウザ拡張への入力に、端末の署名を求めるか。
+    fill_needs_device: bool,
+    pairing: Option<PairingProgress>,
+}
+
+#[tauri::command(async)]
+fn link_status(state: State<'_, AppState>) -> LinkStatus {
+    // 画面が定期的に呼ぶので、「操作」には数えない。
+    let Some(link) = state.link() else {
+        return LinkStatus { devices: vec![], strict: false, fill_needs_device: true, pairing: None };
+    };
+    let devices = link
+        .host()
+        .devices()
+        .into_iter()
+        .filter(|d| d.rec.revoked_at.is_none())
+        .map(|d| DeviceView { id: d.rec.id, name: d.rec.name, enrolled_at: d.rec.enrolled_at })
+        .collect();
+    LinkStatus {
+        devices,
+        strict: link.host().strict(),
+        fill_needs_device: link.fill_needs_device(),
+        pairing: link.host().pairing_view().map(|v| PairingProgress { phone_name: v.phone_name, sas: v.sas }),
+    }
+}
+
+#[derive(Serialize)]
+struct PairingOffer {
+    /// QR に入れる文字列（手入力用にも使える）。
+    code: String,
+    /// QR の SVG。
+    qr_svg: Option<String>,
+}
+
+/// 端末のペアリングを始める。Vault を開いている（本人確認を通した）ときだけ。
+#[tauri::command(async)]
+fn link_start_pairing(state: State<'_, AppState>) -> Result<PairingOffer, String> {
+    drop(state.lock());
+    if !state.user_present() {
+        return Err("locked".into());
+    }
+    let link = state.ensure_link()?;
+    let code = link.host().start_pairing();
+    Ok(PairingOffer { qr_svg: link::qr_svg(&code), code })
+}
+
+/// 確認コードの一致を確かめた利用者が「登録する」を押したとき。
+/// すでに端末がある（厳格モード）なら、その端末の署名も要る。
+#[tauri::command(async)]
+fn link_confirm(state: State<'_, AppState>) -> Result<(), String> {
+    drop(state.lock());
+    if !state.user_present() {
+        return Err("locked".into());
+    }
+    let link = state.link().ok_or("ペアリングが始まっていません。")?;
+    let view = link.host().pairing_view().ok_or("ペアリングが始まっていません。")?;
+    let (Some(name), Some(sas)) = (view.phone_name, view.sas) else {
+        return Err("端末がまだ参加していません。".into());
+    };
+    if link.host().strict() {
+        let op = link::admin_operation(
+            "device.enroll",
+            &format!("新しい端末「{name}」を登録する（確認コード {sas}）"),
+            serde_json::json!({ "name": name, "sas": sas }),
+        );
+        if !link.approve(op) {
+            return Err("登録済みの端末の承認が得られませんでした。".into());
+        }
+    }
+    link.host().confirm_pairing().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn link_reject(state: State<'_, AppState>) {
+    drop(state.lock());
+    if let Some(link) = state.link() {
+        link.host().reject_pairing();
+    }
+}
+
+/// 端末を失効する。端末を失くしたときのために、端末の署名は要らない（Vault を開いている本人であれば足りる）。
+#[tauri::command(async, rename_all = "snake_case")]
+fn link_revoke(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    drop(state.lock());
+    if !state.user_present() {
+        return Err("locked".into());
+    }
+    let link = state.link().ok_or("端末が登録されていません。")?;
+    link.host().revoke(&id).then_some(()).ok_or_else(|| "その端末は登録されていません。".into())
+}
+
+/// 拡張への入力に端末の署名を求めるか。求めない側へ変えるのは承認を弱めるので、端末の署名を要する。
+#[tauri::command(async, rename_all = "snake_case")]
+fn link_set_fill_mode(state: State<'_, AppState>, needs_device: bool) -> Result<(), String> {
+    drop(state.lock());
+    if !state.user_present() {
+        return Err("locked".into());
+    }
+    let link = state.link().ok_or("端末が登録されていません。")?;
+    if !needs_device && link.host().strict() {
+        let op = link::admin_operation(
+            "setting.fill_screen",
+            "ブラウザ拡張への入力を、端末の署名なし（画面の確認だけ）で許可するように変える",
+            serde_json::json!({ "fill_needs_device": false }),
+        );
+        if !link.approve(op) {
+            return Err("登録済みの端末の承認が得られませんでした。".into());
+        }
+    }
+    link.set_fill_needs_device(needs_device);
+    Ok(())
 }
 
 /// 復旧断片をどこに預けたかと、利用者が控える必要がある断片。
@@ -578,6 +767,9 @@ fn unlock(state: State<'_, AppState>) -> Result<(), String> {
 fn lock_now(state: &AppState) {
     // 施錠したら、確認待ちの入力も取り消す。
     state.approvals.cancel();
+    if let Some(link) = state.link() {
+        link.host().gate().deny_all();
+    }
     if let Some(shared) = state.shared() {
         shared.lock();
     }
@@ -788,9 +980,13 @@ fn handle_passkey(
         passkey_bridge::Kind::Get { .. } => "passkey_get",
     };
     let notify_app = app.clone();
-    let ok = state.approvals.request_kind(kind, &parsed.origin, &described.title, &described.username, APPROVAL_TIMEOUT, move || {
-        show_main(&notify_app)
-    });
+    let ok = match state.device_guard() {
+        // 端末が登録されていれば、画面の確認では許可しない。端末の署名だけが許可になる。
+        Some(link) => link.approve(link::use_operation(kind, &parsed.origin, None, &described.title, &described.username)),
+        None => state.approvals.request_kind(kind, &parsed.origin, &described.title, &described.username, APPROVAL_TIMEOUT, move || {
+            show_main(&notify_app)
+        }),
+    };
     if !ok {
         return Response::error(ErrorCode::Denied);
     }
@@ -849,6 +1045,12 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         shared_reject,
         shared_create,
         sync_now,
+        link_status,
+        link_start_pairing,
+        link_confirm,
+        link_reject,
+        link_revoke,
+        link_set_fill_mode,
         create_vault,
         unlock,
         lock,
@@ -886,6 +1088,7 @@ fn main() {
                     (hardware_security::keychain::is_entitled() && drive.is_dir()).then(|| drive.join("NoHack"))
                 }),
                 backup_state: Mutex::new("off"),
+                link: Mutex::new(None),
                 shared: Mutex::new(None),
                 // 既定では n0 の公開リレーを使う。同じ LAN や検証では NOHACK_P2P=direct で直接接続だけにする。
                 connectivity: match std::env::var("NOHACK_P2P").as_deref() {
@@ -928,6 +1131,16 @@ fn main() {
                     match shared::SharedMode::start(&state.shared_path(), state.protection, state.connectivity) {
                         Ok(mode) => *state.shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(mode)),
                         Err(e) => eprintln!("{e}"),
+                    }
+                }
+            }
+
+            // 端末が登録済みなら、承認の通信を再開する（登録がなければ外部へは接続しない）。
+            {
+                let state = app.state::<AppState>();
+                if state.vault_path.parent().is_some_and(link::has_saved_devices) {
+                    if let Err(e) = state.ensure_link() {
+                        eprintln!("device approval is unavailable: {e}");
                     }
                 }
             }
@@ -980,8 +1193,10 @@ fn main() {
                 };
                 // 利用者に確認する。
                 let app = handle.clone();
-                let allowed_by_user =
-                    state.approvals.request(&origin, &item.title, &item.username, APPROVAL_TIMEOUT, move || show_main(&app));
+                let allowed_by_user = match state.device_guard() {
+                    Some(link) => link.approve(link::use_operation("fill", &origin, Some(&item.id), &item.title, &item.username)),
+                    None => state.approvals.request(&origin, &item.title, &item.username, APPROVAL_TIMEOUT, move || show_main(&app)),
+                };
                 if !allowed_by_user {
                     return browser_protocol::Response::error(browser_protocol::ErrorCode::Denied);
                 }
@@ -1064,12 +1279,13 @@ mod tests {
             connectivity: p2p_transport::Connectivity::DirectOnly,
             backup_dir: None,
             backup_state: Mutex::new("off"),
+            link: Mutex::new(None),
         });
         let w = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
 
         // 初回: Vault がない
         let status: Value = call(&w, "status", json!({})).unwrap();
-        assert_eq!(status, json!({ "exists": false, "unlocked": false, "approval": null, "mode": "none", "pairing": null, "backup": "off", "backup_found": false }));
+        assert_eq!(status, json!({ "exists": false, "unlocked": false, "approval": null, "link": { "strict": false, "devices": 0 }, "mode": "none", "pairing": null, "backup": "off", "backup_found": false }));
 
         // 作成すると復旧断片が 3 個返り、解錠済みになる
         // 作成すると、復旧断片 3 個のうち 1 個は端末に預けられ、控えるのは 2 個になる
@@ -1078,7 +1294,7 @@ mod tests {
         let shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
         assert_eq!(shares.len(), 2);
         let status: Value = call(&w, "status", json!({})).unwrap();
-        assert_eq!(status, json!({ "exists": true, "unlocked": true, "approval": null, "mode": "standard", "pairing": null, "backup": "off", "backup_found": false }));
+        assert_eq!(status, json!({ "exists": true, "unlocked": true, "approval": null, "link": { "strict": false, "devices": 0 }, "mode": "standard", "pairing": null, "backup": "off", "backup_found": false }));
 
         // 追加 → 一覧（一覧にパスワードは含まれない）
         let form = json!({ "title": " GitHub ", "username": "tester", "url": "https://github.com", "password": "first-password", "notes": "memo" });
@@ -1183,6 +1399,7 @@ mod tests {
             connectivity: p2p_transport::Connectivity::DirectOnly,
             // データ置き場の隣の共有フォルダを、利用者のクラウドに見立てる。
             backup_dir: dir.parent().map(|p| p.join("cloud")),
+            link: Mutex::new(None),
             backup_state: Mutex::new("off"),
         };
         // 実際の起動時と同じく、保存済みの分散モードがあれば再開する。
@@ -1275,7 +1492,7 @@ mod tests {
         drop(b);
         drop(app_b);
         let (_app_b, b) = device(&root.join("b"));
-        assert_eq!(status(&b), json!({ "exists": true, "unlocked": false, "approval": null, "mode": "shared", "pairing": null, "backup": "off", "backup_found": false }));
+        assert_eq!(status(&b), json!({ "exists": true, "unlocked": false, "approval": null, "link": { "strict": false, "devices": 0 }, "mode": "shared", "pairing": null, "backup": "off", "backup_found": false }));
         call::<()>(&b, "unlock", json!({})).unwrap();
         let (password, _): (String, String) = call(&b, "reveal_item", json!({ "id": id })).unwrap();
         assert_eq!(password, "hunter2");
@@ -1329,5 +1546,163 @@ mod tests {
         // 既に Vault がある端末には復元しない
         assert!(call::<Value>(&third, "restore_backup", json!({ "shares": [] })).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- 端末（iPhone）による承認 ----
+
+    use approval_link::{Connectivity as LinkConnectivity, Offer, PairState, PhoneLink};
+    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+
+    struct SimPhone {
+        link: PhoneLink,
+        key: SigningKey,
+    }
+
+    impl SimPhone {
+        async fn new(offer: &Offer) -> SimPhone {
+            let mut seed = [0u8; 32];
+            OsRng.fill_bytes(&mut seed);
+            SimPhone { link: PhoneLink::from_offer(&seed, offer, LinkConnectivity::DirectOnly).await.unwrap(), key: SigningKey::random(&mut OsRng) }
+        }
+        fn public(&self) -> Vec<u8> {
+            self.key.verifying_key().to_encoded_point(false).as_bytes().to_vec()
+        }
+        /// 次に来る要求を待ち、署名して返す（`approve` が偽なら拒否する）。要求の概要も返す。
+        async fn answer_next(&self, approve: bool) -> signed_approval::Operation {
+            for _ in 0..200 {
+                if let Some(v) = self.link.list().await.unwrap().0.into_iter().next() {
+                    if approve {
+                        let sig: Signature = self.key.sign(&signed_approval::signed_message(&v.hash));
+                        self.link.submit(&v.request_id, &sig.to_bytes()).await.unwrap();
+                    } else {
+                        self.link.deny(&v.request_id).await.unwrap();
+                    }
+                    return v.operation;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("no request arrived");
+        }
+    }
+
+    /// ペアリングを通して、端末を 1 台登録する。
+    fn enroll(rt: &tokio::runtime::Runtime, w: &WebviewWindow<MockRuntime>, name: &str) -> SimPhone {
+        let offer: Value = call(w, "link_start_pairing", json!({})).unwrap();
+        assert!(offer["qr_svg"].as_str().unwrap().starts_with("<?xml") || offer["qr_svg"].as_str().unwrap().contains("<svg"));
+        let offer = Offer::parse(offer["code"].as_str().unwrap()).unwrap();
+        let phone = rt.block_on(SimPhone::new(&offer));
+        rt.block_on(phone.link.pair(&offer, name, &phone.public())).unwrap();
+        let st: Value = call(w, "link_status", json!({})).unwrap();
+        assert_eq!(st["pairing"]["sas"].as_str().unwrap(), phone.link.sas(&offer, &phone.public()), "the same code on both screens");
+        phone
+    }
+
+    #[test]
+    fn a_registered_phone_guards_extension_requests_and_admin_changes() {
+        if SecureEnclave::new().is_err() {
+            eprintln!("Secure Enclave is not available here; skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nohack-desktop-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (app, w) = device(&dir);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let state = app.state::<AppState>();
+
+        // 端末がなければ通信は始めず、署名も求めない。
+        assert!(state.link().is_none() && state.device_guard().is_none());
+        assert_eq!(call::<Value>(&w, "link_start_pairing", json!({})).unwrap_err(), "locked", "needs an unlocked vault");
+        call::<Value>(&w, "create_vault", json!({})).unwrap();
+
+        // 1 台目: 確認コードを照合して登録する。
+        let first = enroll(&rt, &w, "iPhone A");
+        call::<()>(&w, "link_confirm", json!({})).unwrap();
+        assert_eq!(rt.block_on(first.link.pair_status()).unwrap(), PairState::Confirmed);
+        let st: Value = call(&w, "status", json!({})).unwrap();
+        assert_eq!(st["link"], json!({ "strict": true, "devices": 1 }));
+        assert!(state.device_guard().is_some());
+
+        // 拡張への入力: 端末の署名がなければ許可にならない。署名で許可になり、内容は端末に見える。
+        let link = state.link().unwrap();
+        let op = link::use_operation("fill", "https://github.com", Some("it1"), "GitHub", "tester");
+        let (allowed, seen) = std::thread::scope(|scope| {
+            let l = Arc::clone(&link);
+            let o = op.clone();
+            let waiter = scope.spawn(move || l.approve(o));
+            let seen = rt.block_on(first.answer_next(true));
+            (waiter.join().unwrap(), seen)
+        });
+        assert!(allowed);
+        assert_eq!(seen, op);
+        let allowed = std::thread::scope(|scope| {
+            let l = Arc::clone(&link);
+            let o = op.clone();
+            let waiter = scope.spawn(move || l.approve(o));
+            rt.block_on(first.answer_next(false));
+            waiter.join().unwrap()
+        });
+        assert!(!allowed, "a denial from the phone is final");
+
+        // 2 台目の登録には、1 台目の署名が要る。拒否されれば登録されない。
+        let second = enroll(&rt, &w, "iPhone B");
+        let denied = std::thread::scope(|scope| {
+            let (w2, ) = (w.clone(),);
+            let t = scope.spawn(move || call::<()>(&w2, "link_confirm", json!({})));
+            let seen = rt.block_on(first.answer_next(false));
+            assert_eq!(seen.op, "device.enroll");
+            t.join().unwrap()
+        });
+        assert!(denied.is_err());
+        assert_eq!(link.host().devices().len(), 1);
+        // 承認されれば登録される（確認コードが同じ申し出のまま）。
+        std::thread::scope(|scope| {
+            let w2 = w.clone();
+            let t = scope.spawn(move || call::<()>(&w2, "link_confirm", json!({})));
+            rt.block_on(first.answer_next(true));
+            t.join().unwrap().unwrap();
+        });
+        assert_eq!(link.host().devices().len(), 2);
+        assert_eq!(rt.block_on(second.link.pair_status()).unwrap(), PairState::Confirmed);
+
+        // 署名なしの承認に戻す設定は、端末の署名がなければ変えられない。
+        std::thread::scope(|scope| {
+            let w2 = w.clone();
+            let t = scope.spawn(move || call::<()>(&w2, "link_set_fill_mode", json!({ "needs_device": false })));
+            let seen = rt.block_on(second.answer_next(false));
+            assert_eq!(seen.op, "setting.fill_screen");
+            assert!(t.join().unwrap().is_err());
+        });
+        assert!(link.fill_needs_device() && state.device_guard().is_some());
+
+        // 施錠すると、待っていた要求は拒否になる。
+        let allowed = std::thread::scope(|scope| {
+            let l = Arc::clone(&link);
+            let o = op.clone();
+            let waiter = scope.spawn(move || l.approve(o));
+            for _ in 0..200 {
+                if !link.host().gate().list().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            call::<()>(&w, "lock", json!({})).unwrap();
+            waiter.join().unwrap()
+        });
+        assert!(!allowed);
+
+        // 失効には Vault の解錠だけが要る（端末を失くしたときのため）。全員失効すれば、画面の確認に戻る。
+        assert_eq!(call::<()>(&w, "link_revoke", json!({ "id": "x" })).unwrap_err(), "locked");
+        call::<()>(&w, "unlock", json!({})).unwrap();
+        for d in link.host().devices() {
+            call::<()>(&w, "link_revoke", json!({ "id": d.rec.id })).unwrap();
+        }
+        assert!(state.device_guard().is_none());
+        assert!(rt.block_on(first.link.list()).is_err());
+
+        // 再起動しても、名簿は（封印して）残っている。
+        let again = link::has_saved_devices(&dir);
+        assert!(!again, "all devices were revoked");
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

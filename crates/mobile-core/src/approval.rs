@@ -1,0 +1,351 @@
+//! この端末を「承認する端末」として使う（Mac への署名付き承認）。
+//!
+//! Mac が出した QR を読み取ってペアリングし、以後、Mac が出した要求（ブラウザ拡張への入力など）を
+//! 画面に出して、利用者が Face ID で承認したときだけ、Secure Enclave の鍵で署名して返す。
+//!
+//! - 署名鍵は Secure Enclave の鍵で、使うたびに本人確認を求める。取り出せない。
+//! - 要求の中身から H を計算し直し、Mac が言う H と一致したものだけを扱う（`approval-link`）。
+//! - 通信路の鍵（Iroh）と接続先は、Secure Enclave で封印して保存する。
+//!
+//! 通信を伴うので、Swift からはメインスレッドの外で呼ぶこと（ブロックする）。
+//! アプリを閉じている間の通知（APNs）は未対応。未監査。
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use approval_link::{Connectivity, LinkError, Offer, PairState, PhoneLink, Refusal};
+use hardware_security::{HardwareError, HardwareKeyProvider, KeyHandle, KeyPurpose};
+use p256::ecdsa::Signature;
+use rand_core::{OsRng, RngCore};
+use recovery_engine::placement::ShareStore;
+use signed_approval::{signed_message, SubmitResult};
+use vault_core::device_store::DeviceShareStore;
+
+use crate::{platform, MobileError, PROTECTION};
+
+const SEED: &str = "approvalphoneseed";
+const MAC: &str = "approvalphonemac";
+const KEY_FILE: &str = "approval-signing.key";
+
+/// 承認待ちの要求。端末の画面に出す。
+#[derive(uniffi::Record)]
+pub struct PendingApproval {
+    pub request_id: String,
+    /// "use"（入力などの使用）| "admin"（管理操作）
+    pub kind: String,
+    /// "fill" | "passkey_create" | "passkey_get" | "device.enroll" ...
+    pub op: String,
+    /// Mac が付けた説明（ハッシュに含まれるので、差し替えられていない）。
+    pub summary: String,
+    /// 対象のオリジン。なければ空。
+    pub origin: String,
+    /// 期限（Unix 時刻、ミリ秒）。
+    pub expires_at_ms: u64,
+}
+
+#[derive(uniffi::Enum)]
+pub enum PairingPhase {
+    /// Mac で、利用者が確認コードの一致を確かめるのを待っている。
+    Waiting,
+    Confirmed,
+    Rejected,
+    /// このペアリングに覚えがない（期限切れなど）。
+    Unknown,
+}
+
+#[derive(uniffi::Object)]
+pub struct ApprovalDevice {
+    dir: PathBuf,
+    rt: tokio::runtime::Runtime,
+    link: Mutex<Option<Arc<PhoneLink>>>,
+}
+
+fn failed(message: &str) -> MobileError {
+    MobileError::Failed { detail: message.to_owned() }
+}
+
+fn link_error(e: LinkError) -> MobileError {
+    failed(match e {
+        LinkError::Unreachable => "パソコンに接続できません。パソコンで NoHack が起動しているか確かめてください。",
+        LinkError::Refused(Refusal::NotPaired) => "この端末は パソコンに登録されていません（失効された可能性があります）。",
+        LinkError::Refused(Refusal::BadSecret | Refusal::NoSession) => "この QR は使えません。パソコンで登録をやり直してください。",
+        LinkError::Refused(Refusal::BadRequest) | LinkError::Protocol => "パソコンからの応答を解釈できません。",
+        _ => "通信に失敗しました。",
+    })
+}
+
+fn hw_error(e: HardwareError) -> MobileError {
+    match e {
+        HardwareError::UserVerification => MobileError::Cancelled,
+        _ => failed(crate::KEY_STORE_FAILED),
+    }
+}
+
+/// DER 形式の署名を、端末と Mac の取り決めの `r||s`（64 バイト）にする。
+fn raw_signature(der: &[u8]) -> Result<Vec<u8>, MobileError> {
+    let sig = Signature::from_der(der).map_err(|_| failed("署名の形式が正しくありません。"))?;
+    Ok(sig.to_bytes().to_vec())
+}
+
+impl ApprovalDevice {
+    fn store(&self) -> Result<DeviceShareStore<crate::Platform>, MobileError> {
+        Ok(DeviceShareStore::new(platform()?, &self.dir))
+    }
+
+    fn slot(&self) -> MutexGuard<'_, Option<Arc<PhoneLink>>> {
+        self.link.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn key_path(&self) -> PathBuf {
+        self.dir.join(KEY_FILE)
+    }
+
+    fn load_key(&self) -> Option<KeyHandle> {
+        std::fs::read(self.key_path()).ok().map(|b| KeyHandle::from_bytes(KeyPurpose::Signing, b))
+    }
+
+    fn seed(&self) -> Result<[u8; 32], MobileError> {
+        let store = self.store()?;
+        if let Some(seed) = store.get(SEED, 0).ok().flatten().and_then(|s| hex::decode(s.as_str()).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
+            return Ok(seed);
+        }
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        store.put(SEED, 0, &hex::encode(seed)).map_err(|_| failed("接続鍵を保存できません。"))?;
+        Ok(seed)
+    }
+
+    fn mac_addr(&self) -> Option<Vec<u8>> {
+        hex::decode(self.store().ok()?.get(MAC, 0).ok().flatten()?.as_str()).ok()
+    }
+
+    /// 既定は n0 の公開リレーを使う。同じ LAN や検証では NOHACK_P2P=direct で直接接続だけにする
+    /// （Mac のアプリと同じ指定）。
+    fn connectivity() -> Connectivity {
+        match std::env::var("NOHACK_P2P").as_deref() {
+            Ok("direct") => Connectivity::DirectOnly,
+            _ => Connectivity::PublicRelays,
+        }
+    }
+
+    /// 接続（まだなら作る）。ペアリング済みであること。
+    fn connected(&self) -> Result<Arc<PhoneLink>, MobileError> {
+        let mut slot = self.slot();
+        if let Some(link) = slot.as_ref() {
+            return Ok(Arc::clone(link));
+        }
+        let addr = self.mac_addr().ok_or_else(|| failed("パソコンとペアリングしていません。"))?;
+        let seed = self.seed()?;
+        let offer = Offer { addr, secret: vec![0; 16] };
+        let link = self.rt.block_on(PhoneLink::from_offer(&seed, &offer, Self::connectivity())).map_err(link_error)?;
+        let link = Arc::new(link);
+        *slot = Some(Arc::clone(&link));
+        Ok(link)
+    }
+
+    fn call<T>(&self, f: impl std::future::Future<Output = Result<T, LinkError>>) -> Result<T, MobileError> {
+        self.rt.block_on(async { tokio::time::timeout(Duration::from_secs(30), f).await }).map_err(|_| link_error(LinkError::Unreachable))?.map_err(link_error)
+    }
+}
+
+#[uniffi::export]
+impl ApprovalDevice {
+    #[uniffi::constructor]
+    pub fn new(data_dir: String) -> Result<Arc<Self>, MobileError> {
+        let dir = Path::new(&data_dir).to_owned();
+        std::fs::create_dir_all(&dir).map_err(|_| failed("データ置き場を作れません。"))?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|_| failed("通信を始められません。"))?;
+        Ok(Arc::new(Self { dir, rt, link: Mutex::new(None) }))
+    }
+
+    /// Mac とペアリング済みか（確認の完了は問わない。`pairing_phase` で確かめる）。
+    pub fn is_paired(&self) -> bool {
+        self.load_key().is_some() && self.mac_addr().is_some()
+    }
+
+    /// Mac の QR（またはコード）を受けて、ペアリングに参加する。
+    /// 返す 6 桁を、Mac の画面のものと見比べてもらう。署名鍵は、ここで新しく作る。
+    pub fn begin_pairing(&self, code: String, device_name: String) -> Result<String, MobileError> {
+        let offer = Offer::parse(&code).ok_or_else(|| failed("これは NoHack のペアリングの QR ではありません。"))?;
+        let provider = platform()?;
+        let key = provider.generate(KeyPurpose::Signing, PROTECTION).map_err(hw_error)?;
+        let public = provider.public_key(&key).map_err(hw_error)?;
+        let seed = self.seed()?;
+        let link = Arc::new(self.rt.block_on(PhoneLink::from_offer(&seed, &offer, Self::connectivity())).map_err(link_error)?);
+        let name: String = device_name.chars().filter(|c| !c.is_control()).take(64).collect();
+        self.call(link.pair(&offer, &name, &public))?;
+        let sas = link.sas(&offer, &public);
+        // 参加できたので、新しい鍵と接続先を保存する（古いペアリングは置き換わる）。
+        std::fs::write(self.key_path(), key.as_bytes()).map_err(|_| failed("鍵の参照を保存できません。"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(self.key_path(), std::fs::Permissions::from_mode(0o600));
+        }
+        self.store()?.put(MAC, 0, &hex::encode(&offer.addr)).map_err(|_| failed("接続先を保存できません。"))?;
+        *self.slot() = Some(link);
+        Ok(sas)
+    }
+
+    /// Mac で登録が確認されたか。拒否・期限切れなら、保存したペアリングを消す。
+    pub fn pairing_phase(&self) -> Result<PairingPhase, MobileError> {
+        let link = self.connected()?;
+        let phase = match self.call(link.pair_status())? {
+            PairState::Waiting => PairingPhase::Waiting,
+            PairState::Confirmed => PairingPhase::Confirmed,
+            PairState::Rejected => PairingPhase::Rejected,
+            PairState::None => PairingPhase::Unknown,
+        };
+        if matches!(phase, PairingPhase::Rejected) {
+            self.forget();
+        }
+        Ok(phase)
+    }
+
+    /// 承認待ちの要求。中身から H を計算し直して一致しないものは、出さない。
+    pub fn pending(&self) -> Result<Vec<PendingApproval>, MobileError> {
+        let link = self.connected()?;
+        let (views, _dropped) = self.call(link.list())?;
+        Ok(views
+            .into_iter()
+            .map(|v| PendingApproval {
+                request_id: v.request_id,
+                kind: v.operation.kind,
+                op: v.operation.op,
+                summary: v.operation.summary,
+                origin: v.operation.origin.unwrap_or_default(),
+                expires_at_ms: v.expires_at,
+            })
+            .collect())
+    }
+
+    /// 承認する。ここで本人確認（Face ID）を求め、署名して Mac に返す。
+    pub fn approve(&self, request_id: String) -> Result<(), MobileError> {
+        let link = self.connected()?;
+        // 署名するのは、いま Mac に問い合わせて、自分で H を確かめた要求だけ。
+        let (views, _) = self.call(link.list())?;
+        let view = views.into_iter().find(|v| v.request_id == request_id).ok_or_else(|| failed("この要求は、もう有効ではありません。"))?;
+        let key = self.load_key().ok_or_else(|| failed("署名鍵がありません。ペアリングし直してください。"))?;
+        let der = platform()?
+            .sign(&key, &signed_message(&view.hash), "パソコンへの操作を承認")
+            .map_err(hw_error)?;
+        let result = self.call(link.submit(&request_id, &raw_signature(&der)?))?;
+        match result {
+            SubmitResult::Ok => Ok(()),
+            SubmitResult::Expired => Err(failed("期限が切れました。")),
+            SubmitResult::NotPending | SubmitResult::Unknown => Err(failed("この要求は、もう有効ではありません。")),
+            SubmitResult::BadDevice => Err(failed("この端末は パソコンに登録されていません。")),
+            SubmitResult::BadSignature => Err(failed("署名が受け付けられませんでした。")),
+        }
+    }
+
+    pub fn deny(&self, request_id: String) -> Result<(), MobileError> {
+        let link = self.connected()?;
+        self.call(link.deny(&request_id)).map(|_| ())
+    }
+
+    /// この端末のペアリングを消す（Mac 側の登録は、Mac で失効する）。
+    pub fn forget(&self) {
+        *self.slot() = None;
+        let _ = std::fs::remove_file(self.key_path());
+        if let Ok(store) = self.store() {
+            let _ = store.remove(MAC, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use approval_link::Host;
+    use signed_approval::Operation;
+
+    fn op(item: &str) -> Operation {
+        Operation {
+            kind: "use".into(),
+            op: "fill".into(),
+            agent_id: None,
+            item_id: Some(item.into()),
+            origin: Some("https://github.com".into()),
+            method: None,
+            path: None,
+            body_hash: None,
+            params: None,
+            summary: format!("https://github.com に {item} を入力"),
+        }
+    }
+
+    /// 実際の Mac 側（Host）と Iroh でつないで、ペアリングから承認までを通す。
+    /// 署名はこの crate のテスト用のソフトウェア鍵（実機では Secure Enclave）。
+    #[test]
+    fn pairs_and_approves_against_a_real_host() {
+        std::env::set_var("NOHACK_P2P", "direct");
+        let host_rt = tokio::runtime::Runtime::new().unwrap();
+        let host = Arc::new(host_rt.block_on(Host::spawn(&[7u8; 32], Connectivity::DirectOnly, vec![], |_| {})).unwrap());
+        let dir = std::env::temp_dir().join(format!("nohack-mobile-approval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let phone = ApprovalDevice::new(dir.to_string_lossy().into_owned()).unwrap();
+        assert!(!phone.is_paired());
+
+        // ペアリング: 6 桁が両方の画面で一致し、Mac が確認すると端末にも伝わる。
+        let sas = phone.begin_pairing(host.start_pairing(), "テストの iPhone\n".into()).unwrap();
+        assert!(phone.is_paired());
+        let view = host.pairing_view().unwrap();
+        assert_eq!(view.sas.as_deref(), Some(sas.as_str()));
+        assert_eq!(view.phone_name.as_deref(), Some("テストの iPhone"), "control characters are stripped");
+        assert!(matches!(phone.pairing_phase().unwrap(), PairingPhase::Waiting));
+        let rec = host.confirm_pairing().unwrap();
+        assert!(matches!(phone.pairing_phase().unwrap(), PairingPhase::Confirmed));
+        assert!(host.strict());
+
+        // 承認: Mac 側で要求を出して待ち、端末が承認すると通る。
+        let h = Arc::clone(&host);
+        let waiter = std::thread::spawn(move || h.gate().request(op("it1")));
+        let pending = loop {
+            let p = phone.pending().unwrap();
+            if let Some(first) = p.into_iter().next() {
+                break first;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!((pending.op.as_str(), pending.origin.as_str()), ("fill", "https://github.com"));
+        assert!(pending.summary.contains("it1"));
+        phone.approve(pending.request_id).unwrap();
+        assert_eq!(waiter.join().unwrap().as_deref(), Some(rec.id.as_str()));
+
+        // 拒否は、待っている側にすぐ伝わる。
+        let h = Arc::clone(&host);
+        let waiter = std::thread::spawn(move || h.gate().request(op("it2")));
+        let pending = loop {
+            if let Some(first) = phone.pending().unwrap().into_iter().next() {
+                break first;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        phone.deny(pending.request_id.clone()).unwrap();
+        assert_eq!(waiter.join().unwrap(), None);
+        // 使い終わった要求を、もう一度承認することはできない。
+        assert!(phone.approve(pending.request_id).is_err());
+
+        // Mac で失効されると、端末は何も見られない。
+        assert!(host.revoke(&rec.id));
+        assert!(phone.pending().is_err());
+
+        // 端末側の「忘れる」で、ペアリングの状態が消える。
+        phone.forget();
+        assert!(!phone.is_paired());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wrong_code_is_rejected_without_touching_the_network() {
+        let dir = std::env::temp_dir().join(format!("nohack-mobile-approval-bad-{}", std::process::id()));
+        let phone = ApprovalDevice::new(dir.to_string_lossy().into_owned()).unwrap();
+        for bad in ["", "hello", "nhq1-zz", "nhr1-1-abcd"] {
+            assert!(phone.begin_pairing(bad.into(), "x".into()).is_err(), "{bad}");
+        }
+        assert!(!phone.is_paired());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

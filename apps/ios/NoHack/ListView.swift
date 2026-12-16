@@ -22,12 +22,14 @@ struct ListView: View {
         NavigationStack {
             Group {
                 if model.items.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "key.fill").font(.largeTitle).foregroundStyle(.secondary)
-                        Text("まだ項目がありません").font(.headline)
-                        Text("ログイン情報を追加すると、ここに並びます。").font(.subheadline).foregroundStyle(.secondary)
-                        Button("最初の項目を追加") { editing = EditTarget(item: nil) }.buttonStyle(.borderedProminent)
+                    VStack(spacing: 0) {
+                        IconBadge(systemName: "key.fill")
+                        Text("まだ項目がありません").font(.title3.bold()).padding(.top, 20)
+                        Text("ログイン情報を追加すると、ここに並びます。").font(.subheadline).foregroundStyle(.secondary).padding(.top, 6)
+                        Button { editing = EditTarget(item: nil) } label: { Label("最初の項目を追加", systemImage: "plus") }
+                            .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 240).padding(.top, 24)
                     }
+                    .padding(.bottom, 60)
                 } else {
                     List(filtered, id: \.id) { item in
                         Row(item: item) { editing = EditTarget(item: item) }
@@ -43,7 +45,10 @@ struct ListView: View {
                     Button { model.lockNow(manual: true) } label: { Image(systemName: "lock") }.accessibilityLabel("今すぐロック")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { editing = EditTarget(item: nil) } label: { Image(systemName: "plus") }.accessibilityLabel("項目を追加")
+                    HStack(spacing: 16) {
+                        ApprovalButton()
+                        Button { editing = EditTarget(item: nil) } label: { Image(systemName: "plus") }.accessibilityLabel("項目を追加")
+                    }
                 }
             }
             .sheet(item: $editing) { target in EditView(item: target.item) }
@@ -57,22 +62,14 @@ struct Row: View {
     let item: Item
     let open: () -> Void
 
-    private var letter: String { item.title.first.map { String($0).uppercased() } ?? "?" }
-    private var color: Color {
-        let palette: [Color] = [.blue, .green, .orange, .purple, .pink, .gray]
-        let hash = item.title.unicodeScalars.reduce(UInt32(0)) { $0 &* 31 &+ $1.value }
-        return palette[Int(hash % 6)]
-    }
-
     var body: some View {
         HStack(spacing: 12) {
-            Text(letter).font(.headline).foregroundStyle(.white)
-                .frame(width: 38, height: 38).background(color, in: RoundedRectangle(cornerRadius: 9))
+            LetterAvatar(title: item.title)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title).font(.body.weight(.semibold)).lineLimit(1)
                 HStack(spacing: 4) {
                     if item.hasPasskey {
-                        Image(systemName: "person.badge.key.fill").imageScale(.small).accessibilityLabel("パスキーあり")
+                        Image(systemName: "person.badge.key.fill").imageScale(.small).foregroundStyle(Brand.accent).accessibilityLabel("パスキーあり")
                     }
                     Text(item.username.isEmpty ? "ユーザー名なし" : item.username).lineLimit(1)
                 }
@@ -82,14 +79,15 @@ struct Row: View {
             if item.hasTotp {
                 Button {
                     Task { await model.copyCode(item.id) }
-                } label: { Image(systemName: "number").font(.system(size: 15, weight: .bold)).frame(width: 22, height: 22) }
-                    .buttonStyle(.bordered).buttonBorderShape(.circle).accessibilityLabel("確認コードをコピー")
+                } label: { Image(systemName: "number").font(.system(size: 16, weight: .semibold)).frame(width: 38, height: 38) }
+                    .buttonStyle(.borderless).foregroundStyle(.secondary).accessibilityLabel("確認コードをコピー")
             }
             Button {
                 Task { await model.copyPassword(item.id) }
-            } label: { Image(systemName: "key.fill").font(.system(size: 15, weight: .bold)).frame(width: 22, height: 22) }
-                .buttonStyle(.bordered).buttonBorderShape(.circle).accessibilityLabel("パスワードをコピー")
+            } label: { Image(systemName: "key").font(.system(size: 16, weight: .semibold)).frame(width: 38, height: 38) }
+                .buttonStyle(.borderless).foregroundStyle(.secondary).accessibilityLabel("パスワードをコピー")
         }
+        .padding(.vertical, 2)
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
         .contextMenu {

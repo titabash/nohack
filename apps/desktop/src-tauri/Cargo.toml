@@ -20,6 +20,9 @@ cloud-oauth.workspace = true
 p2p-transport = { path = "../../../crates/p2p-transport" }
 storage.workspace = true
 policy-engine.workspace = true
+approval-link.workspace = true
+signed-approval.workspace = true
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 hex.workspace = true
 serde_json.workspace = true

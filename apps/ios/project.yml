@@ -9,6 +9,7 @@ settings:
     SWIFT_VERSION: "5.9"
     ENABLE_DEBUG_DYLIB: NO
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
     MARKETING_VERSION: "0.0.0"
     CURRENT_PROJECT_VERSION: "7"
 targets:
@@ -32,7 +33,8 @@ targets:
         CFBundleDisplayName: NoHack
         UILaunchScreen: {}
         NSFaceIDUsageDescription: Face ID で Vault のロックを解除します。
-        NSCameraUsageDescription: 2 段階認証の QR コードを読み取ります。
+        NSCameraUsageDescription: 2 段階認証と、パソコンとのペアリングの QR コードを読み取ります。
+        NSLocalNetworkUsageDescription: 同じネットワークにあるパソコンの NoHack に直接接続して、承認のやり取りをします。
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         ITSAppUsesNonExemptEncryption: false
     settings:
@@ -42,7 +44,7 @@ targets:
         # Rust のコア。結び付けコードの取り込み口と、静的ライブラリ。
         OTHER_SWIFT_FLAGS: "-Xcc -fmodule-map-file=$(SRCROOT)/Generated/mobile_coreFFI.modulemap"
         HEADER_SEARCH_PATHS: "$(SRCROOT)/Generated"
-        OTHER_LDFLAGS: "-lmobile_core"
+        OTHER_LDFLAGS: "-lmobile_core -framework SystemConfiguration -framework Network -lresolv"
         LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]: "$(SRCROOT)/../../target/aarch64-apple-ios-sim/debug"
         LIBRARY_SEARCH_PATHS[sdk=iphoneos*]: "$(SRCROOT)/../../target/aarch64-apple-ios/debug"
         EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
@@ -89,7 +91,7 @@ targets:
         # Rust のコア。結び付けコードの取り込み口と、静的ライブラリ。
         OTHER_SWIFT_FLAGS: "-Xcc -fmodule-map-file=$(SRCROOT)/Generated/mobile_coreFFI.modulemap"
         HEADER_SEARCH_PATHS: "$(SRCROOT)/Generated"
-        OTHER_LDFLAGS: "-lmobile_core"
+        OTHER_LDFLAGS: "-lmobile_core -framework SystemConfiguration -framework Network -lresolv"
         LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]: "$(SRCROOT)/../../target/aarch64-apple-ios-sim/debug"
         LIBRARY_SEARCH_PATHS[sdk=iphoneos*]: "$(SRCROOT)/../../target/aarch64-apple-ios/debug"
         EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64

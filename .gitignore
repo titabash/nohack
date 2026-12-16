@@ -3,3 +3,9 @@ target/
 apps/desktop/ui/dist/
 apps/desktop/src-tauri/gen/
 .env.local
+apps/android/.gradle/
+apps/android/build/
+apps/android/*/build/
+apps/android/local.properties
+apps/android/app/src/main/jniLibs/
+apps/android/Generated/

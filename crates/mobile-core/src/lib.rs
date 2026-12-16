@@ -20,23 +20,58 @@ use rand_core::{OsRng, RngCore};
 use recovery_engine::placement::{self, ShareStore, Tier};
 use recovery_engine::RecoveryError;
 use vault_core::device_store::DeviceShareStore;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use vault_core::keychain_store::KeychainShareStore;
 use vault_core::{ItemInput, Vault, VaultError};
 use zeroize::Zeroizing;
+
+#[cfg(target_os = "android")]
+mod android_keys;
+mod approval;
+#[cfg(target_os = "android")]
+pub use android_keys::*;
+pub use approval::*;
 
 uniffi::setup_scaffolding!();
 
 // ソフトウェア鍵を使うのは、シミュレーター向けのビルドと、このクレート自身のテストだけ。
 #[cfg(any(test, all(target_os = "ios", target_abi = "sim")))]
 type Platform = hardware_security::InsecureSoftwareKeys;
-#[cfg(not(any(test, all(target_os = "ios", target_abi = "sim"))))]
+#[cfg(all(not(test), target_os = "android"))]
+type Platform = android_keys::AndroidKeys;
+#[cfg(not(any(test, target_os = "android", all(target_os = "ios", target_abi = "sim"))))]
 type Platform = hardware_security::SecureEnclave;
+
+// 鍵を守る仕組みについての、画面に出す文言。
+#[cfg(target_os = "android")]
+pub(crate) const KEY_STORE_FAILED: &str = "端末の鍵ストアの操作に失敗しました。";
+#[cfg(not(target_os = "android"))]
+pub(crate) const KEY_STORE_FAILED: &str = "Secure Enclave の操作に失敗しました。";
+#[cfg(all(not(test), target_os = "android"))]
+const KEY_STORE_UNAVAILABLE: &str = "端末の鍵ストアを使えません。画面ロックが設定されているか確かめてください。ソフトウェアの鍵には切り替えません。";
+#[cfg(not(any(test, target_os = "android", all(target_os = "ios", target_abi = "sim"))))]
+const KEY_STORE_UNAVAILABLE: &str = "この端末では Secure Enclave を使えません。ソフトウェアの鍵には切り替えません。";
 
 fn platform() -> Result<Platform, MobileError> {
     #[cfg(any(test, all(target_os = "ios", target_abi = "sim")))]
     return Ok(Platform::default());
     #[cfg(not(any(test, all(target_os = "ios", target_abi = "sim"))))]
-    Platform::new().map_err(|_| MobileError::failed("この端末では Secure Enclave を使えません。ソフトウェアの鍵には切り替えません。"))
+    Platform::new().map_err(|_| MobileError::failed(KEY_STORE_UNAVAILABLE))
+}
+
+/// 端末の外の置き場所（復旧断片を預ける先）。iOS は iCloud キーチェーン。Android には、まだない。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn clouds() -> Vec<Box<dyn ShareStore>> {
+    vec![Box::new(KeychainShareStore::icloud())]
+}
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn clouds() -> Vec<Box<dyn ShareStore>> {
+    Vec::new()
+}
+
+/// この端末と、端末の外の置き場所のすべて。
+fn everywhere<'a>(device: &'a dyn ShareStore, clouds: &'a [Box<dyn ShareStore>]) -> Vec<&'a dyn ShareStore> {
+    std::iter::once(device).chain(clouds.iter().map(|c| c.as_ref())).collect()
 }
 
 /// 人が使う端末なので、使うたびに本人確認を求める（Face ID / Touch ID、使えなければパスコード）。
@@ -52,13 +87,14 @@ pub enum MobileError {
     #[error("cancelled")]
     Cancelled,
     /// 利用者に見せてよい説明つきの失敗。
-    #[error("{message}")]
-    Failed { message: String },
+    // 欄の名前は `message` にしない（Kotlin の例外の `message` とぶつかる）。
+    #[error("{detail}")]
+    Failed { detail: String },
 }
 
 impl MobileError {
     fn failed(message: &str) -> Self {
-        Self::Failed { message: message.to_owned() }
+        Self::Failed { detail: message.to_owned() }
     }
 }
 
@@ -78,7 +114,7 @@ impl From<VaultError> for MobileError {
             VaultError::Recovery(_) => "この断片ではこの Vault を復旧できません。",
             VaultError::Corrupt(_) => "Vault のデータを検証できません。",
             VaultError::Storage(_) => "データベースの読み書きに失敗しました。",
-            VaultError::Hardware(_) => "Secure Enclave の操作に失敗しました。",
+            VaultError::Hardware(_) => KEY_STORE_FAILED,
             VaultError::Passkey(_) => "パスキーの処理に失敗しました。",
         };
         Self::failed(message)
@@ -197,10 +233,10 @@ impl MobileVault {
     /// 復旧断片を預ける。預けられなかった分だけを利用者に見せる。
     fn place_shares(&self, vault_id: &str, shares: Vec<Zeroizing<String>>) -> Result<RecoveryInfo, MobileError> {
         let device = DeviceShareStore::new(platform()?, &self.dir);
-        let icloud = KeychainShareStore::icloud();
-        let everywhere: [&dyn ShareStore; 2] = [&device, &icloud];
-        placement::clear(vault_id, &everywhere);
-        let placed = placement::place(vault_id, shares, &device, &[&icloud]);
+        let clouds = clouds();
+        placement::clear(vault_id, &everywhere(&device, &clouds));
+        let cloud_refs: Vec<&dyn ShareStore> = clouds.iter().map(|c| c.as_ref()).collect();
+        let placed = placement::place(vault_id, shares, &device, &cloud_refs);
         Ok(RecoveryInfo {
             manual: placed.manual.iter().map(|s| s.to_string()).collect(),
             stored_in: placed.stored_in,
@@ -352,8 +388,7 @@ impl MobileVault {
     pub fn destroy_for_testing(&self) -> Result<(), MobileError> {
         if let Some(vault_id) = Vault::<Platform>::stored_vault_id(&self.path()) {
             let device = DeviceShareStore::new(platform()?, &self.dir);
-            let icloud = KeychainShareStore::icloud();
-            placement::clear(&vault_id, &[&device as &dyn ShareStore, &icloud]);
+            placement::clear(&vault_id, &everywhere(&device, &clouds()));
         }
         *self.lock_state() = None;
         std::fs::remove_dir_all(&self.dir).map_err(|_| MobileError::failed("データを消せません。"))
@@ -366,8 +401,7 @@ impl MobileVault {
             shares.into_iter().filter(|s| !s.trim().is_empty()).map(Zeroizing::new).collect();
         let vault_id = Vault::<Platform>::stored_vault_id(&self.path()).ok_or(VaultError::NoVault)?;
         let device = DeviceShareStore::new(platform()?, &self.dir);
-        let icloud = KeychainShareStore::icloud();
-        shares.extend(placement::collect(&vault_id, &[&device as &dyn ShareStore, &icloud]));
+        shares.extend(placement::collect(&vault_id, &everywhere(&device, &clouds())));
         // 復旧はファイルを開き直すので、開いている Vault を先に閉じる。
         *self.lock_state() = None;
         let refs: Vec<&str> = shares.iter().map(|s| s.as_str()).collect();

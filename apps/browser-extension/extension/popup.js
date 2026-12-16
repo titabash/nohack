@@ -13,7 +13,7 @@ const HOST = "com.moontechnica.nohack";
 const MESSAGES = {
   unavailable: "NoHack デスクトップアプリが起動していません。",
   not_allowed: "この拡張は NoHack デスクトップアプリに許可されていません。",
-  locked: "Vault がロックされています。メニューバーの NoHack で解除してください。",
+  locked: "Vault がロックされています。NoHack デスクトップアプリで解除してください。",
   no_vault: "Vault がまだありません。NoHack デスクトップアプリで作成してください。",
   unsupported_page: "このページには入力できません（https のページだけが対象です）。",
   not_found: "このページ用の項目が見つかりません。",
@@ -85,12 +85,22 @@ async function main() {
 
   for (const item of response.items) {
     const button = document.createElement("button");
+    const avatar = document.createElement("span");
+    const text = document.createElement("span");
     const title = document.createElement("strong");
     const username = document.createElement("span");
     // 項目の内容は必ず文字として入れる（HTML として解釈させない）。
+    // 頭文字の色は、デスクトップアプリと同じ決め方（題名から 6 色のどれか）。
+    let hue = 0;
+    for (const ch of item.title) hue = (Math.imul(hue, 31) + ch.codePointAt(0)) >>> 0;
+    avatar.className = `avatar h${hue % 6}`;
+    avatar.setAttribute("aria-hidden", "true");
+    avatar.textContent = ([...item.title.trim()][0] ?? "?").toUpperCase();
+    text.className = "text";
     title.textContent = item.title;
-    username.textContent = item.username;
-    button.append(title, username);
+    username.textContent = item.username || "ユーザー名なし";
+    text.append(title, username);
+    button.append(avatar, text);
     button.addEventListener("click", () => fill(tab.id, origin, item.id));
     const li = document.createElement("li");
     li.append(button);

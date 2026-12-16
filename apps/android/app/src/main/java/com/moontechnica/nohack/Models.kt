@@ -1,0 +1,370 @@
+package com.moontechnica.nohack
+
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PersistableBundle
+import android.provider.Settings
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.mobile_core.ApprovalDevice
+import uniffi.mobile_core.Item
+import uniffi.mobile_core.ItemForm
+import uniffi.mobile_core.ItemSecret
+import uniffi.mobile_core.MobileException
+import uniffi.mobile_core.MobileVault
+import uniffi.mobile_core.PairingPhase
+import uniffi.mobile_core.PasskeyInfo
+import uniffi.mobile_core.PendingApproval
+import uniffi.mobile_core.RecoveryInfo
+import uniffi.mobile_core.TotpCode
+import uniffi.mobile_core.generatePassword
+import java.io.File
+
+sealed interface Screen {
+    data object Loading : Screen
+    data object Setup : Screen
+
+    /** 利用者が控える復旧断片。控えたことを確かめるまで先へ進めない。 */
+    data class Shares(val info: RecoveryInfo) : Screen
+    data object Locked : Screen
+    data object Recover : Screen
+    data object List : Screen
+}
+
+internal fun dataDir(app: Application) = File(app.noBackupFilesDir, "vault")
+
+/**
+ * 画面の状態と、コア（MobileVault）への呼び出し。
+ * 画面は鍵も Vault も持たない。パスワードを受け取るのは、編集画面を開いたときとコピーするときだけ。
+ */
+class AppModel(app: Application) : AndroidViewModel(app) {
+    var screen by mutableStateOf<Screen>(Screen.Loading)
+        private set
+    var items by mutableStateOf(listOf<Item>())
+        private set
+    var error by mutableStateOf<String?>(null)
+    var notice by mutableStateOf<String?>(null)
+        private set
+    var busy by mutableStateOf(false)
+        private set
+
+    private var vault: MobileVault? = null
+    private var didAutoUnlock = false
+    private val main = Handler(Looper.getMainLooper())
+    private var clearClipboard: Runnable? = null
+
+    init {
+        try {
+            val v = MobileVault(dataDir(app).path)
+            vault = v
+            screen = if (v.status().exists) Screen.Locked else Screen.Setup
+        } catch (e: Exception) {
+            error = "データ置き場を開けません。"
+        }
+    }
+
+    // 画面の切り替え
+
+    fun go(next: Screen) {
+        error = null
+        screen = next
+    }
+
+    /** 施錠する。`manual` は利用者が押したとき。その場で本人確認を始めたりはしない（前面に戻ったときだけ始める）。 */
+    fun lockNow(manual: Boolean = false) {
+        vault?.lock()
+        items = emptyList()
+        if (screen == Screen.List) screen = Screen.Locked
+        didAutoUnlock = manual
+    }
+
+    /** 前面に戻ったとき、施錠されていれば本人確認を始める（取り消されたら、ボタンで再開する）。 */
+    fun becameActive() {
+        if (screen == Screen.Locked && !didAutoUnlock) {
+            didAutoUnlock = true
+            unlock()
+        }
+    }
+
+    // コアの呼び出し
+
+    /** コアの処理を、画面を止めない別スレッドで実行する。失敗は画面に出す。 */
+    private suspend fun <T> core(work: (MobileVault) -> T): T? {
+        val v = vault ?: return null
+        if (busy) return null
+        busy = true
+        error = null
+        try {
+            return withContext(Dispatchers.IO) { work(v) }
+        } catch (e: MobileException.Locked) {
+            items = emptyList()
+            screen = Screen.Locked
+        } catch (e: MobileException.Cancelled) {
+            // 利用者が本人確認を取り消した。エラーとしては見せない。
+        } catch (e: MobileException.Failed) {
+            error = e.detail
+        } catch (e: Exception) {
+            error = "操作に失敗しました。"
+        } finally {
+            busy = false
+        }
+        return null
+    }
+
+    fun create() = viewModelScope.launch {
+        val info = core { it.create() } ?: return@launch
+        showRecovery(info)
+    }
+
+    fun unlock() = viewModelScope.launch {
+        core { it.unlock() } ?: return@launch
+        screen = Screen.List
+        reload()
+    }
+
+    suspend fun reload() {
+        core { it.list() }?.let { items = it }
+    }
+
+    fun refresh() = viewModelScope.launch { reload() }
+
+    fun recover(shares: List<String>) = viewModelScope.launch {
+        val info = core { it.recover(shares) } ?: return@launch
+        showRecovery(info)
+    }
+
+    suspend fun save(id: String?, form: ItemForm): Boolean {
+        val ok = core { v -> if (id != null) v.update(id, form) else v.add(form).let { } } != null
+        if (ok) reload()
+        return ok
+    }
+
+    suspend fun delete(id: String): Boolean {
+        val ok = core { it.delete(id) } != null
+        if (ok) reload()
+        return ok
+    }
+
+    suspend fun secret(id: String): ItemSecret? = core { it.reveal(id) }
+
+    suspend fun passkeys(itemId: String): List<PasskeyInfo> = (core { it.passkeys() } ?: emptyList()).filter { it.itemId == itemId }
+
+    suspend fun removePasskey(itemId: String, credentialId: ByteArray): Boolean {
+        val ok = core { it.removePasskey(itemId, credentialId) } != null
+        if (ok) reload()
+        return ok
+    }
+
+    suspend fun totpCode(id: String): TotpCode? = core { it.totpCode(id) }
+
+    fun generate(): String = generatePassword(20u)
+
+    private fun showRecovery(info: RecoveryInfo) {
+        if (info.manual.isEmpty()) {
+            screen = Screen.List
+            flash("復旧の準備ができました（保存先: ${info.storedIn.distinct().joinToString("、")}）。控えるものはありません。")
+            refresh()
+        } else {
+            screen = Screen.Shares(info)
+        }
+    }
+
+    // コピー
+
+    /** 画面に出さない印を付けてクリップボードに置き、一定時間で消す。 */
+    fun copy(text: String, label: String, clearAfter: Int = 30) {
+        val clipboard = getApplication<Application>().getSystemService(ClipboardManager::class.java) ?: return
+        val clip = ClipData.newPlainText("NoHack", text)
+        clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+        clipboard.setPrimaryClip(clip)
+        clearClipboard?.let(main::removeCallbacks)
+        val clear = Runnable {
+            // 読める状態で、明らかに別のものに置き換わっているときだけ、残す。
+            val current = try { clipboard.primaryClipDescription?.label } catch (e: Exception) { null }
+            if (current == null || current == "NoHack") {
+                try { clipboard.clearPrimaryClip() } catch (e: Exception) { }
+            }
+        }
+        clearClipboard = clear
+        main.postDelayed(clear, clearAfter * 1000L)
+        flash("${label}をコピーしました。$clearAfter 秒後に消去します。")
+    }
+
+    fun copyPassword(id: String) = viewModelScope.launch {
+        val secret = secret(id) ?: return@launch
+        copy(secret.password, "パスワード")
+    }
+
+    fun copyCode(id: String) = viewModelScope.launch {
+        val code = totpCode(id) ?: return@launch
+        // 残りわずかのコードは、貼る前に切れやすい。次のコードまで待たずに、残り時間を知らせる。
+        val left = code.secondsLeft.toInt()
+        copy(code.code, if (left <= 5) "確認コード（あと $left 秒）" else "確認コード", 30)
+    }
+
+    fun flash(message: String) {
+        notice = message
+        viewModelScope.launch {
+            delay(minOf(3 + message.length / 12, 12) * 1000L)
+            if (notice == message) notice = null
+        }
+    }
+}
+
+sealed interface PairState {
+    data object Unpaired : PairState
+
+    /** パソコンで確認されるのを待っている。`sas` はパソコンの画面と見比べる 6 桁（再起動後は不明）。 */
+    data class Pairing(val sas: String?) : PairState
+    data object Paired : PairState
+}
+
+/**
+ * この端末を「パソコンの操作を承認する端末」として使う。
+ * 署名は端末の鍵ストアの鍵で行い、使うたびに本人確認を求める（コア側）。
+ */
+class ApprovalModel(app: Application) : AndroidViewModel(app) {
+    var state by mutableStateOf<PairState>(PairState.Unpaired)
+        private set
+    var pending by mutableStateOf(listOf<PendingApproval>())
+        private set
+    var message by mutableStateOf<String?>(null)
+        private set
+    var busy by mutableStateOf(false)
+        private set
+
+    /** 承認の画面を出しているか（どの画面のボタンからでも開ける）。 */
+    var sheet by mutableStateOf(false)
+
+    /** 承認・拒否を済ませた依頼。問い合わせの途中結果に古い一覧が混ざっても、再び出さない。 */
+    private val handled = mutableSetOf<String>()
+    private val device: ApprovalDevice? = try { ApprovalDevice(File(dataDir(app), "approval").path) } catch (e: Exception) { null }
+    private var poller: Job? = null
+
+    init {
+        // 確認済みかは、問い合わせて決める。
+        if (device?.isPaired() == true) state = PairState.Pairing(null)
+    }
+
+    val available: Boolean get() = device != null
+
+    /** 前面にいる間だけ、パソコンに問い合わせる（アプリを閉じている間の通知は未対応）。 */
+    fun start() {
+        if (poller != null || device == null) return
+        poller = viewModelScope.launch {
+            while (isActive) {
+                tick()
+                delay(1500)
+            }
+        }
+    }
+
+    fun stop() {
+        poller?.cancel()
+        poller = null
+    }
+
+    private fun text(e: Exception): String? = when (e) {
+        is MobileException.Cancelled -> null
+        is MobileException.Failed -> e.detail
+        else -> "操作に失敗しました。"
+    }
+
+    private suspend fun <T> io(work: (ApprovalDevice) -> T): T = withContext(Dispatchers.IO) { work(device!!) }
+
+    private suspend fun tick() {
+        if (device == null) return
+        when (val s = state) {
+            PairState.Unpaired -> return
+            is PairState.Pairing -> try {
+                when (io { it.pairingPhase() }) {
+                    PairingPhase.CONFIRMED -> {
+                        state = PairState.Paired
+                        message = "パソコンとの登録が完了しました。"
+                    }
+                    PairingPhase.REJECTED -> {
+                        state = PairState.Unpaired
+                        message = "パソコンで登録が拒否されました。"
+                    }
+                    PairingPhase.UNKNOWN -> {
+                        state = PairState.Unpaired
+                        message = "このペアリングは期限切れです。もう一度やり直してください。"
+                        io { it.forget() }
+                    }
+                    PairingPhase.WAITING -> state = PairState.Pairing(s.sas)
+                }
+            } catch (e: Exception) {
+                text(e)?.let { message = it }
+            }
+            PairState.Paired -> try {
+                val now = System.currentTimeMillis().toULong()
+                pending = io { it.pending() }.filter { it.expiresAtMs > now && it.requestId !in handled }
+                if (message?.startsWith("パソコンに接続") == true) message = null
+            } catch (e: Exception) {
+                pending = emptyList()
+                text(e)?.let { message = it }
+            }
+        }
+    }
+
+    fun pair(code: String) {
+        if (device == null || busy) return
+        busy = true
+        message = null
+        val app = getApplication<Application>()
+        val name = Settings.Global.getString(app.contentResolver, Settings.Global.DEVICE_NAME) ?: Build.MODEL
+        viewModelScope.launch {
+            try {
+                state = PairState.Pairing(io { it.beginPairing(code.trim(), name) })
+            } catch (e: Exception) {
+                message = text(e)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun approve(item: PendingApproval) = answer(item, approve = true)
+
+    fun deny(item: PendingApproval) = answer(item, approve = false)
+
+    private fun answer(item: PendingApproval, approve: Boolean) {
+        if (device == null || busy) return
+        busy = true
+        viewModelScope.launch {
+            try {
+                io { if (approve) it.approve(item.requestId) else it.deny(item.requestId) }
+                handled += item.requestId
+                pending = pending.filter { it.requestId != item.requestId }
+            } catch (e: Exception) {
+                message = text(e)
+                if (approve) tick()
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun unpair() {
+        viewModelScope.launch {
+            if (device != null) io { it.forget() }
+            state = PairState.Unpaired
+            pending = emptyList()
+            message = null
+        }
+    }
+}

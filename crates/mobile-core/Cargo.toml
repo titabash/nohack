@@ -25,6 +25,11 @@ totp.workspace = true
 passkey.workspace = true
 hardware-security.workspace = true
 recovery-engine.workspace = true
+approval-link.workspace = true
+signed-approval.workspace = true
+p256.workspace = true
+hex.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 rand_core.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true

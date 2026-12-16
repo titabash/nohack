@@ -89,6 +89,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "approval-link"
+version = "0.0.0"
+dependencies = [
+ "ciborium",
+ "hex",
+ "iroh",
+ "p256",
+ "qrcode",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "signed-approval",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1228,6 +1246,7 @@ dependencies = [
 name = "desktop"
 version = "0.0.0"
 dependencies = [
+ "approval-link",
  "arboard",
  "browser-protocol",
  "ciborium",
@@ -1241,11 +1260,13 @@ dependencies = [
  "passkey",
  "policy-engine",
  "psl",
+ "qrcode",
  "rand_core 0.6.4",
  "recovery-engine",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "signed-approval",
  "storage",
  "sync-engine",
  "tauri",
@@ -3374,11 +3395,16 @@ dependencies = [
 name = "mobile-core"
 version = "0.0.0"
 dependencies = [
+ "approval-link",
  "hardware-security",
+ "hex",
+ "p256",
  "passkey",
  "rand_core 0.6.4",
  "recovery-engine",
+ "signed-approval",
  "thiserror 2.0.21",
+ "tokio",
  "totp",
  "uniffi",
  "vault-core",
@@ -4579,6 +4605,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5409,6 +5441,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "signed-approval"
+version = "0.0.0"
+dependencies = [
+ "hex",
+ "p256",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

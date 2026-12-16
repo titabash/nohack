@@ -1,0 +1,298 @@
+package com.moontechnica.nohack
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.credentials.CreatePublicKeyCredentialRequest
+import androidx.credentials.CreatePublicKeyCredentialResponse
+import androidx.credentials.GetCredentialResponse
+import androidx.credentials.GetPublicKeyCredentialOption
+import androidx.credentials.PublicKeyCredential
+import androidx.credentials.exceptions.CreateCredentialUnknownException
+import androidx.credentials.exceptions.GetCredentialUnknownException
+import androidx.credentials.provider.BeginGetCredentialResponse
+import androidx.credentials.provider.BeginGetPublicKeyCredentialOption
+import androidx.credentials.provider.PendingIntentHandler
+import androidx.credentials.provider.PublicKeyCredentialEntry
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.mobile_core.MobileException
+import uniffi.mobile_core.MobileVault
+import java.lang.ref.WeakReference
+
+/**
+ * 本人確認を済ませた Vault を、次の画面へ渡すあいだだけ預かる。
+ * ログインは「ロックを解除」→「パスキーを選ぶ」の 2 段になるので、選ぶたびに本人確認を繰り返さないため。
+ * 受け取られなければ、30 秒で施錠する。
+ */
+private object UnlockedVault {
+    private var vault: MobileVault? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val expire = Runnable { take()?.lock() }
+
+    @Synchronized
+    fun keep(v: MobileVault) {
+        vault?.lock()
+        vault = v
+        main.removeCallbacks(expire)
+        main.postDelayed(expire, 30_000)
+    }
+
+    @Synchronized
+    fun take(): MobileVault? = vault.also { vault = null; main.removeCallbacks(expire) }
+}
+
+/** OS の画面から呼ばれて、パスキーを作る・候補を出す・署名する。結果は OS を通してサイトへ返す。 */
+class PasskeyActivity : FragmentActivity() {
+    private sealed interface Phase {
+        data class Working(val text: String) : Phase
+        data class Confirm(val site: String, val user: String) : Phase
+        data class Failed(val title: String, val text: String, val retry: Boolean) : Phase
+    }
+
+    private var phase by mutableStateOf<Phase>(Phase.Working("確認しています"))
+    private var started = false
+    private var busy = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        if (!BuildConfig.DEBUG) {
+            window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        setContent { NoHackTheme { Content() } }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        KeystoreKeys.activity = WeakReference(this)
+        if (started) return
+        started = true
+        if (intent.action == CREATE) {
+            // 作る前に、どのサイトの誰のパスキーかを見せて確かめる。
+            val options = try { createOptions() } catch (e: Exception) { null }
+            phase = if (options == null) Phase.Failed("作成できません", "サイトからの依頼を読み取れませんでした。", retry = false)
+            else Phase.Confirm(options.rpId, options.userName.ifEmpty { options.displayName })
+        } else {
+            run()
+        }
+    }
+
+    private fun createOptions(): CreateOptions {
+        val request = PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent) ?: throw IllegalStateException()
+        return CreateOptions((request.callingRequest as CreatePublicKeyCredentialRequest).requestJson)
+    }
+
+    /** 頼まれたことを実行する。本人確認の画面が出るので、画面を止めない別スレッドで。 */
+    private fun run() {
+        if (busy) return
+        busy = true
+        val before = phase
+        phase = Phase.Working("本人確認をしています")
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    when (intent.action) {
+                        CREATE -> create()
+                        UNLOCK -> candidates()
+                        else -> assert()
+                    }
+                }
+                setResult(RESULT_OK, result)
+                finish()
+            } catch (e: PasskeyRefused) {
+                phase = Phase.Failed(e.title, e.detail, retry = false)
+            } catch (e: MobileException.Cancelled) {
+                // 本人確認をやめた。作成なら確認の画面に戻り、ほかはやり直せるようにする。
+                phase = if (before is Phase.Confirm) before else Phase.Failed("ロックされています", "続けるには、本人確認が必要です。", retry = true)
+            } catch (e: MobileException.Failed) {
+                phase = Phase.Failed("できませんでした", e.detail, retry = true)
+            } catch (e: Exception) {
+                phase = Phase.Failed("できませんでした", "もう一度お試しください。", retry = true)
+            }
+            busy = false
+        }
+    }
+
+    private fun openVault(): MobileVault {
+        val vault = MobileVault(dataDir(application).path)
+        if (!vault.status().exists) throw PasskeyRefused("Vault がまだありません", "先に NoHack アプリを開いて、Vault を作ってください。")
+        vault.unlock()
+        return vault
+    }
+
+    /** パスキーを作って、サイトへ返す中身を用意する。 */
+    private fun create(): Intent {
+        val request = PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent) ?: throw IllegalStateException()
+        val calling = request.callingRequest as CreatePublicKeyCredentialRequest
+        val options = CreateOptions(calling.requestJson)
+        if (!options.acceptsEs256) throw PasskeyRefused("作成できません", "このサイトは、NoHack が作れる種類の鍵（ES256）を受け付けていません。")
+        val caller = verifyCaller(this, request.callingAppInfo, options.rpId, "webauthn.create", options.challenge, calling.clientDataHash)
+        val vault = openVault()
+        val registration = try {
+            vault.passkeyCreate(options.rpId, options.userName, options.displayName, options.userHandle, caller.clientDataHash)
+        } finally {
+            vault.lock()
+        }
+        return Intent().also {
+            PendingIntentHandler.setCreateCredentialResponse(it, CreatePublicKeyCredentialResponse(registrationJson(registration, caller)))
+        }
+    }
+
+    /** ロックを解除して、このサイトで使えるパスキーを OS の画面に並べる。 */
+    private fun candidates(): Intent {
+        val request = PendingIntentHandler.retrieveBeginGetCredentialRequest(intent) ?: throw IllegalStateException()
+        // ブラウザが名乗ったページの場所がサイトと合わないなら、ロックを解除する前に断る。署名の直前にも、もう一度確かめる。
+        val info = request.callingAppInfo
+        if (info != null && info.isOriginPopulated()) {
+            for (option in request.beginGetCredentialOptions.filterIsInstance<BeginGetPublicKeyCredentialOption>()) {
+                val wanted = GetOptions(option.requestJson)
+                verifyCaller(this, info, wanted.rpId, "webauthn.get", wanted.challenge, option.clientDataHash)
+            }
+        }
+        val vault = openVault()
+        val passkeys = vault.passkeys()
+        val response = BeginGetCredentialResponse.Builder()
+        var count = 0
+        for (option in request.beginGetCredentialOptions.filterIsInstance<BeginGetPublicKeyCredentialOption>()) {
+            val wanted = GetOptions(option.requestJson)
+            for (passkey in passkeys.filter { it.rpId == wanted.rpId && wanted.allows(it.credentialId) }) {
+                val open = NoHackCredentialService.intent(this, ASSERT, 100 + count++) {
+                    // どのパスキーかを、行ごとに区別する。
+                    data = Uri.parse("nohack://passkey/" + b64(passkey.credentialId))
+                }
+                response.addCredentialEntry(
+                    PublicKeyCredentialEntry.Builder(this, passkey.userName.ifEmpty { wanted.rpId }, open, option).setDisplayName(wanted.rpId).build()
+                )
+            }
+        }
+        if (count == 0) {
+            vault.lock()
+            throw PasskeyRefused("パスキーがありません", "このサイトのパスキーは、NoHack に保存されていません。")
+        }
+        UnlockedVault.keep(vault)
+        return Intent().also { PendingIntentHandler.setBeginGetCredentialResponse(it, response.build()) }
+    }
+
+    /** 選ばれたパスキーで署名して、サイトへ返す中身を用意する。 */
+    private fun assert(): Intent {
+        val request = PendingIntentHandler.retrieveProviderGetCredentialRequest(intent) ?: throw IllegalStateException()
+        val option = request.credentialOptions.filterIsInstance<GetPublicKeyCredentialOption>().firstOrNull() ?: throw IllegalStateException()
+        val credentialId = unb64(intent.data?.lastPathSegment ?: throw IllegalStateException())
+        val options = GetOptions(option.requestJson)
+        val kept = UnlockedVault.take()
+        val caller = try {
+            verifyCaller(this, request.callingAppInfo, options.rpId, "webauthn.get", options.challenge, option.clientDataHash)
+        } catch (e: Exception) {
+            kept?.lock()
+            throw e
+        }
+        val vault = kept ?: openVault()
+        val assertion = try {
+            vault.passkeyAssert(options.rpId, credentialId, caller.clientDataHash)
+        } finally {
+            vault.lock()
+        }
+        return Intent().also {
+            PendingIntentHandler.setGetCredentialResponse(it, GetCredentialResponse(PublicKeyCredential(assertionJson(assertion, caller))))
+        }
+    }
+
+    private fun cancel() {
+        setResult(RESULT_CANCELED)
+        finish()
+    }
+
+    /** 失敗を、頼んできたアプリに伝えて閉じる。 */
+    private fun fail(reason: String) {
+        val result = Intent()
+        when (intent.action) {
+            CREATE -> PendingIntentHandler.setCreateCredentialException(result, CreateCredentialUnknownException(reason))
+            // ロック解除の段階では、「使えるものは無い」と OS に返す。失敗を返すと、OS の画面が空のまま残る。理由は、この画面で伝えてある。
+            UNLOCK -> PendingIntentHandler.setBeginGetCredentialResponse(result, BeginGetCredentialResponse.Builder().build())
+            else -> PendingIntentHandler.setGetCredentialException(result, GetCredentialUnknownException(reason))
+        }
+        setResult(RESULT_OK, result)
+        finish()
+    }
+
+    @Composable
+    private fun Content() {
+        val p = LocalPalette.current
+        BackHandler { cancel() }
+        Column(Modifier.fillMaxSize().background(p.bg).safeDrawingPadding()) {
+            TopBar(if (intent.action == CREATE) "パスキーを作成" else "パスキーでログイン", trailing = { LinkButton("キャンセル") { cancel() } })
+            Column(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                when (val now = phase) {
+                    is Phase.Working -> {
+                        CircularProgressIndicator(color = p.accent, strokeWidth = 3.dp, modifier = Modifier.size(28.dp))
+                        Text(now.text, Modifier.padding(top = 18.dp), color = p.muted, style = Type.sub)
+                    }
+                    is Phase.Confirm -> {
+                        IconBadge(Icons.Filled.Key, tint = p.accent)
+                        Text(now.site, Modifier.padding(top = 20.dp), color = p.text, style = Type.title, textAlign = TextAlign.Center)
+                        Text(now.user, Modifier.padding(top = 4.dp), color = p.muted, style = Type.body, textAlign = TextAlign.Center)
+                        Text(
+                            "このサイトのパスキーを、この端末の NoHack に保存します。次からは、本人確認だけでログインできます。",
+                            Modifier.padding(top = 16.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center,
+                        )
+                    }
+                    is Phase.Failed -> {
+                        IconBadge(if (now.retry) Icons.Outlined.Lock else Icons.Filled.Warning, tint = if (now.retry) p.text else p.warn)
+                        Text(now.title, Modifier.padding(top = 20.dp), color = p.text, style = Type.heading, textAlign = TextAlign.Center)
+                        Text(now.text, Modifier.padding(top = 6.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
+                    }
+                }
+            }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                when (val now = phase) {
+                    is Phase.Working -> Spacer(Modifier.size(1.dp))
+                    is Phase.Confirm -> PrimaryButton("パスキーを作成", Modifier.fillMaxWidth(), icon = Icons.Outlined.Fingerprint) { run() }
+                    is Phase.Failed -> {
+                        if (now.retry) PrimaryButton("ロックを解除", Modifier.fillMaxWidth(), icon = Icons.Outlined.Fingerprint) { run() }
+                        SecondaryButton("閉じる", Modifier.fillMaxWidth()) { fail(now.title) }
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val CREATE = "com.moontechnica.nohack.PASSKEY_CREATE"
+        const val UNLOCK = "com.moontechnica.nohack.PASSKEY_UNLOCK"
+        const val ASSERT = "com.moontechnica.nohack.PASSKEY_ASSERT"
+    }
+}

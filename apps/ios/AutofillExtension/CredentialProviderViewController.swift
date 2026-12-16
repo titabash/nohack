@@ -304,7 +304,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     private func show<V: View>(_ view: V) {
         children.forEach { $0.willMove(toParent: nil); $0.view.removeFromSuperview(); $0.removeFromParent() }
-        let host = UIHostingController(rootView: view)
+        let host = UIHostingController(rootView: view.tint(Brand.accent))
         addChild(host)
         host.view.frame = self.view.bounds
         host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -320,8 +320,8 @@ struct AutofillWorkingView: View {
     let cancel: () -> Void
     var body: some View {
         VStack(spacing: 16) {
-            ProgressView()
-            Text(status.text).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
+            ProgressView().controlSize(.large)
+            Text(status.text).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
             Button("キャンセル", action: cancel)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -357,10 +357,11 @@ struct AutofillListView: View {
         NavigationStack {
             Group {
                 if !unlocked {
-                    VStack(spacing: 14) {
-                        Image(systemName: "lock.fill").font(.system(size: 40)).foregroundStyle(.secondary)
-                        Text("NoHack").font(.title3.bold())
-                        Button("ロックを解除") { Task { await start() } }.buttonStyle(.borderedProminent).controlSize(.large)
+                    VStack(spacing: 0) {
+                        IconBadge(systemName: "lock.fill")
+                        Text("ロックされています").font(.title3.bold()).padding(.top, 20)
+                        Button { Task { await start() } } label: { Label("ロックを解除", systemImage: "faceid") }
+                            .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 260).padding(.top, 24)
                     }
                 } else {
                     List {
@@ -385,9 +386,12 @@ struct AutofillListView: View {
 
     private func row(_ item: Item) -> some View {
         Button { Task { await pick(item.id) } } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.title).foregroundStyle(.primary)
-                Text(item.username.isEmpty ? "ユーザー名なし" : item.username).font(.footnote).foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                LetterAvatar(title: item.title, size: 34)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title).font(.body.weight(.medium)).foregroundStyle(.primary)
+                    Text(item.username.isEmpty ? "ユーザー名なし" : item.username).font(.footnote).foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -406,12 +410,13 @@ struct AutofillMessageView: View {
     let message: String
     let close: () -> Void
     var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "lock.slash").font(.system(size: 40)).foregroundStyle(.secondary)
-            Text(title).font(.title3.bold())
-            Text(message).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
-            Button("閉じる", action: close).buttonStyle(.borderedProminent).controlSize(.large)
+        VStack(spacing: 0) {
+            IconBadge(systemName: "lock.slash")
+            Text(title).font(.title3.bold()).multilineTextAlignment(.center).padding(.top, 20)
+            Text(message).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 8)
+            Button("閉じる", action: close).buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 260).padding(.top, 28)
         }
+        .padding(.horizontal, 28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -426,22 +431,32 @@ struct PasskeyConfirmView: View {
     @State private var working = false
 
     var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "person.badge.key.fill").font(.system(size: 44)).foregroundStyle(Color.accentColor)
-            Text("パスキーを作成").font(.title3.bold())
-            VStack(spacing: 4) {
-                Text(site).font(.headline)
-                Text(user).foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+            Spacer()
+            IconBadge(systemName: "person.badge.key.fill", tint: Brand.accent)
+            Text("パスキーを作成").font(.title2.bold()).padding(.top, 20)
+            HStack(spacing: 12) {
+                LetterAvatar(title: site)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(site).font(.headline).lineLimit(1)
+                    Text(user).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
             }
+            .padding(14)
+            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.top, 24)
             Text("このパスキーは NoHack の Vault に暗号化して保存され、あなたの端末だけで使えます。")
-                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
+                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 14)
+            Spacer()
             Button {
                 working = true
                 Task { await create(); working = false }
-            } label: { Text("Face ID で作成").frame(maxWidth: .infinity) }
-                .buttonStyle(.borderedProminent).controlSize(.large).disabled(working).padding(.horizontal, 32)
-            Button("キャンセル", action: cancel)
+            } label: { Label("Face ID で作成", systemImage: "faceid") }
+                .buttonStyle(PrimaryButtonStyle()).disabled(working)
+            Button("キャンセル", action: cancel).foregroundStyle(.secondary).padding(.top, 16)
         }
+        .padding(.horizontal, 24).padding(.bottom, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -463,9 +478,11 @@ struct PasskeyListView: View {
         NavigationStack {
             Group {
                 if !unlocked {
-                    VStack(spacing: 14) {
-                        Image(systemName: "lock.fill").font(.system(size: 40)).foregroundStyle(.secondary)
-                        Button("ロックを解除") { Task { await start() } }.buttonStyle(.borderedProminent).controlSize(.large)
+                    VStack(spacing: 0) {
+                        IconBadge(systemName: "lock.fill")
+                        Text("ロックされています").font(.title3.bold()).padding(.top, 20)
+                        Button { Task { await start() } } label: { Label("ロックを解除", systemImage: "faceid") }
+                            .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 260).padding(.top, 24)
                     }
                 } else {
                     List {

@@ -1,0 +1,22 @@
+[package]
+name = "approval-link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+signed-approval.workspace = true
+iroh = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+ciborium.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand_core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+p256.workspace = true

@@ -5,6 +5,11 @@ import SwiftUI
 struct QRScannerView: View {
     let onScan: (String) -> Void
     let cancel: () -> Void
+    /// 読み取った文字列を受け付けるか。既定は 2FA の秘密鍵（otpauth など）。
+    var accepts: (String) -> Bool = { (try? totpPreview(secret: $0)) != nil }
+    var title = "QR コードを読み取る"
+    var hint = "サイトの 2 段階認証の QR コードを枠に入れてください"
+    var wrongHint = "これは 2FA 用の QR コードではありません"
     @State private var denied = false
     @State private var wrong = false
     @State private var accepted = false
@@ -14,8 +19,8 @@ struct QRScannerView: View {
             ZStack {
                 if denied {
                     VStack(spacing: 12) {
-                        Image(systemName: "camera.fill").font(.largeTitle).foregroundStyle(.secondary)
-                        Text("カメラが許可されていません").font(.headline)
+                        IconBadge(systemName: "camera.fill")
+                        Text("カメラが許可されていません").font(.title3.bold()).padding(.top, 8)
                         Text("設定アプリの NoHack でカメラを許可するか、秘密鍵を直接入力してください。")
                             .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
                         Button("設定を開く") {
@@ -25,21 +30,30 @@ struct QRScannerView: View {
                 } else {
                     ScannerRepresentable(onScan: { text in
                         guard !accepted else { return }
-                        if (try? totpPreview(secret: text)) != nil {
+                        if accepts(text) {
                             accepted = true
                             UINotificationFeedbackGenerator().notificationOccurred(.success)
                             onScan(text)
                         } else { wrong = true }
                     }).ignoresSafeArea()
+                    // 読み取る枠。QR をここに合わせる。
+                    RoundedRectangle(cornerRadius: 28, style: .continuous)
+                        .strokeBorder(wrong ? Color.red : Color.white, lineWidth: 3)
+                        .frame(width: 250, height: 250)
+                        .shadow(color: .black.opacity(0.4), radius: 8)
+                        .animation(.easeOut(duration: 0.2), value: wrong)
                     VStack {
                         Spacer()
-                        Text(wrong ? "これは 2FA 用の QR コードではありません" : "サイトの 2 段階認証の QR コードを枠に入れてください")
-                            .font(.footnote).foregroundStyle(wrong ? Color.red : Color.primary)
-                            .padding(8).background(.ultraThinMaterial, in: Capsule()).padding(.bottom, 40)
+                        Text(wrong ? wrongHint : hint)
+                            .font(.footnote.weight(.medium)).multilineTextAlignment(.center)
+                            .foregroundStyle(wrong ? Color.red : Color.primary)
+                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .padding(.horizontal, 24).padding(.bottom, 40)
                     }
                 }
             }
-            .navigationTitle("QR コードを読み取る")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("キャンセル", action: cancel) } }
         }

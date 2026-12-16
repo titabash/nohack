@@ -1,0 +1,104 @@
+{
+  "publicKey": "04515c3d6eb9e396b904d3feca7f54fdcd0cc1e997bf375dca515ad0a6c3b4035f4536be3a50f318fbf9a5475902a221502bef0d57e08c53b2cc0a56f17d9f9354",
+  "canonical": [
+    {
+      "name": "order",
+      "value": {
+        "b": 1,
+        "a": [
+          true,
+          null,
+          "x"
+        ],
+        "c": {
+          "z": 1,
+          "y": 2
+        }
+      },
+      "expected": "{\"a\":[true,null,\"x\"],\"b\":1,\"c\":{\"y\":2,\"z\":1}}"
+    },
+    {
+      "name": "escapes",
+      "value": {
+        "s": "line\nbreak\t\"quote\"\\ \u0001  / é 日本語 😀"
+      },
+      "expected": "{\"s\":\"line\\nbreak\\t\\\"quote\\\"\\\\ \\u0001  / é 日本語 😀\"}"
+    },
+    {
+      "name": "utf16-order",
+      "value": {
+        "😀": 1,
+        "￿": 2,
+        "a": 3
+      },
+      "expected": "{\"a\":3,\"😀\":1,\"￿\":2}"
+    },
+    {
+      "name": "ints",
+      "value": {
+        "n": [
+          0,
+          -1,
+          9007199254740991,
+          1700000000000
+        ]
+      },
+      "expected": "{\"n\":[0,-1,9007199254740991,1700000000000]}"
+    },
+    {
+      "name": "empty",
+      "value": {
+        "a": {},
+        "b": []
+      },
+      "expected": "{\"a\":{},\"b\":[]}"
+    }
+  ],
+  "requests": [
+    {
+      "name": "use-http",
+      "requestId": "req-0",
+      "nonce": "nonce-0",
+      "expiresAt": 1700000060000,
+      "operation": {
+        "kind": "use",
+        "op": "http",
+        "agentId": "agent-1",
+        "itemId": "it_1",
+        "origin": "https://api.example.com",
+        "method": "POST",
+        "path": "/v1/x?y=1",
+        "bodyHash": "abababababababababababababababababababababababababababababababab",
+        "summary": "POST https://api.example.com/v1/x with item it_1"
+      },
+      "hash": "9cb845d5b2378a03c3baeee2a6cbc2c80c96790a748e90fb5e48ca16969fd159",
+      "signatureLow": "e5b1bb40e72413445bf3778ac4e0c797b57efd9e85df9f419c936ef20609581c4629b3ef0747e30fc606563d27de760740342a7663a86b549a619db6f71a2025",
+      "signatureHigh": "e5b1bb40e72413445bf3778ac4e0c797b57efd9e85df9f419c936ef20609581cb9d64c0ff8b81cf139f9a9c2d82189f87cb2d037436f333059582d0c0549052c"
+    },
+    {
+      "name": "admin-params",
+      "requestId": "req-1",
+      "nonce": "nonce-1",
+      "expiresAt": 1700000060001,
+      "operation": {
+        "kind": "admin",
+        "op": "item.origins",
+        "itemId": "it_2",
+        "params": {
+          "add": [
+            "https://a.example",
+            "https://日本.example"
+          ],
+          "limit": 3,
+          "flags": {
+            "x": true
+          }
+        },
+        "summary": "日本語の説明 \"quoted\""
+      },
+      "hash": "ec21a837574960cee7fe7e2ae7aed9777fbed7cbcba26ddc86c8d11f328621c2",
+      "signatureLow": "c2e1e336461ce2570d834d732671e3f76249c2f280f4102b5a1d25989f19c03973aff00c3dee35923497c0ac7eacf0131ef7bf05a6caafd3209e59bad2ce1cdc",
+      "signatureHigh": "c2e1e336461ce2570d834d732671e3f76249c2f280f4102b5a1d25989f19c0398c500ff2c211ca6ecb683f5381530fec9def3ba8004ceeb1d31b710829950875"
+    }
+  ]
+}
