@@ -48,8 +48,12 @@ name = "agent-gateway"
 version = "0.0.0"
 dependencies = [
  "browser-protocol",
+ "passkey",
+ "rand_core 0.6.4",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "totp",
  "tungstenite",
 ]
 
@@ -1283,6 +1287,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tokio",
+ "totp",
  "url",
  "vault-core",
  "zeroize",
@@ -3410,10 +3415,14 @@ dependencies = [
  "hardware-security",
  "hex",
  "p256",
+ "p2p-transport",
  "passkey",
+ "policy-engine",
  "rand_core 0.6.4",
  "recovery-engine",
  "signed-approval",
+ "storage",
+ "sync-engine",
  "thiserror 2.0.21",
  "tokio",
  "totp",
@@ -4078,6 +4087,7 @@ dependencies = [
  "hex",
  "iroh",
  "policy-engine",
+ "rand_core 0.6.4",
  "serde",
  "storage",
  "sync-engine",

@@ -17,43 +17,18 @@ window.addEventListener("message", (event) => {
 
 // エージェントの依頼による入力。デスクトップアプリが利用者の許可を取ったあと、バックグラウンドが頼んでくる。
 // 受け付けるのは、この拡張のバックグラウンドからの依頼だけ。ページからは呼べない。
-const visibleField = (el) => {
-  const rect = el.getBoundingClientRect();
-  const style = getComputedStyle(el);
-  return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && !el.disabled && !el.readOnly;
-};
-const passwordFieldOf = () => [...document.querySelectorAll('input[type="password"]')].find(visibleField);
-
-function fillLogin({ origin, username, password, submit }) {
+// 欄を見分けて入力する部品は agent_page.js（nohackPage）。
+function fillStep({ origin, username, password, code, submit }) {
   if (window.top !== window || location.origin !== origin) return "navigated";
-  const set = (el, value) => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, value);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-  };
-  const passwordField = passwordFieldOf();
-  if (!passwordField) return "no_field";
-  const usernameField = [...(passwordField.form ?? document).querySelectorAll("input")]
-    .filter((el) => ["text", "email", "tel", ""].includes(el.getAttribute("type") ?? "") && visibleField(el))
-    .filter((el) => el.compareDocumentPosition(passwordField) & Node.DOCUMENT_POSITION_FOLLOWING)
-    .pop();
-  if (usernameField && username) set(usernameField, username);
-  set(passwordField, password);
-  passwordField.focus();
-  if (!submit) return "filled";
-  // 入力したら、そのまま送信する。パスワードがページに残る時間を短くするため。
-  const form = passwordField.form;
-  const button = (form ?? document).querySelector('button[type="submit"], input[type="submit"], button:not([type])');
-  if (form) form.requestSubmit(button && button.form === form ? button : undefined);
-  else if (button) button.click();
-  else return "filled";
-  return "submitted";
+  const step = typeof password === "string" ? "password" : typeof code === "string" ? "code" : "username";
+  const outcome = nohackPage.fill(step, { username: username ?? "", password, code }, submit === true);
+  return outcome === "changed" ? "navigated" : outcome;
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || sender.tab || window.top !== window) return false;
-  if (message?.type === "nohack_locate") sendResponse({ origin: location.origin, hasField: Boolean(passwordFieldOf()) });
-  else if (message?.type === "nohack_fill") sendResponse(fillLogin(message));
+  if (message?.type === "nohack_locate") sendResponse({ origin: location.origin, step: nohackPage.locate() });
+  else if (message?.type === "nohack_fill") sendResponse(fillStep(message));
   return false;
 });
 

@@ -180,6 +180,7 @@ struct ApprovalSheet: View {
                 if let message = approval.message {
                     Section { Text(message).font(.footnote).foregroundStyle(.secondary) }
                 }
+                SharedSections()
             }
             .navigationTitle("パソコンの承認")
             .navigationBarTitleDisplayMode(.inline)
@@ -287,16 +288,19 @@ struct ApprovalSheet: View {
 /// 承認の画面を開くボタン。承認待ちがあれば、色と件数で知らせる。
 struct ApprovalButton: View {
     @EnvironmentObject var approval: ApprovalModel
+    @EnvironmentObject var shared: SharedModel
+
+    private var count: Int { approval.pending.count + shared.requests.count }
 
     var body: some View {
         Button { approval.sheet = true } label: {
-            Image(systemName: approval.pending.isEmpty ? "checkmark.shield" : "exclamationmark.shield.fill")
-                .foregroundStyle(approval.pending.isEmpty ? Color.accentColor : Color.orange)
+            Image(systemName: count == 0 ? "checkmark.shield" : "exclamationmark.shield.fill")
+                .foregroundStyle(count == 0 ? Color.accentColor : Color.orange)
         }
         .accessibilityLabel("パソコンの承認")
         .overlay(alignment: .topTrailing) {
-            if !approval.pending.isEmpty {
-                Text("\(approval.pending.count)").font(.caption2.bold()).padding(3)
+            if count > 0 {
+                Text("\(count)").font(.caption2.bold()).padding(3)
                     .background(Color.red, in: Circle()).foregroundStyle(.white).offset(x: 8, y: -8)
             }
         }

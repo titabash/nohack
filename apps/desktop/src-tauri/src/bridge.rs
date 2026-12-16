@@ -31,6 +31,10 @@ pub trait ItemSource {
     fn list(&self) -> Option<Vec<ItemSummary>>;
     /// 1 項目のパスワード。開けなければ None。
     fn password(&self, id: &str) -> Option<String>;
+    /// 1 項目の、確認コード（2FA）の設定（秘密鍵か otpauth の URI）。なければ None。
+    fn totp(&self, _id: &str) -> Option<String> {
+        None
+    }
 }
 
 impl<P: HardwareKeyProvider> ItemSource for Vault<P> {
@@ -44,6 +48,10 @@ impl<P: HardwareKeyProvider> ItemSource for Vault<P> {
 
     fn password(&self, id: &str) -> Option<String> {
         self.reveal(id).ok().map(|s| s.password.clone())
+    }
+
+    fn totp(&self, id: &str) -> Option<String> {
+        self.reveal(id).ok().map(|s| s.totp.clone()).filter(|t| !t.is_empty())
     }
 }
 
@@ -74,7 +82,9 @@ pub fn plan(
         // パスキーは `passkey_bridge` が扱う。ここには来ない。
         Request::PasskeyCreate { .. } | Request::PasskeyGet { .. } => return error(ErrorCode::BadRequest),
         // エージェントの依頼は `agent` が扱う。ここには来ない。
-        Request::AgentFill { .. } | Request::AgentWait | Request::AgentResult { .. } => return error(ErrorCode::BadRequest),
+        Request::AgentFill { .. } | Request::AgentPasskey { .. } | Request::AgentWait | Request::AgentResult { .. } => {
+            return error(ErrorCode::BadRequest);
+        }
     };
     // 正規化して変わる値や、対象外のページ（https 以外など）は受け付けない。
     if web_origin(origin).as_deref() != Some(origin.as_str()) {

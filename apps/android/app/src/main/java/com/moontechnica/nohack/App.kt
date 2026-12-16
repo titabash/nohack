@@ -21,6 +21,7 @@ class NoHackApp : Application() {
 class MainActivity : FragmentActivity() {
     private lateinit var model: AppModel
     private lateinit var approval: ApprovalModel
+    private lateinit var shared: SharedModel
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -32,10 +33,14 @@ class MainActivity : FragmentActivity() {
         val provider = ViewModelProvider(this)
         model = provider[AppModel::class.java]
         approval = provider[ApprovalModel::class.java]
-        setContent { NoHackTheme { Root(model, approval) } }
+        shared = provider[SharedModel::class.java]
+        setContent { NoHackTheme { Root(model, approval, shared) } }
         // 検証用: エミュレーターでは QR を読めないので、起動の引数でパソコンのペアリングコードを渡す。
         if (BuildConfig.DEBUG && savedInstanceState == null) {
             intent?.getStringExtra("nohack_pair_code")?.let { approval.pair(it) }
+            // 検証用: 中継を使わずにつなぎ、この端末のコードを作っておく。
+            if (intent?.getBooleanExtra("nohack_shared_direct", false) == true) shared.directOnly = true
+            if (intent?.getBooleanExtra("nohack_shared_begin", false) == true) shared.begin()
         }
     }
 
@@ -43,6 +48,7 @@ class MainActivity : FragmentActivity() {
         super.onStart()
         KeystoreKeys.activity = WeakReference(this)
         approval.start()
+        shared.start()
         // 前面に戻ったとき、施錠されていれば本人確認を始める。
         model.becameActive()
     }
@@ -53,6 +59,7 @@ class MainActivity : FragmentActivity() {
         if (!isChangingConfigurations) {
             model.lockNow()
             approval.stop()
+            shared.stop()
         }
     }
 }

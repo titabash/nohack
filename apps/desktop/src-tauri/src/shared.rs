@@ -18,14 +18,25 @@ use serde::Serialize;
 use storage::Store;
 use sync_engine::shared::SharedVault;
 use sync_engine::{
-    decode, distribute_vault_keys, encode, run_dkg, DeviceId, Member, Network, Node, RecordRef, Refusal, Request,
-    Response, Roster, SyncError, VaultContext,
+    decode, distribute_vault_keys, encode, run_dkg, DeviceId, Member, Network, Node, Purpose, RecordRef, Refusal,
+    Request, Response, Roster, SyncError, VaultContext,
 };
+use zeroize::Zeroizing;
 use vault_core::{ItemInput, ItemSummary};
 
 use crate::bridge::ItemSource;
 
 const ADDRESS_BOOK_KEY: &str = "address-book";
+/// 無人で動かす端末の印。解錠用の鍵は本人確認なしで使えるように作ってある。
+const UNATTENDED_KEY: &str = "unattended";
+
+/// 開いた項目の秘密。落とすときに消える。
+pub struct Opened {
+    pub password: Zeroizing<String>,
+    pub notes: Zeroizing<String>,
+    /// 確認コード（TOTP）の設定。なければ空。
+    pub totp: Zeroizing<String>,
+}
 const UNLOCK_REASON: &str = "Vault のロックを解除";
 
 /// 画面に出す構成の提案。
@@ -223,7 +234,7 @@ impl SharedMode {
         OsRng.fill_bytes(&mut vault_id);
         let mut members = vec![lock(&self.node).member(1)];
         for (i, other) in others.iter().enumerate() {
-            members.push(Member { device: other.device, participant: i as u16 + 2, transport_key: other.transport_key.clone() });
+            members.push(Member { device: other.device, participant: i as u16 + 2, transport_key: other.transport_key.clone(), guarded: other.guarded });
         }
         let roster = Roster { vault_id: hex::encode(vault_id), key_epoch: 1, threshold: 2, members };
         lock(&self.node).approve_roster(roster.clone()).map_err(message)?;
@@ -280,6 +291,29 @@ impl SharedMode {
         Ok(shares.iter().map(|s| s.to_string()).collect())
     }
 
+    /// この端末を、人がいない状態で動かす端末にする（鍵を作る前に、端末の鍵を本人確認なしで作ったときだけ呼ぶ）。
+    pub fn mark_unattended(&self) -> Result<(), String> {
+        let store = Store::open(&self.db_path).map_err(|_| "設定を保存できませんでした。".to_string())?;
+        store.set_header(UNATTENDED_KEY, &[1]).map_err(|_| "設定を保存できませんでした。".to_string())
+    }
+
+    /// 人がいない状態で動かす端末か。
+    pub fn is_unattended(&self) -> bool {
+        Store::open(&self.db_path).ok().and_then(|s| s.header(UNATTENDED_KEY).ok().flatten()).is_some()
+    }
+
+    /// 無人の端末なら、一覧を開いておく（本人確認は出ない）。秘密を開くには、他の端末の協力が要るまま。
+    pub fn ensure_open(&self) {
+        if self.is_ready() && !self.is_unlocked() && self.is_unattended() {
+            let _ = self.unlock();
+        }
+    }
+
+    /// 復号に応じる前に、その端末の利用者の確認を求める端末（スマートフォン）がメンバーにいるか。
+    pub fn has_confirming_device(&self) -> bool {
+        self.context().is_ok_and(|ctx| !ctx.guarded_peers.is_empty())
+    }
+
     /// 分散 Vault の識別子。
     pub fn vault_id(&self) -> Option<String> {
         lock(&self.node).vault_context().map(|c| c.vault_id)
@@ -324,6 +358,15 @@ impl SharedMode {
 
     /// パスワードとメモを開く。他の端末 1 台の協力が要る。
     pub fn reveal(&self, id: &str) -> Result<(String, String), String> {
+        let opened = self.open(id, None, false)?;
+        Ok((opened.password.to_string(), opened.notes.to_string()))
+    }
+
+    /// 項目の秘密を開く。他の端末 1 台の協力が要る。
+    ///
+    /// `purpose` は、相手の端末の確認画面に出る説明。`confirmed` なら、利用者の確認を求める端末だけに頼む
+    /// （その端末で利用者が認めたことが、この操作の許可になる）。
+    pub fn open(&self, id: &str, purpose: Option<&Purpose>, confirmed: bool) -> Result<Opened, String> {
         let ctx = self.context()?;
         let mut network = self.network();
         off_runtime(|| {
@@ -331,8 +374,14 @@ impl SharedMode {
             let unwrap = |record: &RecordRef, envelope: &[u8], share: Vec<u8>| {
                 lock(&self.node).unwrap(record, envelope, &[share], &mut OsRng)
             };
-            let secret = lock(&self.vault).reveal(&ctx, &mut network, &unwrap, id)?;
-            Ok((secret.password.clone(), secret.notes.clone()))
+            let peers = if confirmed { &ctx.guarded_peers } else { &ctx.peers };
+            // 一覧の鍵は握ったままにしない（相手の確認を待つ間も、画面の一覧は動かす）。
+            let secret = lock(&self.vault).reveal_from(&ctx, &mut network, &unwrap, id, peers, purpose)?;
+            Ok(Opened {
+                password: Zeroizing::new(secret.password.clone()),
+                notes: Zeroizing::new(secret.notes.clone()),
+                totp: Zeroizing::new(secret.totp.clone()),
+            })
         })
         .map_err(message)
     }
@@ -383,5 +432,9 @@ impl ItemSource for SharedMode {
 
     fn password(&self, id: &str) -> Option<String> {
         self.reveal(id).ok().map(|(password, _)| password)
+    }
+
+    fn totp(&self, id: &str) -> Option<String> {
+        self.open(id, None, false).ok().map(|o| o.totp.to_string()).filter(|t| !t.is_empty())
     }
 }

@@ -63,6 +63,10 @@ pub struct Member {
     pub participant: u16,
     /// 鍵断片を受け取るためのハードウェア鍵の公開鍵（P-256、SEC1 非圧縮）。
     pub transport_key: Vec<u8>,
+    /// 復号シェアを出すたびに、その端末の利用者の確認を求める端末か（スマートフォンなど）。
+    /// 名簿の一部なので、確認コードの読み合わせで全員が同じ値を承認する。
+    #[serde(default)]
+    pub guarded: bool,
 }
 
 /// 閾値鍵を共有する端末の名簿。ペアリングで全員が同じものを確認・承認する。
@@ -88,6 +92,7 @@ impl Roster {
             encoding::put(&mut buf, &m.device.0);
             encoding::put(&mut buf, &m.participant.to_le_bytes());
             encoding::put(&mut buf, &m.transport_key);
+            encoding::put(&mut buf, &[u8::from(m.guarded)]);
         }
         Sha256::digest(buf).into()
     }
@@ -148,6 +153,17 @@ fn share_aad(roster_hash: &[u8; 32], dealer: u16, recipient: u16) -> Vec<u8> {
     encoding::concat(&[b"nohack/dkg/share/v1", roster_hash, &dealer.to_le_bytes(), &recipient.to_le_bytes()])
 }
 
+/// 復号シェアを何に使うかの説明。利用者の確認を求める端末が、確認画面に出す。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Purpose {
+    /// 操作の種類（"agent_fill"、"passkey_get" など）。
+    pub kind: String,
+    /// 依頼元が名乗った名前（AI エージェントなど）。確かめる手段はない。
+    pub agent: String,
+    /// 使う先のサイト。依頼した端末のブラウザの報告で、応じる端末からは確かめられない。
+    pub origin: String,
+}
+
 /// 復号を依頼する項目。相手はこの値から自分でラベルを組み立てるので、
 /// 「許可された項目だと偽って別の項目の鍵包を渡す」ことはできない。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,8 +181,13 @@ pub enum Request {
     DkgFinalize { roster_hash: [u8; 32], contributions: Vec<DkgContribution> },
     /// 第 3 段階: 全員の結果が一致したので使い始める。
     DkgCommit { roster_hash: [u8; 32], transcript: [u8; 32] },
-    /// 復号シェアの依頼。
-    Decrypt { record: RecordRef, envelope: Vec<u8> },
+    /// 復号シェアの依頼。`purpose` は、利用者の確認を求める端末が画面に出す説明。
+    Decrypt {
+        record: RecordRef,
+        envelope: Vec<u8>,
+        #[serde(default)]
+        purpose: Option<Purpose>,
+    },
     /// 一覧用の鍵の配布。秘密鍵は宛先端末のハードウェア鍵宛てに封印してある。
     VaultKeys { roster_hash: [u8; 32], keys: VaultKeys },
     /// 端末の構成の提案。受け取った端末は、利用者が確認して承認するまで何もしない。
@@ -305,8 +326,55 @@ pub trait Network {
 
 struct Active {
     roster: Roster,
-    share: KeyShare,
+    share: Share,
     group: GroupPublic,
+}
+
+/// この端末の鍵断片の持ち方。
+enum Share {
+    /// メモリに持つ。他の端末の要求に、認可器の判断だけで応じられる。
+    Open(KeyShare),
+    /// 解錠用の鍵宛てに封印したまま持つ。使うたびに、その鍵の条件（本人確認）を通す。
+    Guarded(Vec<u8>),
+}
+
+/// 利用者の確認を待っている復号シェアの依頼。検証は済んでいる。
+///
+/// 鍵断片は封印されたままで、[`GuardedDecrypt::share`] が解錠用の鍵で開く。その鍵が
+/// 本人確認を求めるなら、確認が通らない限りシェアは作れない（ハードウェアが強制する）。
+pub struct GuardedDecrypt {
+    pub from: DeviceId,
+    pub record: RecordRef,
+    pub purpose: Option<Purpose>,
+    unlock: KeyHandle,
+    sealed: Vec<u8>,
+    envelope: Vec<u8>,
+    label: Vec<u8>,
+}
+
+impl GuardedDecrypt {
+    /// 鍵断片を開いて復号シェアを作る。端末の状態を握らずに呼べる。
+    pub fn share(
+        &self,
+        provider: &impl HardwareKeyProvider,
+        reason: &str,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Vec<u8>, SyncError> {
+        let share = open_guarded(provider, &self.unlock, &self.sealed, reason)?;
+        let ciphertext = Ciphertext::from_bytes(&self.envelope)?;
+        Ok(tpke::partial_decrypt(&share, &ciphertext, &self.label, rng)?.to_bytes())
+    }
+}
+
+fn open_guarded(
+    provider: &impl HardwareKeyProvider,
+    unlock: &KeyHandle,
+    sealed: &[u8],
+    reason: &str,
+) -> Result<KeyShare, SyncError> {
+    let sealed = DeviceSealed::from_bytes(sealed).map_err(|_| SyncError::State)?;
+    let bytes = open_on_device(provider, unlock, &[], GUARDED_SHARE_AAD, &sealed, reason)?;
+    KeyShare::from_bytes(&bytes).ok_or(SyncError::State)
 }
 
 /// 端末 1 台分の状態と処理。
@@ -333,6 +401,8 @@ pub struct Node<P: HardwareKeyProvider> {
     proposal: Option<Proposal>,
     /// 保存が必要な変更のたびに増える番号。
     revision: u64,
+    /// 復号シェアを出すたびに、この端末の利用者の確認を求めるか。
+    guarded: bool,
 }
 
 /// 他の端末から届いた構成の提案。
@@ -370,6 +440,8 @@ pub struct VaultContext {
     pub recovery_public: recovery_engine::RecoveryPublicKey,
     /// 自分以外のメンバー。
     pub peers: Vec<DeviceId>,
+    /// そのうち、復号に応じる前に利用者の確認を求める端末。
+    pub guarded_peers: Vec<DeviceId>,
 }
 
 fn point(bytes: &[u8; 32]) -> Option<RistrettoPoint> {
@@ -408,6 +480,7 @@ impl<P: HardwareKeyProvider> Node<P> {
             store: None,
             proposal: None,
             revision: 0,
+            guarded: false,
             provider,
             signing: SigningKey::from_bytes(identity_seed),
             transport,
@@ -419,20 +492,46 @@ impl<P: HardwareKeyProvider> Node<P> {
         })
     }
 
+    /// 復号シェアを出すたびに、この端末の利用者の確認を求めるようにする（元には戻せない）。
+    ///
+    /// 鍵断片を解錠用の鍵宛てに封印し直し、メモリから消す。以後は [`Node::handle`] では
+    /// シェアを出さず、[`Node::prepare_decrypt`] と [`GuardedDecrypt::share`] を通す。
+    /// 人が持ち歩く端末（スマートフォン）で、鍵を作る前に呼ぶ。
+    pub fn guard(&mut self, rng: &mut (impl RngCore + CryptoRng)) -> Result<(), SyncError> {
+        self.guarded = true;
+        self.revision += 1;
+        self.seal_share(rng)
+    }
+
+    pub fn is_guarded(&self) -> bool {
+        self.guarded
+    }
+
+    fn seal_share(&mut self, rng: &mut (impl RngCore + CryptoRng)) -> Result<(), SyncError> {
+        let Some(active) = self.active.as_mut() else { return Ok(()) };
+        if let Share::Open(share) = &active.share {
+            let unlock_public = self.provider.public_key(&self.unlock)?;
+            let sealed = seal_to_public_key(&unlock_public, &[], GUARDED_SHARE_AAD, &share.to_bytes(), rng)?;
+            active.share = Share::Guarded(sealed.to_bytes());
+        }
+        Ok(())
+    }
+
     pub fn device_id(&self) -> DeviceId {
         DeviceId(self.signing.verifying_key().to_bytes())
     }
 
     /// 名簿に載せる自分の情報。
     pub fn member(&self, participant: u16) -> Member {
-        Member { device: self.device_id(), participant, transport_key: self.transport_public.clone() }
+        Member { device: self.device_id(), participant, transport_key: self.transport_public.clone(), guarded: self.guarded }
     }
 
     /// 利用者がこの端末で名簿を承認する。画面で [`Roster::fingerprint`] を読み合わせた後に呼ぶ。
     pub fn approve_roster(&mut self, roster: Roster) -> Result<(), SyncError> {
         roster.validate()?;
         let me = roster.member_by_device(&self.device_id()).ok_or(SyncError::NotInRoster)?;
-        if me.transport_key != self.transport_public {
+        // 名簿に書かれた「確認を求める端末か」が、この端末の実際の動きと合っていること。
+        if me.transport_key != self.transport_public || me.guarded != self.guarded {
             return Err(SyncError::InvalidRoster);
         }
         self.approved = Some(roster);
@@ -478,7 +577,9 @@ impl<P: HardwareKeyProvider> Node<P> {
         }
         let valid = roster.validate().is_ok()
             && roster.member_by_device(from).is_some()
-            && roster.member_by_device(&self.device_id()).is_some_and(|m| m.transport_key == self.transport_public)
+            && roster
+                .member_by_device(&self.device_id())
+                .is_some_and(|m| m.transport_key == self.transport_public && m.guarded == self.guarded)
             && address_book.len() <= roster.members.len();
         if !valid {
             return Err(Refusal::BadRequest);
@@ -530,6 +631,7 @@ impl<P: HardwareKeyProvider> Node<P> {
             index_public: point(&keys.index_public)?,
             recovery_public: recovery_engine::RecoveryPublicKey(point(&keys.recovery_public)?),
             peers: active.roster.members.iter().map(|m| m.device).filter(|d| d != &me).collect(),
+            guarded_peers: active.roster.members.iter().filter(|m| m.guarded && m.device != me).map(|m| m.device).collect(),
         })
     }
 
@@ -681,11 +783,16 @@ impl<P: HardwareKeyProvider> Node<P> {
             dkg::finalize(&roster_hash, my_id, usize::from(roster.threshold), &participants, &broadcasts, &my_shares)
                 .map_err(|_| Refusal::InvalidDkg)?;
         let transcript = group.transcript;
-        self.pending = Some(Active { roster: roster.clone(), share, group });
+        self.pending = Some(Active { roster: roster.clone(), share: Share::Open(share), group });
         Ok(transcript)
     }
 
-    fn commit(&mut self, roster_hash: &[u8; 32], transcript: &[u8; 32]) -> Result<(), Refusal> {
+    fn commit(
+        &mut self,
+        roster_hash: &[u8; 32],
+        transcript: &[u8; 32],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<(), Refusal> {
         let matches = self
             .pending
             .as_ref()
@@ -695,6 +802,9 @@ impl<P: HardwareKeyProvider> Node<P> {
         }
         self.active = self.pending.take();
         self.revision += 1;
+        if self.guarded {
+            self.seal_share(rng).map_err(|_| Refusal::Internal)?;
+        }
         Ok(())
     }
 
@@ -709,14 +819,14 @@ impl<P: HardwareKeyProvider> Node<P> {
         .encode()
     }
 
-    fn decryption_share(
+    /// 復号シェアの依頼を検証し、認可の回数に数える。暗号文とラベルを返す。
+    fn check_decrypt(
         &mut self,
         from: &DeviceId,
         record: &RecordRef,
         envelope: &[u8],
         now: u64,
-        rng: &mut (impl RngCore + CryptoRng),
-    ) -> Result<Vec<u8>, Refusal> {
+    ) -> Result<(Ciphertext, Vec<u8>), Refusal> {
         let active = self.active.as_ref().ok_or(Refusal::NotReady)?;
         if from == &self.device_id() || active.roster.member_by_device(from).is_none() {
             return Err(Refusal::NotAMember);
@@ -729,8 +839,48 @@ impl<P: HardwareKeyProvider> Node<P> {
             Denial::RateLimited { .. } => Refusal::RateLimited,
             _ => Refusal::Denied,
         })?;
-        let share = tpke::partial_decrypt(&active.share, &ciphertext, &label, rng).map_err(|_| Refusal::BadRequest)?;
+        Ok((ciphertext, label))
+    }
+
+    fn decryption_share(
+        &mut self,
+        from: &DeviceId,
+        record: &RecordRef,
+        envelope: &[u8],
+        now: u64,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Vec<u8>, Refusal> {
+        // 利用者の確認を求める端末は、確認を通さない経路ではシェアを出さない。
+        if self.guarded {
+            return Err(Refusal::Denied);
+        }
+        let (ciphertext, label) = self.check_decrypt(from, record, envelope, now)?;
+        let Some(Share::Open(share)) = self.active.as_ref().map(|a| &a.share) else { return Err(Refusal::Internal) };
+        let share = tpke::partial_decrypt(share, &ciphertext, &label, rng).map_err(|_| Refusal::BadRequest)?;
         Ok(share.to_bytes())
+    }
+
+    /// 利用者の確認を求める端末で、復号シェアの依頼を受け付ける。検証と認可の回数の計上まで
+    /// 行い、確認待ちの依頼を返す。シェアそのものは [`GuardedDecrypt::share`] が作る。
+    pub fn prepare_decrypt(
+        &mut self,
+        from: &DeviceId,
+        record: &RecordRef,
+        envelope: &[u8],
+        purpose: Option<Purpose>,
+        now: u64,
+    ) -> Result<GuardedDecrypt, Refusal> {
+        let (_, label) = self.check_decrypt(from, record, envelope, now)?;
+        let Some(Share::Guarded(sealed)) = self.active.as_ref().map(|a| &a.share) else { return Err(Refusal::Internal) };
+        Ok(GuardedDecrypt {
+            from: *from,
+            record: record.clone(),
+            purpose,
+            unlock: self.unlock.clone(),
+            sealed: sealed.clone(),
+            envelope: envelope.to_vec(),
+            label,
+        })
     }
 
     /// 相手 `from` からの要求を処理する。`now` は現在時刻（UNIX 秒）。
@@ -749,9 +899,9 @@ impl<P: HardwareKeyProvider> Node<P> {
             Request::DkgCommit { roster_hash, transcript } => self
                 .approved_for(&roster_hash, from)
                 .map(|_| ())
-                .and_then(|()| self.commit(&roster_hash, &transcript))
+                .and_then(|()| self.commit(&roster_hash, &transcript, rng))
                 .map(|()| Response::DkgCommitted),
-            Request::Decrypt { record, envelope } => {
+            Request::Decrypt { record, envelope, purpose: _ } => {
                 self.decryption_share(from, &record, &envelope, now, rng).map(Response::DecryptionShare)
             }
             Request::VaultKeys { roster_hash, keys } => self
@@ -786,7 +936,16 @@ impl<P: HardwareKeyProvider> Node<P> {
         let active = self.active.as_ref().ok_or(SyncError::NotReady)?;
         let label = Self::label(&active.roster, record);
         let ciphertext = Ciphertext::from_bytes(envelope)?;
-        let mut shares = vec![tpke::partial_decrypt(&active.share, &ciphertext, &label, rng)?];
+        // 封印してある鍵断片は、ここで解錠用の鍵の条件（本人確認）を通して開く。
+        let opened;
+        let own = match &active.share {
+            Share::Open(share) => share,
+            Share::Guarded(sealed) => {
+                opened = open_guarded(&self.provider, &self.unlock, sealed, "項目を開く")?;
+                &opened
+            }
+        };
+        let mut shares = vec![tpke::partial_decrypt(own, &ciphertext, &label, rng)?];
         for bytes in peer_shares {
             shares.push(DecryptionShare::from_bytes(bytes).ok_or(threshold::ThresholdError::InvalidCiphertext)?);
         }
@@ -909,8 +1068,10 @@ struct SavedGrant {
 #[derive(Serialize, Deserialize)]
 struct SavedActive {
     roster: Roster,
-    /// 受け取り用のハードウェア鍵宛てに封印した鍵断片。
+    /// 封印した鍵断片。宛先は受け取り用のハードウェア鍵、`guarded_share` なら解錠用の鍵。
     sealed_share: Vec<u8>,
+    #[serde(default)]
+    guarded_share: bool,
     group: Vec<u8>,
 }
 
@@ -924,11 +1085,14 @@ struct Saved {
     active: Option<SavedActive>,
     vault_keys: Option<VaultKeys>,
     grants: Vec<SavedGrant>,
+    #[serde(default)]
+    guarded: bool,
 }
 
 const STATE_KEY: &str = "node";
 const IDENTITY_AAD: &[u8] = b"nohack/node/identity/v1";
 const SHARE_AAD: &[u8] = b"nohack/node/key-share/v1";
+const GUARDED_SHARE_AAD: &[u8] = b"nohack/node/guarded-key-share/v1";
 
 impl<P: HardwareKeyProvider> Node<P> {
     /// 状態を保存する。秘密（署名鍵の種、鍵断片）はこの端末のハードウェア鍵宛てに封印する。
@@ -939,7 +1103,11 @@ impl<P: HardwareKeyProvider> Node<P> {
         let active = match &self.active {
             Some(a) => Some(SavedActive {
                 roster: a.roster.clone(),
-                sealed_share: seal(SHARE_AAD, &a.share.to_bytes(), rng)?,
+                sealed_share: match &a.share {
+                    Share::Open(share) => seal(SHARE_AAD, &share.to_bytes(), rng)?,
+                    Share::Guarded(sealed) => sealed.clone(),
+                },
+                guarded_share: matches!(a.share, Share::Guarded(_)),
                 group: a.group.to_bytes(),
             }),
             None => None,
@@ -951,6 +1119,7 @@ impl<P: HardwareKeyProvider> Node<P> {
             approved: self.approved.clone(),
             active,
             vault_keys: self.vault_keys.clone(),
+            guarded: self.guarded,
             grants: self
                 .grants
                 .iter()
@@ -980,7 +1149,11 @@ impl<P: HardwareKeyProvider> Node<P> {
         let seed: [u8; 32] = open(IDENTITY_AAD, &saved.sealed_identity)?.as_slice().try_into().map_err(|_| SyncError::State)?;
         let active = match saved.active {
             Some(a) => Some(Active {
-                share: KeyShare::from_bytes(&open(SHARE_AAD, &a.sealed_share)?).ok_or(SyncError::State)?,
+                share: if a.guarded_share {
+                    Share::Guarded(a.sealed_share)
+                } else {
+                    Share::Open(KeyShare::from_bytes(&open(SHARE_AAD, &a.sealed_share)?).ok_or(SyncError::State)?)
+                },
                 group: GroupPublic::from_bytes(&a.group).ok_or(SyncError::State)?,
                 roster: a.roster,
             }),
@@ -1001,6 +1174,7 @@ impl<P: HardwareKeyProvider> Node<P> {
             store: None,
             proposal: None,
             revision: 0,
+            guarded: saved.guarded,
             provider,
         };
         for g in saved.grants {
@@ -1024,8 +1198,10 @@ pub fn request_decryption_share(
     peer: &DeviceId,
     record: &RecordRef,
     envelope: &[u8],
+    purpose: Option<&Purpose>,
 ) -> Result<Vec<u8>, SyncError> {
-    let response = network.call(peer, Request::Decrypt { record: record.clone(), envelope: envelope.to_vec() })?;
+    let request = Request::Decrypt { record: record.clone(), envelope: envelope.to_vec(), purpose: purpose.cloned() };
+    let response = network.call(peer, request)?;
     expect(peer, response, |r| match r {
         Response::DecryptionShare(bytes) => Some(bytes),
         _ => None,
@@ -1130,7 +1306,7 @@ mod tests {
         for peer in [1, 2] {
             let peer_id = nodes[peer].device_id();
             let (me, mut network) = split(&mut nodes);
-            let share = request_decryption_share(&mut network, &peer_id, &record("github"), &envelope).unwrap();
+            let share = request_decryption_share(&mut network, &peer_id, &record("github"), &envelope, None).unwrap();
             assert_eq!(me.unwrap(&record("github"), &envelope, &[share], &mut OsRng).unwrap(), b"dek-bytes");
         }
     }
@@ -1146,19 +1322,79 @@ mod tests {
         let refused = |r| Err(SyncError::Refused { peer: peer.to_hex(), refusal: r });
 
         // 許可がなければ応じない（デフォルト拒否）
-        assert_eq!(request_decryption_share(&mut network, &peer, &record("github"), &github), refused(Refusal::Denied));
+        assert_eq!(request_decryption_share(&mut network, &peer, &record("github"), &github, None), refused(Refusal::Denied));
         network.peers.get_mut(&peer).unwrap().set_grant(&requester, grant(&["github"]));
-        assert!(request_decryption_share(&mut network, &peer, &record("github"), &github).is_ok());
+        assert!(request_decryption_share(&mut network, &peer, &record("github"), &github, None).is_ok());
         // 許可されていない項目
-        assert_eq!(request_decryption_share(&mut network, &peer, &record("bank"), &bank), refused(Refusal::Denied));
+        assert_eq!(request_decryption_share(&mut network, &peer, &record("bank"), &bank, None), refused(Refusal::Denied));
         // 許可された項目だと偽って、別の項目の鍵包を渡す
-        assert_eq!(request_decryption_share(&mut network, &peer, &record("github"), &bank), refused(Refusal::BadRequest));
+        assert_eq!(request_decryption_share(&mut network, &peer, &record("github"), &bank, None), refused(Refusal::BadRequest));
         // 連続要求
-        assert!(request_decryption_share(&mut network, &peer, &record("github"), &github).is_ok());
+        assert!(request_decryption_share(&mut network, &peer, &record("github"), &github, None).is_ok());
         assert_eq!(
-            request_decryption_share(&mut network, &peer, &record("github"), &github),
+            request_decryption_share(&mut network, &peer, &record("github"), &github, None),
             refused(Refusal::RateLimited)
         );
+    }
+
+    #[test]
+    fn a_guarded_device_gives_a_share_only_through_the_confirmed_path() {
+        let Some(mut nodes) = nodes(3) else { return };
+        // 端末 1 は「利用者の確認を求める端末」。鍵を作る前に決める。
+        nodes[1].guard(&mut OsRng).unwrap();
+        let roster = roster(&nodes, 2);
+        for n in &mut nodes {
+            n.approve_roster(roster.clone()).unwrap();
+        }
+        let (me, mut network) = split(&mut nodes);
+        run_dkg(me, &roster, &mut network, 0, &mut OsRng).unwrap();
+        let requester = nodes[0].device_id();
+        let guarded = nodes[1].device_id();
+        let envelope = nodes[0].wrap(&record("github"), b"dek-bytes", &mut OsRng).unwrap();
+        let purpose = Purpose { kind: "agent_fill".into(), agent: "claude".into(), origin: "https://github.com".into() };
+
+        // 許可がなければ、確認の手前で断る
+        assert!(matches!(nodes[1].prepare_decrypt(&requester, &record("github"), &envelope, None, 0), Err(Refusal::Denied)));
+        nodes[1].set_grant(&requester, grant(&["github"]));
+
+        // 許可があっても、確認を通さない経路ではシェアを出さない
+        {
+            let (_, mut network) = split(&mut nodes);
+            assert_eq!(
+                request_decryption_share(&mut network, &guarded, &record("github"), &envelope, Some(&purpose)),
+                Err(SyncError::Refused { peer: guarded.to_hex(), refusal: Refusal::Denied })
+            );
+        }
+
+        // 確認の経路: 依頼の内容が確認画面に届き、鍵断片を開いたときだけシェアができる
+        let pending = nodes[1].prepare_decrypt(&requester, &record("github"), &envelope, Some(purpose.clone()), 0).unwrap();
+        assert_eq!((pending.from, &pending.record, &pending.purpose), (requester, &record("github"), &Some(purpose)));
+        let share = pending.share(&SecureEnclave::new().unwrap(), "test", &mut OsRng).unwrap();
+        assert_eq!(nodes[0].unwrap(&record("github"), &envelope, &[share], &mut OsRng).unwrap(), b"dek-bytes");
+
+        // 別の項目の鍵包は、確認の手前で断る
+        let bank = nodes[0].wrap(&record("bank"), b"b", &mut OsRng).unwrap();
+        assert!(matches!(nodes[1].prepare_decrypt(&requester, &record("github"), &bank, None, 0), Err(Refusal::BadRequest)));
+
+        // 保存して読み直しても、鍵断片は封印されたままで、確認の経路だけが通る
+        let path = std::env::temp_dir().join(format!("nohack-guarded-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).unwrap();
+        nodes[1].save(&store, &mut OsRng).unwrap();
+        let mut reloaded = Node::load(SecureEnclave::new().unwrap(), &store).unwrap().unwrap();
+        assert!(reloaded.is_guarded());
+        let decrypt = Request::Decrypt { record: record("github"), envelope: envelope.clone(), purpose: None };
+        assert_eq!(reloaded.handle(&requester, decrypt, 100, &mut OsRng), Response::Refused(Refusal::Denied));
+        let pending = reloaded.prepare_decrypt(&requester, &record("github"), &envelope, None, 100).unwrap();
+        let share = pending.share(&SecureEnclave::new().unwrap(), "test", &mut OsRng).unwrap();
+        assert_eq!(nodes[0].unwrap(&record("github"), &envelope, &[share], &mut OsRng).unwrap(), b"dek-bytes");
+
+        // 確認を求める端末が自分で開くとき: 相手のシェアと、封印を開いた自分の鍵断片を合わせる
+        nodes[0].set_grant(&guarded, grant(&["github"]));
+        let decrypt = Request::Decrypt { record: record("github"), envelope: envelope.clone(), purpose: None };
+        let Response::DecryptionShare(share) = nodes[0].handle(&guarded, decrypt, 0, &mut OsRng) else { panic!("no share") };
+        assert_eq!(reloaded.unwrap(&record("github"), &envelope, &[share], &mut OsRng).unwrap(), b"dek-bytes");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1171,7 +1407,7 @@ mod tests {
         peer.set_grant(&outsider_id, grant(&["github"]));
         let ask = |peer: &mut TestNode, request| peer.handle(&outsider_id, request, 0, &mut OsRng);
 
-        let decrypt = Request::Decrypt { record: record("github"), envelope };
+        let decrypt = Request::Decrypt { record: record("github"), envelope, purpose: None };
         assert_eq!(ask(peer, decrypt), Response::Refused(Refusal::NotAMember));
         // 承認済みの名簿を使った鍵の作り直しも、メンバー以外からは受け付けない
         assert_eq!(ask(peer, Request::DkgDeal { roster_hash: roster.hash() }), Response::Refused(Refusal::NotAMember));
@@ -1324,7 +1560,7 @@ mod tests {
                 let c = ctx(me);
                 let me = &*me;
                 let unwrap = |r: &RecordRef, e: &[u8], share: Vec<u8>| me.unwrap(r, e, &[share], &mut OsRng);
-                vault.reveal(&c, net, &unwrap, &id).map(|s| s.password.clone())
+                vault.reveal(&c, net, &unwrap, &id, None).map(|s| s.password.clone())
             })
         };
         assert_eq!(reveal(&mut nodes, &vaults[1], 1), Err(SyncError::NoPeerAgreed));
@@ -1408,7 +1644,7 @@ mod tests {
 
     #[test]
     fn wire_form_round_trips() {
-        let request = Request::Decrypt { record: record("github"), envelope: vec![1, 2, 3] };
+        let request = Request::Decrypt { record: record("github"), envelope: vec![1, 2, 3], purpose: None };
         assert_eq!(decode::<Request>(&encode(&request)), Some(request));
         assert_eq!(decode::<Request>(b"garbage"), None);
     }

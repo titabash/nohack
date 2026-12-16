@@ -10,3 +10,9 @@ browser-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+passkey.workspace = true
+totp.workspace = true
+sha2.workspace = true
+rand_core.workspace = true

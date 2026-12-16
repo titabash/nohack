@@ -250,6 +250,9 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
     /** 承認の画面を出しているか（どの画面のボタンからでも開ける）。 */
     var sheet by mutableStateOf(false)
 
+    /** 鍵を分けて持つ側（SharedModel）で待っている依頼の数。ボタンの印に足す。 */
+    var extraWaiting by mutableStateOf(0)
+
     /** 承認・拒否を済ませた依頼。問い合わせの途中結果に古い一覧が混ざっても、再び出さない。 */
     private val handled = mutableSetOf<String>()
     private val device: ApprovalDevice? = try { ApprovalDevice(File(dataDir(app), "approval").path) } catch (e: Exception) { null }

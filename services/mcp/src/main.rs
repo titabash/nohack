@@ -19,48 +19,70 @@ use serde_json::{json, Value};
 
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const TOOL: &str = "nohack_fill_login";
+const PASSKEY_TOOL: &str = "nohack_passkey";
 
-const INSTRUCTIONS: &str = "NoHack is the user's password manager. Use nohack_fill_login when a page you are driving \
-needs the user's username and password. NoHack types them into the page itself after the user approves; you never \
-receive the password, so do not ask the user for it and do not try to read it back from the page. NoHack decides \
-which login to use from the page's real address as reported by the browser. For passkeys, just start the site's \
-passkey sign-in in a browser that has the NoHack extension: NoHack asks the user to approve and completes it.";
+const INSTRUCTIONS: &str = "NoHack is the user's password manager. When a page you are driving asks you to sign in, \
+do not ask the user for credentials: use these tools. nohack_fill_login types whatever the page is asking for right \
+now (a username, a password, or a one-time 2FA code) into the page itself after the user approves; call it again on \
+each following step of the same login. You never receive the password or the code, so do not try to read them back \
+from the page. If the site offers passkey sign-in, prefer it: call nohack_passkey once, then start the site's passkey \
+sign-in; NoHack signs after the user approves and the secret key never reaches the browser or you. NoHack decides \
+which account to use from the page's real address as reported by the browser, never from what you tell it.";
+
+fn browser_properties() -> Value {
+    json!({
+        "browser": {
+            "type": "string",
+            "enum": ["extension", "cdp"],
+            "description": "How NoHack reaches the browser. \"extension\": the browser has the NoHack extension; the \
+front tab is used. \"cdp\": a browser you launched with remote debugging; set cdp_endpoint."
+        },
+        "cdp_endpoint": {
+            "type": "string",
+            "description": "For browser=cdp: the debugging address on this machine, e.g. http://127.0.0.1:9222."
+        },
+        "page": {
+            "type": "string",
+            "description": "For browser=cdp with several pages open: the page id, or the start of its URL."
+        }
+    })
+}
+
+fn passkey_tool() -> Value {
+    json!({
+        "name": PASSKEY_TOOL,
+        "description": "Let the page you are driving use the user's passkeys stored in NoHack. Call it once before you \
+start the site's passkey sign-in (or passkey registration). With browser=cdp NoHack then answers the page's passkey \
+requests for the next 10 minutes, across navigations in that page; with browser=extension the extension already does. \
+The user must approve each passkey use in NoHack. Only the signature reaches the page.",
+        "inputSchema": { "type": "object", "properties": browser_properties(), "required": ["browser"] }
+    })
+}
 
 fn tool() -> Value {
+    let mut properties = browser_properties();
+    let extra = json!({
+        "item_id": {
+            "type": "string",
+            "description": "The account to use, when a previous call listed several for this site."
+        },
+        "submit": {
+            "type": "boolean",
+            "description": "Submit after filling (default true). Keep it true unless the form needs something else first."
+        }
+    });
+    if let (Some(all), Some(extra)) = (properties.as_object_mut(), extra.as_object()) {
+        all.extend(extra.clone());
+    }
     json!({
         "name": TOOL,
-        "description": "Fill the user's saved login (username and password) into the login form on the page that is \
-currently open, and submit it. The user must approve each request in NoHack. Returns only whether it worked and which \
-account was used; the password is never returned. Call it when the login form is visible. If it answers with a list of \
-accounts or pages, call it again with item_id or page set to one of them.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "browser": {
-                    "type": "string",
-                    "enum": ["extension", "cdp"],
-                    "description": "How NoHack reaches the browser. \"extension\": the browser has the NoHack extension; the \
-front tab is used. \"cdp\": a browser you launched with remote debugging; set cdp_endpoint."
-                },
-                "cdp_endpoint": {
-                    "type": "string",
-                    "description": "For browser=cdp: the debugging address on this machine, e.g. http://127.0.0.1:9222."
-                },
-                "page": {
-                    "type": "string",
-                    "description": "For browser=cdp with several pages open: the page id, or the start of its URL."
-                },
-                "item_id": {
-                    "type": "string",
-                    "description": "The account to use, when a previous call listed several for this site."
-                },
-                "submit": {
-                    "type": "boolean",
-                    "description": "Press Enter after filling (default true). Keep it true unless the form needs another step first."
-                }
-            },
-            "required": ["browser"]
-        }
+        "description": "Fill what the sign-in page that is currently open asks for (the username, the password, or \
+the one-time 2FA code of the user's saved login) and submit it. Call it once per step: for a login that asks for the \
+username first, then the password, then a code, call it three times as each step appears. The user approves the login \
+in NoHack once; that approval covers the following steps of the same login for 3 minutes. Returns only which step was \
+filled and which account was used; secrets are never returned. If it answers with a list of accounts or pages, call \
+it again with item_id or page set to one of them.",
+        "inputSchema": { "type": "object", "properties": properties, "required": ["browser"] }
     })
 }
 
@@ -76,7 +98,8 @@ fn explain(code: ErrorCode) -> &'static str {
         ErrorCode::Denied => "The user did not approve this request (or did not answer in time). Do not retry unless the user asks.",
         ErrorCode::NoBrowser => "NoHack could not reach the browser. For browser=extension the NoHack extension must be installed \
 and the page must be the front tab; for browser=cdp check cdp_endpoint.",
-        ErrorCode::NoField => "No visible password field was found on the page. Open the login form first, then try again.",
+        ErrorCode::NoField => "No visible username, password or one-time-code field was found on the page. Open the sign-in form first, then try again.",
+        ErrorCode::NoCode => "The page asks for a one-time code, but this account has no 2FA setup saved in NoHack. Ask the user to enter the code themselves.",
         ErrorCode::Navigated => "The page changed while waiting for approval. Go back to the login form and try again.",
         ErrorCode::BadRequest | ErrorCode::Excluded => "NoHack could not understand the request. Check the arguments.",
     }
@@ -97,7 +120,7 @@ fn forward(socket: &Path, caller: &str, request: Request) -> Response {
 }
 
 /// 道具の引数から、アプリへの依頼を作る。
-fn request(arguments: &Value) -> Result<Request, String> {
+fn request(tool: &str, arguments: &Value) -> Result<Request, String> {
     let text = |key: &str| arguments.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let via = match arguments.get("browser").and_then(Value::as_str) {
         Some("extension") => AgentBrowser::Extension,
@@ -107,6 +130,9 @@ fn request(arguments: &Value) -> Result<Request, String> {
         },
         _ => return Err("browser must be \"extension\" or \"cdp\".".into()),
     };
+    if tool == PASSKEY_TOOL {
+        return Ok(Request::AgentPasskey { via });
+    }
     let submit = arguments.get("submit").and_then(Value::as_bool).unwrap_or(true);
     Ok(Request::AgentFill { via, item: text("item_id"), submit })
 }
@@ -114,10 +140,21 @@ fn request(arguments: &Value) -> Result<Request, String> {
 /// アプリの応答を、道具の結果（文と、失敗かどうか）にする。
 fn describe(response: &Response) -> (String, bool) {
     match response {
-        Response::AgentFilled { origin, title, username, outcome } => {
+        Response::AgentFilled { origin, title, username, step, outcome } => {
             let done = if outcome == "submitted" { "filled and submitted" } else { "filled (not submitted)" };
-            (json!({ "result": done, "site": origin, "account": title, "username": username }).to_string(), false)
+            let next = "If the page now asks for the next step (password or one-time code), call this tool again.";
+            (json!({ "result": done, "step": step, "site": origin, "account": title, "username": username, "next": next }).to_string(), false)
         }
+        Response::AgentWatching { seconds: 0, .. } => (
+            json!({ "result": "ready", "next": "The NoHack extension handles passkeys in this browser. Start the site's passkey sign-in now; the user will be asked to approve." })
+                .to_string(),
+            false,
+        ),
+        Response::AgentWatching { origin, seconds } => (
+            json!({ "result": "ready", "site": origin, "seconds": seconds, "next": "Start the site's passkey sign-in in this page now; the user will be asked to approve. Call again if you switch to another page (tab)." })
+                .to_string(),
+            false,
+        ),
         Response::AgentChoose { origin, items } => (
             json!({
                 "result": "choose_account",
@@ -173,9 +210,10 @@ impl Server<'_> {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": [tool()] })),
-            "tools/call" if params["name"] == TOOL => {
-                let (text, failed) = match request(params.get("arguments").unwrap_or(&Value::Null)) {
+            "tools/list" => Ok(json!({ "tools": [tool(), passkey_tool()] })),
+            "tools/call" if params["name"] == TOOL || params["name"] == PASSKEY_TOOL => {
+                let name = params["name"].as_str().unwrap_or(TOOL);
+                let (text, failed) = match request(name, params.get("arguments").unwrap_or(&Value::Null)) {
                     Ok(request) => describe(&forward(self.socket, &format!("{AGENT_CALLER_PREFIX}{}", self.agent), request)),
                     Err(problem) => (problem, true),
                 };
@@ -221,7 +259,7 @@ mod tests {
     use browser_protocol::MatchedItem;
 
     #[test]
-    fn the_handshake_lists_one_tool_and_keeps_the_agent_name_tame() {
+    fn the_handshake_lists_the_tools_and_keeps_the_agent_name_tame() {
         let mut server = Server { socket: Path::new("/nonexistent/nohack.sock"), agent: "unknown".into() };
         let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": { "protocolVersion": "2025-03-26", "clientInfo": { "name": "Claude\n<b>Code</b> — \u{202e}x" } } });
@@ -230,8 +268,11 @@ mod tests {
         assert_eq!(server.agent, "ClaudebCodeb  x");
         assert_eq!(server.handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })), None);
         let tools = server.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(tools["result"]["tools"][0]["name"], TOOL);
+        let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, [TOOL, PASSKEY_TOOL]);
+        for key in ["browser", "cdp_endpoint", "page", "item_id", "submit"] {
+            assert!(tools["result"]["tools"][0]["inputSchema"]["properties"][key].is_object(), "{key}");
+        }
         // アプリが動いていなければ、その旨を返す。
         let call = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": TOOL, "arguments": { "browser": "extension" } } });
         let result = &server.handle(&call).unwrap()["result"];
@@ -242,7 +283,7 @@ mod tests {
     #[test]
     fn arguments_become_requests() {
         assert_eq!(
-            request(&json!({ "browser": "cdp", "cdp_endpoint": "http://127.0.0.1:9222", "page": "ABC", "submit": false })),
+            request(TOOL, &json!({ "browser": "cdp", "cdp_endpoint": "http://127.0.0.1:9222", "page": "ABC", "submit": false })),
             Ok(Request::AgentFill {
                 via: AgentBrowser::Cdp { endpoint: "http://127.0.0.1:9222".into(), target: Some("ABC".into()) },
                 item: None,
@@ -250,11 +291,15 @@ mod tests {
             })
         );
         assert_eq!(
-            request(&json!({ "browser": "extension", "item_id": "7" })),
+            request(TOOL, &json!({ "browser": "extension", "item_id": "7" })),
             Ok(Request::AgentFill { via: AgentBrowser::Extension, item: Some("7".into()), submit: true })
         );
-        assert!(request(&json!({ "browser": "cdp" })).is_err());
-        assert!(request(&json!({})).is_err());
+        assert_eq!(
+            request(PASSKEY_TOOL, &json!({ "browser": "cdp", "cdp_endpoint": "http://127.0.0.1:9222" })),
+            Ok(Request::AgentPasskey { via: AgentBrowser::Cdp { endpoint: "http://127.0.0.1:9222".into(), target: None } })
+        );
+        assert!(request(TOOL, &json!({ "browser": "cdp" })).is_err());
+        assert!(request(PASSKEY_TOOL, &json!({})).is_err());
     }
 
     #[test]
@@ -263,9 +308,10 @@ mod tests {
             origin: "https://shop.example".into(),
             title: "Shop".into(),
             username: "me".into(),
+            step: "code".into(),
             outcome: "submitted".into(),
         });
-        assert!(!failed && text.contains("filled and submitted") && !text.contains("password"));
+        assert!(!failed && text.contains("filled and submitted") && text.contains("\"step\":\"code\""));
         let items = vec![MatchedItem { id: "2".into(), title: "Bank".into(), username: "a".into() }];
         let (text, _) = describe(&Response::AgentChoose { origin: "https://bank.example".into(), items });
         assert!(text.contains("choose_account") && text.contains("\"id\":\"2\""));

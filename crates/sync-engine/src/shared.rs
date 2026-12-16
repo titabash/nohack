@@ -17,7 +17,7 @@ use vault_core::{ItemInput, ItemSecret, ItemSummary};
 use zeroize::Zeroizing;
 
 use crate::{
-    expect, request_decryption_share, DeviceId, HardwareKeyProvider, Network, Node, RecordRef, Request, Response,
+    expect, request_decryption_share, DeviceId, HardwareKeyProvider, Network, Node, Purpose, RecordRef, Request, Response,
     SyncError, VaultContext, MAX_ROWS_PER_REQUEST,
 };
 
@@ -135,13 +135,27 @@ impl SharedVault {
         network: &mut impl Network,
         unwrap: Unwrap<'_>,
         id: &str,
+        purpose: Option<&Purpose>,
+    ) -> Result<ItemSecret, SyncError> {
+        self.reveal_from(ctx, network, unwrap, id, &ctx.peers, purpose)
+    }
+
+    /// `peers` のどれか 1 台の協力で開く。利用者の確認を求める端末だけに頼みたいときに使う。
+    pub fn reveal_from(
+        &self,
+        ctx: &VaultContext,
+        network: &mut impl Network,
+        unwrap: Unwrap<'_>,
+        id: &str,
+        peers: &[DeviceId],
+        purpose: Option<&Purpose>,
     ) -> Result<ItemSecret, SyncError> {
         self.index_secret()?;
         let row = self.live_row(id)?;
         let envelope = records::secret_envelope(&row).map_err(vault_error)?;
         let record = RecordRef { record_id: row.id.clone(), version: row.version, schema: SCHEMA_SECRET };
-        for peer in &ctx.peers {
-            let Ok(share) = request_decryption_share(network, peer, &record, &envelope) else { continue };
+        for peer in peers {
+            let Ok(share) = request_decryption_share(network, peer, &record, &envelope, purpose) else { continue };
             // 壊れたシェアを返す端末がいても、次の端末で続ける。
             let Ok(dek) = unwrap(&record, &envelope, share) else { continue };
             let dek = Zeroizing::new(dek);

@@ -18,7 +18,8 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 pub use iroh::EndpointAddr;
 use iroh::{Endpoint, PublicKey, SecretKey};
 use sync_engine::{
-    decode, encode, DeviceId, HardwareKeyProvider, Network, Node, OsRng, Refusal, Request, Response, SyncError,
+    decode, encode, DeviceId, GuardedDecrypt, HardwareKeyProvider, Network, Node, OsRng, Refusal, Request, Response,
+    SyncError,
 };
 
 /// プロトコルの識別子。互換性のない変更をしたら番号を上げる。
@@ -26,6 +27,16 @@ const ALPN: &[u8] = b"nohack/sync/1";
 /// 1 メッセージの上限。
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// 復号シェアの依頼の待ち時間。相手の端末で利用者が確認する時間を含む。
+const DECRYPT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// 復号シェアを出す前に、この端末の利用者に確認する手段。
+///
+/// 依頼は検証済みで届く。確認画面を出し、利用者が認めたら [`GuardedDecrypt::share`] で
+/// シェアを作って返す。通信のスレッドとは別のスレッドで呼ばれるので、待ってよい。
+pub trait DecryptGuard: Send + Sync + 'static {
+    fn decide(&self, pending: GuardedDecrypt) -> Result<Vec<u8>, Refusal>;
+}
 
 /// つなぎ方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,11 +66,33 @@ impl<T: HardwareKeyProvider + Send + 'static> Provider for T {}
 
 struct Handler<P: Provider> {
     node: Arc<Mutex<Node<P>>>,
+    guard: Option<Arc<dyn DecryptGuard>>,
+}
+
+fn respond<P: Provider>(
+    node: &Mutex<Node<P>>,
+    guard: Option<&Arc<dyn DecryptGuard>>,
+    from: &DeviceId,
+    request: Request,
+) -> Response {
+    let mut locked = node.lock().unwrap_or_else(|e| e.into_inner());
+    match (request, guard) {
+        (Request::Decrypt { record, envelope, purpose }, Some(guard)) if locked.is_guarded() => {
+            let pending = locked.prepare_decrypt(from, &record, &envelope, purpose, now());
+            // 利用者の確認を待つ間は、端末の状態を握らない。
+            drop(locked);
+            match pending.and_then(|pending| guard.decide(pending)) {
+                Ok(share) => Response::DecryptionShare(share),
+                Err(refusal) => Response::Refused(refusal),
+            }
+        }
+        (request, _) => locked.handle(from, request, now(), &mut OsRng),
+    }
 }
 
 impl<P: Provider> Clone for Handler<P> {
     fn clone(&self) -> Self {
-        Self { node: Arc::clone(&self.node) }
+        Self { node: Arc::clone(&self.node), guard: self.guard.clone() }
     }
 }
 
@@ -76,12 +109,10 @@ impl<P: Provider> ProtocolHandler for Handler<P> {
         while let Ok((mut send, mut recv)) = connection.accept_bi().await {
             let Ok(bytes) = recv.read_to_end(MAX_MESSAGE_BYTES).await else { break };
             let node = Arc::clone(&self.node);
-            // ハードウェア鍵の操作は待ちが出るので、通信のスレッドを塞がない。
+            let guard = self.guard.clone();
+            // ハードウェア鍵の操作と利用者の確認は待ちが出るので、通信のスレッドを塞がない。
             let response = tokio::task::spawn_blocking(move || match decode::<Request>(&bytes) {
-                Some(request) => {
-                    let mut node = node.lock().unwrap_or_else(|e| e.into_inner());
-                    node.handle(&from, request, now(), &mut OsRng)
-                }
+                Some(request) => respond(&node, guard.as_ref(), &from, request),
                 None => Response::Refused(Refusal::BadRequest),
             })
             .await
@@ -103,6 +134,16 @@ pub struct P2pNode<P: Provider> {
 impl<P: Provider> P2pNode<P> {
     /// 端末を通信につなぐ。`identity_seed` は `Node::with_identity` に渡したものと同じ値。
     pub async fn spawn(node: Node<P>, identity_seed: &[u8; 32], connectivity: Connectivity) -> Result<Self, TransportError> {
+        Self::spawn_guarded(node, identity_seed, connectivity, None).await
+    }
+
+    /// 復号シェアを出す前に利用者に確認する端末として、通信につなぐ。
+    pub async fn spawn_guarded(
+        node: Node<P>,
+        identity_seed: &[u8; 32],
+        connectivity: Connectivity,
+        guard: Option<Arc<dyn DecryptGuard>>,
+    ) -> Result<Self, TransportError> {
         let secret = SecretKey::from_bytes(identity_seed);
         if secret.public().as_bytes() != &node.device_id().0 {
             return Err(TransportError::IdentityMismatch);
@@ -113,7 +154,7 @@ impl<P: Provider> P2pNode<P> {
         };
         let endpoint = builder.secret_key(secret).bind().await.map_err(|e| TransportError::Bind(e.to_string()))?;
         let node = Arc::new(Mutex::new(node));
-        let router = Router::builder(endpoint).accept(ALPN, Handler { node: Arc::clone(&node) }).spawn();
+        let router = Router::builder(endpoint).accept(ALPN, Handler { node: Arc::clone(&node), guard }).spawn();
         Ok(Self { router, node })
     }
 
@@ -149,7 +190,8 @@ impl<P: Provider> P2pNode<P> {
     /// 秘密は含まない。改ざんされても、名簿の確認コードの読み合わせで気づける。
     pub fn pairing_code(&self) -> String {
         let node = self.node.lock().unwrap_or_else(|e| e.into_inner());
-        let code = PairingCode { transport_key: node.member(1).transport_key, addr: encode(&self.addr()) };
+        let me = node.member(1);
+        let code = PairingCode { transport_key: me.transport_key, addr: encode(&self.addr()), guarded: me.guarded };
         format!("{PAIRING_PREFIX}{}", hex::encode(encode(&code)))
     }
 
@@ -164,6 +206,8 @@ const PAIRING_PREFIX: &str = "nhp1-";
 struct PairingCode {
     transport_key: Vec<u8>,
     addr: Vec<u8>,
+    #[serde(default)]
+    guarded: bool,
 }
 
 /// ペアリングのコードから読み取った相手の情報。
@@ -172,6 +216,8 @@ pub struct PairingInfo {
     pub device: DeviceId,
     pub transport_key: Vec<u8>,
     pub addr: EndpointAddr,
+    /// 復号に応じる前に、その端末の利用者の確認を求める端末か（相手の申告）。
+    pub guarded: bool,
 }
 
 /// ペアリングのコードを読み取る。形式が違えば None。
@@ -179,7 +225,7 @@ pub fn parse_pairing_code(text: &str) -> Option<PairingInfo> {
     let bytes = hex::decode(text.trim().strip_prefix(PAIRING_PREFIX)?).ok()?;
     let code: PairingCode = decode(&bytes)?;
     let addr: EndpointAddr = decode(&code.addr)?;
-    Some(PairingInfo { device: DeviceId(*addr.id.as_bytes()), transport_key: code.transport_key, addr })
+    Some(PairingInfo { device: DeviceId(*addr.id.as_bytes()), transport_key: code.transport_key, addr, guarded: code.guarded })
 }
 
 /// 接続先を保存・送信用のバイト列にする。
@@ -218,9 +264,10 @@ impl Network for IrohNetwork {
         if PublicKey::from_bytes(&to.0).ok() != Some(addr.id) {
             return Err(unreachable());
         }
+        let limit = if matches!(request, Request::Decrypt { .. }) { DECRYPT_TIMEOUT } else { CALL_TIMEOUT };
         let bytes = self
             .runtime
-            .block_on(async { tokio::time::timeout(CALL_TIMEOUT, Self::exchange(&self.endpoint, addr, encode(&request))).await })
+            .block_on(async { tokio::time::timeout(limit, Self::exchange(&self.endpoint, addr, encode(&request))).await })
             .ok()
             .flatten()
             .ok_or_else(unreachable)?;
@@ -247,6 +294,86 @@ mod tests {
 
     fn record(id: &str) -> RecordRef {
         RecordRef { record_id: id.into(), version: 1, schema: 2 }
+    }
+
+    /// 確認画面の代わり。サイトが許したものなら、鍵断片を開いてシェアを返す。
+    struct Screen {
+        seen: Mutex<Vec<Option<sync_engine::Purpose>>>,
+    }
+
+    impl DecryptGuard for Screen {
+        fn decide(&self, pending: GuardedDecrypt) -> Result<Vec<u8>, Refusal> {
+            self.seen.lock().unwrap().push(pending.purpose.clone());
+            if pending.purpose.as_ref().is_some_and(|p| p.origin == "https://github.com") {
+                pending.share(&SecureEnclave::new().unwrap(), "test", &mut OsRng).map_err(|_| Refusal::Internal)
+            } else {
+                Err(Refusal::Denied)
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_computer_and_a_phone_decrypt_only_when_the_phone_user_confirms() {
+        let Some(computer) = device().await else { return };
+        // スマートフォン役: 確認を求める端末として作り、確認画面をつなぐ。
+        let seed = SecretKey::generate().to_bytes();
+        let mut node =
+            Node::with_identity(SecureEnclave::new().unwrap(), &seed, hardware_security::KeyProtection::DeviceOnly).unwrap();
+        node.guard(&mut OsRng).unwrap();
+        let screen = Arc::new(Screen { seen: Mutex::new(Vec::new()) });
+        let phone = P2pNode::spawn_guarded(node, &seed, Connectivity::DirectOnly, Some(screen.clone())).await.unwrap();
+        // ペアリングのコードで、確認を求める端末であることが伝わる
+        assert!(parse_pairing_code(&phone.pairing_code()).unwrap().guarded);
+        assert!(!parse_pairing_code(&computer.pairing_code()).unwrap().guarded);
+
+        let roster = Roster {
+            vault_id: "vault-2".into(),
+            key_epoch: 1,
+            threshold: 2,
+            members: vec![computer.node().lock().unwrap().member(1), phone.node().lock().unwrap().member(2)],
+        };
+        assert!(roster.members[1].guarded);
+        for d in [&computer, &phone] {
+            d.node().lock().unwrap().approve_roster(roster.clone()).unwrap();
+        }
+        let mut network = computer.network([phone.addr()]);
+        let (node_c, roster_for_dkg) = (computer.node(), roster.clone());
+        let mut network = tokio::task::spawn_blocking(move || {
+            run_dkg(&mut node_c.lock().unwrap(), &roster_for_dkg, &mut network, 0, &mut OsRng).unwrap();
+            network
+        })
+        .await
+        .unwrap();
+        let wide = Grant { records: [policy_engine::ALL_RECORDS.to_string()].into(), max_per_window: 10, window_secs: 60, max_distinct_records: 10, expires_at: u64::MAX };
+        phone.node().lock().unwrap().set_grant(&computer.device_id(), wide);
+
+        let envelope = computer.node().lock().unwrap().wrap(&record("github"), b"dek", &mut OsRng).unwrap();
+        let phone_id = phone.device_id();
+        let node_c = computer.node();
+        let purpose = |origin: &str| sync_engine::Purpose { kind: "agent_fill".into(), agent: "claude".into(), origin: origin.into() };
+        let (ok, other, none) = (purpose("https://github.com"), purpose("https://evil.example"), None);
+        tokio::task::spawn_blocking(move || {
+            // 利用者が認めた依頼だけ、シェアが返る
+            let share = request_decryption_share(&mut network, &phone_id, &record("github"), &envelope, Some(&ok)).unwrap();
+            assert_eq!(node_c.lock().unwrap().unwrap(&record("github"), &envelope, &[share], &mut OsRng).unwrap(), b"dek");
+            // 認めなかった依頼と、説明のない依頼には返らない
+            for p in [Some(&other), none] {
+                assert_eq!(
+                    request_decryption_share(&mut network, &phone_id, &record("github"), &envelope, p),
+                    Err(SyncError::Refused { peer: phone_id.to_hex(), refusal: Refusal::Denied })
+                );
+            }
+        })
+        .await
+        .unwrap();
+        // 確認画面には、依頼の説明がそのまま届いている
+        {
+            let seen = screen.seen.lock().unwrap();
+            assert_eq!(seen.len(), 3);
+            assert_eq!(seen[0].as_ref().map(|p| (p.agent.as_str(), p.origin.as_str())), Some(("claude", "https://github.com")));
+        }
+        computer.shutdown().await;
+        phone.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -300,13 +427,13 @@ mod tests {
             let github = me.wrap(&record("github"), b"dek-bytes", &mut OsRng).unwrap();
             let bank = me.wrap(&record("bank"), b"other", &mut OsRng).unwrap();
 
-            let share = request_decryption_share(&mut network, &b_id, &record("github"), &github).unwrap();
+            let share = request_decryption_share(&mut network, &b_id, &record("github"), &github, None).unwrap();
             assert_eq!(me.unwrap(&record("github"), &github, &[share], &mut OsRng).unwrap(), b"dek-bytes");
 
             let refused = |peer: &DeviceId, refusal| Err(SyncError::Refused { peer: peer.to_hex(), refusal });
-            assert_eq!(request_decryption_share(&mut network, &b_id, &record("bank"), &bank), refused(&b_id, Refusal::Denied));
+            assert_eq!(request_decryption_share(&mut network, &b_id, &record("bank"), &bank, None), refused(&b_id, Refusal::Denied));
             assert_eq!(
-                request_decryption_share(&mut network, &c_id, &record("github"), &github),
+                request_decryption_share(&mut network, &c_id, &record("github"), &github, None),
                 refused(&c_id, Refusal::Denied)
             );
         })
@@ -394,7 +521,7 @@ mod tests {
             assert_eq!(vault.pull(&ctx, &mut net_b, &a_id), Ok(1));
             assert_eq!(vault.list(&ctx).unwrap()[0].title, "github");
             let unwrap = |r: &RecordRef, e: &[u8], share: Vec<u8>| me.unwrap(r, e, &[share], &mut OsRng);
-            assert_eq!(vault.reveal(&ctx, &mut net_b, &unwrap, &id).unwrap().password, "hunter2");
+            assert_eq!(vault.reveal(&ctx, &mut net_b, &unwrap, &id, None).unwrap().password, "hunter2");
         })
         .await
         .unwrap();

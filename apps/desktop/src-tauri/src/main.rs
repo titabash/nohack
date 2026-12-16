@@ -191,6 +191,9 @@ struct ItemForm {
     /// 空なら既存のパスワードを保つ（編集時）。
     password: String,
     notes: String,
+    /// 確認コード（TOTP）の設定。空なら既存のものを保つ（編集時）。
+    #[serde(default)]
+    totp: String,
 }
 
 fn with_vault<T>(state: &AppState, f: impl FnOnce(&mut DeviceVault) -> Result<T, VaultError>) -> Result<T, String> {
@@ -256,15 +259,24 @@ fn status(state: State<'_, AppState>) -> Status {
 }
 
 /// 分散モードを始める（端末の鍵を作り、通信を開始する）。
-#[tauri::command(async)]
-fn shared_start(state: State<'_, AppState>) -> Result<(), String> {
+///
+/// `unattended` なら、この端末を「前に人がいない状態で動かす端末」にする。端末の鍵を本人確認なしで
+/// 使えるように作るので、一覧はいつでも開ける。秘密を開くには他の端末の協力が要るまま。
+#[tauri::command(async, rename_all = "snake_case")]
+fn shared_start(state: State<'_, AppState>, unattended: Option<bool>) -> Result<(), String> {
     drop(state.lock());
     if DeviceVault::exists(&state.vault_path) {
         return Err("この Mac には既に単独の Vault があります。分散モードへの移行はまだできません。".into());
     }
     let mut slot = state.shared.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
-        *slot = Some(Arc::new(shared::SharedMode::start(&state.shared_path(), state.protection, state.connectivity)?));
+        let unattended = unattended.unwrap_or(false);
+        let protection = if unattended { KeyProtection::DeviceOnly } else { state.protection };
+        let mode = shared::SharedMode::start(&state.shared_path(), protection, state.connectivity)?;
+        if unattended {
+            mode.mark_unattended()?;
+        }
+        *slot = Some(Arc::new(mode));
     }
     Ok(())
 }
@@ -830,10 +842,17 @@ fn save_item(state: State<'_, AppState>, id: Option<String>, form: ItemForm) -> 
             url: form.url.trim().to_owned(),
             password: form.password.clone(),
             notes: form.notes.clone(),
-            totp: String::new(),
+            totp: form.totp.trim().to_owned(),
         };
-        if let (Some(id), true) = (&id, input.password.is_empty()) {
-            input.password = shared.reveal(id)?.0;
+        // 空の欄は既存の値を保つ。既存の値を読むには、他の端末の協力が要る。
+        if let (Some(id), true) = (&id, input.password.is_empty() || input.totp.is_empty()) {
+            let opened = shared.open(id, None, false)?;
+            if input.password.is_empty() {
+                input.password = opened.password.to_string();
+            }
+            if input.totp.is_empty() {
+                input.totp = opened.totp.to_string();
+            }
         }
         return shared.save_item(id.as_deref(), &input);
     }
@@ -844,12 +863,14 @@ fn save_item(state: State<'_, AppState>, id: Option<String>, form: ItemForm) -> 
             url: form.url.trim().to_owned(),
             password: form.password.clone(),
             notes: form.notes.clone(),
-            totp: String::new(),
+            totp: form.totp.trim().to_owned(),
         };
         match &id {
             Some(id) => {
-                // デスクトップの画面にはまだ 2FA の欄が無い。スマホで入れた秘密鍵を消さない。
-                input.totp = v.reveal(id)?.totp.clone();
+                // 空の欄は既存の値を保つ（画面にはまだ 2FA の欄が無い。スマホで入れた秘密鍵を消さない）。
+                if input.totp.is_empty() {
+                    input.totp = v.reveal(id)?.totp.clone();
+                }
                 if input.password.is_empty() {
                     input.password = v.reveal(id)?.password.clone();
                 }
@@ -946,22 +967,33 @@ fn generate_password(length: usize) -> String {
     out
 }
 
-/// ブラウザ拡張からのパスキーの作成・ログイン。判断は `passkey_bridge`、確認は利用者。
-fn handle_passkey(
-    app: &tauri::AppHandle,
+/// ブラウザ拡張からのパスキーの作成・ログイン。
+fn handle_passkey<R: Runtime>(
+    app: &tauri::AppHandle<R>,
     state: &AppState,
     allowed: &[String],
     envelope: &browser_protocol::Envelope,
 ) -> browser_protocol::Response {
-    use browser_protocol::{ErrorCode, Response};
     if !allowed.contains(&envelope.caller) {
-        return Response::error(ErrorCode::NotAllowed);
+        return browser_protocol::Response::error(browser_protocol::ErrorCode::NotAllowed);
     }
+    passkey_request(app, state, &envelope.request, None)
+}
+
+/// パスキーの作成・ログイン 1 件。判断は `passkey_bridge`、確認は利用者。
+/// `agent` は、AI エージェントの依頼のときの、エージェントが名乗った名前。
+fn passkey_request<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    request: &browser_protocol::Request,
+    agent: Option<&str>,
+) -> browser_protocol::Response {
+    use browser_protocol::{ErrorCode, Response};
     // 分散モードの Vault はパスキーを保てないので、ブラウザ標準の動作に任せる。
     if state.shared().is_some() {
         return Response::error(ErrorCode::Unavailable);
     }
-    let parsed = match passkey_bridge::parse(&envelope.request) {
+    let parsed = match passkey_bridge::parse(request) {
         Ok(p) => p,
         Err(code) => return Response::error(code),
     };
@@ -983,10 +1015,19 @@ fn handle_passkey(
     let notify_app = app.clone();
     let ok = match state.device_guard() {
         // 端末が登録されていれば、画面の確認では許可しない。端末の署名だけが許可になる。
-        Some(link) => link.approve(link::use_operation(kind, &parsed.origin, None, &described.title, &described.username)),
-        None => state.approvals.request_kind(kind, &parsed.origin, &described.title, &described.username, APPROVAL_TIMEOUT, move || {
-            show_main(&notify_app)
+        Some(link) => link.approve(match agent {
+            Some(agent) => link::agent_operation(kind, agent, &parsed.origin, None, &described.title, &described.username),
+            None => link::use_operation(kind, &parsed.origin, None, &described.title, &described.username),
         }),
+        None => state.approvals.request_from(
+            kind,
+            agent.unwrap_or(""),
+            &parsed.origin,
+            &described.title,
+            &described.username,
+            APPROVAL_TIMEOUT,
+            move || show_main(&notify_app),
+        ),
     };
     if !ok {
         return Response::error(ErrorCode::Denied);
@@ -998,7 +1039,7 @@ fn handle_passkey(
     }
 }
 
-fn show_main(app: &AppHandle) {
+fn show_main<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.set_focus();
@@ -1157,6 +1198,7 @@ fn main() {
                         lock_now(&state);
                     }
                     if let Some(shared) = state.shared() {
+                        shared.ensure_open();
                         shared.persist_if_changed();
                         if tick % 5 == 0 {
                             shared.sync_once();
@@ -1170,10 +1212,11 @@ fn main() {
             let allowed = vec![browser_protocol::extension_origin(browser_protocol::DEV_EXTENSION_ID)];
             let socket = app.state::<AppState>().vault_path.with_file_name("bridge.sock");
             let gateway = agent_gateway::Gateway::new(allowed.clone());
+            let agent_host: Arc<dyn agent_gateway::Host> = Arc::new(agent::AppHost::new(handle.clone()));
             let listening = bridge::listen(&socket, move |envelope| {
                 let state = handle.state::<AppState>();
                 // AI エージェントの依頼と、拡張がその作業を受け取るやり取り。
-                if let Some(response) = gateway.handle(&agent::AppHost { app: &handle, state: &state }, &envelope) {
+                if let Some(response) = gateway.handle(&agent_host, &envelope) {
                     return response;
                 }
                 if matches!(envelope.request, browser_protocol::Request::PasskeyCreate { .. } | browser_protocol::Request::PasskeyGet { .. }) {
@@ -1506,6 +1549,94 @@ mod tests {
         // 鍵の作成後は取りやめられない。単独の Vault への復旧操作も受け付けない。
         assert!(call::<()>(&b, "shared_cancel", json!({})).is_err());
         assert!(call::<Value>(&b, "recover", json!({ "shares": [shares[0], shares[1]] })).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// スマートフォン役の確認画面。`allow` のときだけ、鍵断片を開いてシェアを返す。
+    struct PhoneScreen {
+        allow: std::sync::atomic::AtomicBool,
+        seen: Mutex<Vec<Option<sync_engine::Purpose>>>,
+    }
+
+    impl p2p_transport::DecryptGuard for PhoneScreen {
+        fn decide(&self, pending: sync_engine::GuardedDecrypt) -> Result<Vec<u8>, sync_engine::Refusal> {
+            self.seen.lock().unwrap().push(pending.purpose.clone());
+            if !self.allow.load(Ordering::SeqCst) {
+                return Err(sync_engine::Refusal::Denied);
+            }
+            pending.share(&SecureEnclave::new().unwrap(), "test", &mut OsRng).map_err(|_| sync_engine::Refusal::Internal)
+        }
+    }
+
+    #[test]
+    fn an_unattended_computer_logs_an_agent_in_only_when_the_phone_confirms() {
+        use agent_gateway::{Host, VaultState};
+        if SecureEnclave::new().is_err() {
+            eprintln!("Secure Enclave is not available here; skipping");
+            return;
+        }
+        let root = std::path::PathBuf::from(format!("/tmp/nh-unattended-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (app, w) = device(&root.join("computer"));
+        let status = |w: &WebviewWindow<MockRuntime>| call::<Value>(w, "status", json!({})).unwrap();
+
+        // スマートフォン役: 確認を求める端末。
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let mut node = sync_engine::Node::new(SecureEnclave::new().unwrap(), KeyProtection::DeviceOnly, &mut OsRng).unwrap();
+        node.guard(&mut OsRng).unwrap();
+        let seed = *node.identity_seed();
+        let screen = Arc::new(PhoneScreen { allow: true.into(), seen: Mutex::new(Vec::new()) });
+        let phone = rt
+            .block_on(p2p_transport::P2pNode::spawn_guarded(node, &seed, p2p_transport::Connectivity::DirectOnly, Some(screen.clone())))
+            .unwrap();
+
+        // パソコンを「前に人がいない端末」として始め、スマートフォンと 2 台で鍵を作る
+        call::<()>(&w, "shared_start", json!({ "unattended": true })).unwrap();
+        let _: String = call(&w, "shared_propose", json!({ "codes": [phone.pairing_code()] })).unwrap();
+        let computer = phone.node().lock().unwrap().proposal().unwrap().from;
+        phone.node().lock().unwrap().accept_proposal().unwrap();
+        let _: Value = call(&w, "shared_create", json!({})).unwrap();
+        assert_eq!(status(&w)["mode"], "shared");
+        let wide = policy_engine::Grant {
+            records: [policy_engine::ALL_RECORDS.to_string()].into(),
+            max_per_window: 20,
+            window_secs: 60,
+            max_distinct_records: 50,
+            expires_at: u64::MAX,
+        };
+        phone.node().lock().unwrap().set_grant(&computer, wide);
+
+        let form = json!({ "title": "GitHub", "username": "octo", "url": "https://github.com", "password": "hunter2", "notes": "", "totp": "JBSWY3DPEHPK3PXP" });
+        call::<()>(&w, "save_item", json!({ "id": null, "form": form })).unwrap();
+
+        // 施錠しても、無人の端末は一覧を開き直せる（本人確認は出ない）。秘密は開けないまま。
+        call::<()>(&w, "lock", json!({})).unwrap();
+        let host = agent::AppHost::new(app.handle().clone());
+        assert!(matches!(host.state(), VaultState::Unlocked));
+        let item = host.items().unwrap().remove(0);
+        assert!(item.has_totp);
+
+        // スマートフォンで断ると、何も渡らない
+        screen.allow.store(false, Ordering::SeqCst);
+        assert!(!host.approve("claude", "https://github.com", &item));
+        assert_eq!(host.password(&item), None);
+
+        // 認めると、そのログインの分だけ渡る（パスワードと確認コードを 1 回ずつ）
+        screen.allow.store(true, Ordering::SeqCst);
+        assert!(host.approve("claude", "https://github.com", &item));
+        assert_eq!(host.password(&item).as_deref(), Some("hunter2"));
+        assert_eq!(host.password(&item), None);
+        let code = host.code(&item).unwrap();
+        assert!(code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(host.code(&item), None);
+
+        // スマートフォンの確認画面には、どの AI がどのサイトで使うかが届いている
+        let seen = screen.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let purpose = seen[1].as_ref().unwrap();
+        assert_eq!((purpose.kind.as_str(), purpose.agent.as_str(), purpose.origin.as_str()), ("agent_fill", "claude", "https://github.com"));
+        drop(seen);
+        rt.block_on(phone.shutdown());
         let _ = std::fs::remove_dir_all(&root);
     }
 

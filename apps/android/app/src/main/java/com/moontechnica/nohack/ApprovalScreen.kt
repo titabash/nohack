@@ -50,7 +50,7 @@ import uniffi.mobile_core.PendingApproval
 
 /** 承認の画面。Vault を解錠していなくても使える。 */
 @Composable
-fun ApprovalScreen(approval: ApprovalModel) {
+fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
     val p = LocalPalette.current
     var scanning by remember { mutableStateOf(false) }
     var confirmUnpair by remember { mutableStateOf(false) }
@@ -109,6 +109,7 @@ fun ApprovalScreen(approval: ApprovalModel) {
                 }
             }
             approval.message?.let { Text(it, Modifier.fillMaxWidth(), color = p.muted, style = Type.foot, textAlign = TextAlign.Center) }
+            SharedSections(shared)
         }
     }
 
@@ -174,7 +175,8 @@ private fun Request(approval: ApprovalModel, item: PendingApproval) {
 @Composable
 fun ApprovalButton(approval: ApprovalModel) {
     val p = LocalPalette.current
-    val waiting = approval.pending.isNotEmpty()
+    val count = approval.pending.size + approval.extraWaiting
+    val waiting = count > 0
     Box {
         BarButton(if (waiting) Icons.Filled.GppMaybe else Icons.Outlined.VerifiedUser, "パソコンの承認", if (waiting) p.warn else p.accent) { approval.sheet = true }
         if (waiting) {
@@ -182,7 +184,7 @@ fun ApprovalButton(approval: ApprovalModel) {
                 Modifier.align(Alignment.TopEnd).offset(x = (-2).dp, y = 2.dp).sizeIn(minWidth = 17.dp, minHeight = 17.dp).clip(CircleShape).background(p.danger),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("${approval.pending.size}", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                Text("$count", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
             }
         }
     }

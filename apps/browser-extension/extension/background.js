@@ -106,7 +106,7 @@ async function passkey(message, sender) {
 // エージェント（AI）の依頼による入力。
 // デスクトップアプリが「作業」を出すのを待ち、前面のタブの場所を答えたり、タブに入力したりする。
 // どの項目を使うか、許可するかはアプリが決める。ここは、ブラウザの報告を伝えて、言われたタブに入れるだけ。
-// パスワードを受け取るのは、アプリで利用者が許可したあとの 1 件だけ。ページへ渡したら手放す。
+// パスワードや確認コードを受け取るのは、アプリで利用者が許可したあとだけ。ページへ渡したら手放す。
 async function ask(tabId, message) {
   try {
     return await chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
@@ -115,16 +115,18 @@ async function ask(tabId, message) {
   }
 }
 
-// 対象のタブを決める。前面のタブにログイン欄があればそれ。なければ、ログイン欄のあるタブが 1 つだけのときに限ってそれ。
+// 対象のタブを決める。前面のタブに入力できる欄があればそれ。なければ、欄のあるタブが 1 つだけのときに限ってそれ。
+// outcome は、そのページが求めているもの: "username" | "password" | "code" | "no_field"。
+const STEPS = ["username", "password", "code"];
 async function locate() {
   const [front] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   const here = front ? await ask(front.id, { type: "nohack_locate" }) : null;
-  if (here?.hasField) return { origin: here.origin, tab: front.id };
+  if (STEPS.includes(here?.step)) return { origin: here.origin, tab: front.id, outcome: here.step };
   const found = [];
   for (const tab of await chrome.tabs.query({})) {
     if (tab.id === front?.id) continue;
     const there = await ask(tab.id, { type: "nohack_locate" });
-    if (there?.hasField) found.push({ origin: there.origin, tab: tab.id });
+    if (STEPS.includes(there?.step)) found.push({ origin: there.origin, tab: tab.id, outcome: there.step });
   }
   if (found.length === 1) return found[0];
   return here ? { origin: here.origin, tab: front.id, outcome: "no_field" } : {};
@@ -137,8 +139,9 @@ async function agentJob(job) {
     const outcome = await ask(job.tab, {
       type: "nohack_fill",
       origin: job.origin,
-      username: job.username ?? "",
-      password: job.password ?? "",
+      username: job.username,
+      password: job.password,
+      code: job.code,
       submit: job.submit === true,
     });
     return { ...result, outcome: typeof outcome === "string" ? outcome : "navigated" };

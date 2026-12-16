@@ -28,9 +28,11 @@ use zeroize::Zeroizing;
 #[cfg(target_os = "android")]
 mod android_keys;
 mod approval;
+mod shared;
 #[cfg(target_os = "android")]
 pub use android_keys::*;
 pub use approval::*;
+pub use shared::*;
 
 uniffi::setup_scaffolding!();
 

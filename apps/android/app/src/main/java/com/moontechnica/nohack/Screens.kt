@@ -47,19 +47,23 @@ import androidx.compose.ui.unit.dp
 import uniffi.mobile_core.RecoveryInfo
 
 @Composable
-fun Root(model: AppModel, approval: ApprovalModel) {
+fun Root(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
     val p = LocalPalette.current
     Box(Modifier.fillMaxSize().background(p.bg)) {
         when (val screen = model.screen) {
             Screen.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = p.muted) }
-            Screen.Setup -> SetupScreen(model)
+            Screen.Setup -> Box(Modifier.fillMaxSize()) {
+                SetupScreen(model)
+                // Vault をまだ作っていなくても、承認する端末としては使える。
+                Box(Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(8.dp)) { ApprovalButton(approval) }
+            }
             is Screen.Shares -> SharesScreen(model, screen.info)
             Screen.Locked -> LockedScreen(model, approval)
             Screen.Recover -> RecoverScreen(model)
             Screen.List -> ListScreen(model, approval)
         }
         // パソコンの承認。Vault を解錠していなくても使える。
-        if (approval.sheet) ApprovalScreen(approval)
+        if (approval.sheet) ApprovalScreen(approval, shared)
 
         Column(
             Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -72,6 +76,11 @@ fun Root(model: AppModel, approval: ApprovalModel) {
     // 承認の依頼が届いたら、自動で承認の画面を開く。
     LaunchedEffect(approval.pending.size) {
         if (approval.pending.isNotEmpty()) approval.sheet = true
+    }
+    // 鍵を分けて持つ側の依頼と、構成の提案も同じ画面で扱う。
+    LaunchedEffect(shared.requests.size, shared.stage is SharedStage.Proposal) {
+        approval.extraWaiting = shared.requests.size
+        if (shared.requests.isNotEmpty() || shared.stage is SharedStage.Proposal) approval.sheet = true
     }
 }
 

@@ -18,3 +18,4 @@ hardware-security.workspace = true
 policy-engine.workspace = true
 storage.workspace = true
 vault-core.workspace = true
+rand_core.workspace = true

@@ -166,19 +166,25 @@ pub fn use_operation(op: &str, origin: &str, item_id: Option<&str>, title: &str,
     }
 }
 
-/// AI エージェントの依頼による入力。端末の画面に、エージェントの依頼であることが出る。
-pub fn agent_operation(agent: &str, origin: &str, item_id: &str, title: &str, username: &str) -> Operation {
+/// AI エージェントの依頼による操作。端末の画面に、エージェントの依頼であることが出る。
+/// `op` は "agent_fill"（ログイン情報の入力）| "passkey_create" | "passkey_get"。
+pub fn agent_operation(op: &str, agent: &str, origin: &str, item_id: Option<&str>, title: &str, username: &str) -> Operation {
+    let what = match op {
+        "passkey_create" => "のパスキーを作成",
+        "passkey_get" => "のパスキーでログイン",
+        _ => "でログイン（ユーザー名・パスワード・確認コードを入力）",
+    };
     Operation {
         kind: "use".into(),
-        op: "agent_fill".into(),
+        op: op.into(),
         agent_id: Some(agent.to_owned()),
-        item_id: Some(item_id.to_owned()),
+        item_id: item_id.map(str::to_owned),
         origin: Some(origin.to_owned()),
         method: None,
         path: None,
         body_hash: None,
         params: None,
-        summary: format!("AI エージェント（{agent}）の依頼: {origin} に {title}（{username}）を入力"),
+        summary: format!("AI エージェント（{agent}）の依頼: {origin} に {title}（{username}）{what}"),
     }
 }
 

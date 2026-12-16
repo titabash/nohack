@@ -4,39 +4,84 @@
 //! Vault の中身を見せる・利用者に許可を求める・記録を残す、の 3 つを受け持つ。
 
 use std::io::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_gateway::{Host, Item, Record, VaultState};
-use tauri::AppHandle;
+use browser_protocol::{Request, Response};
+use tauri::{AppHandle, Manager, Runtime};
 
 use crate::bridge::ItemSource;
-use crate::{link, show_main, AppState, DeviceVault, APPROVAL_TIMEOUT};
+use crate::{link, passkey_request, show_main, AppState, DeviceVault, APPROVAL_TIMEOUT};
 
 /// 記録の置き場（データ置き場の中）。1 行に 1 件。認証情報は入らない。
 const LOG_NAME: &str = "agent-log.jsonl";
 
-pub struct AppHost<'a> {
-    pub app: &'a AppHandle,
-    pub state: &'a AppState,
+/// 利用者が端末で認めて開いた秘密を、そのログインの続きのために預かる時間。窓口の許可の長さと同じ。
+const HOLD: Duration = Duration::from_secs(180);
+
+/// 利用者の確認を求める端末（スマートフォン）が認めて開いた、項目 1 つ分の秘密。
+struct Held {
+    item_id: String,
+    opened: crate::shared::Opened,
+    at: Instant,
 }
 
-impl AppHost<'_> {
+pub struct AppHost<R: Runtime> {
+    app: AppHandle<R>,
+    /// 分散 Vault で、端末の確認を通して開いた秘密。パスワードと確認コードを 1 回ずつ渡したら消える。
+    held: Mutex<Option<Held>>,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+impl<R: Runtime> AppHost<R> {
+    pub fn new(app: AppHandle<R>) -> Self {
+        Self { app, held: Mutex::new(None) }
+    }
+
+    /// 利用者の確認を求める端末がいる分散 Vault。この構成では、その端末での確認が許可になる
+    /// （この端末の画面には聞かない。前に人がいなくても使えるようにするため）。
+    fn confirming(&self) -> Option<Arc<crate::shared::SharedMode>> {
+        self.app.state::<AppState>().shared_ready().filter(|s| s.has_confirming_device())
+    }
+
+    /// 預かっている秘密から、`pick` が選んだ値を 1 回だけ取り出す。
+    fn take_held(&self, item: &Item, pick: impl FnOnce(&mut crate::shared::Opened) -> String) -> Option<String> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.as_ref().is_some_and(|h| h.item_id != item.id || h.at.elapsed() > HOLD) {
+            *held = None;
+        }
+        let value = pick(&mut held.as_mut()?.opened);
+        if held.as_ref().is_some_and(|h| h.opened.password.is_empty() && h.opened.totp.is_empty()) {
+            *held = None;
+        }
+        (!value.is_empty()).then_some(value)
+    }
+
     /// 項目の出どころ（単独の Vault か分散 Vault）を選んで処理する。`touch` は、利用者の操作として数えるか。
     fn with_source<T>(&self, touch: bool, f: impl FnOnce(Option<&dyn ItemSource>, bool) -> T) -> T {
-        if let Some(shared) = self.state.shared_ready() {
+        let state = self.app.state::<AppState>();
+        if let Some(shared) = state.shared_ready() {
             if touch {
-                drop(self.state.lock());
+                drop(state.lock());
             }
             return f(Some(shared.as_ref()), true);
         }
-        let inner = if touch { self.state.lock() } else { self.state.inner.lock().unwrap_or_else(|e| e.into_inner()) };
-        let exists = inner.vault.is_some() || DeviceVault::exists(&self.state.vault_path);
+        let inner = if touch { state.lock() } else { state.inner.lock().unwrap_or_else(|e| e.into_inner()) };
+        let exists = inner.vault.is_some() || DeviceVault::exists(&state.vault_path);
         f(inner.vault.as_ref().map(|v| v as &dyn ItemSource), exists)
     }
 }
 
-impl Host for AppHost<'_> {
+impl<R: Runtime> Host for AppHost<R> {
     fn state(&self) -> VaultState {
+        // 無人で動かす端末は、一覧を開いておく。秘密は、他の端末が認めない限り開けない。
+        if let Some(shared) = self.app.state::<AppState>().shared_ready() {
+            shared.ensure_open();
+        }
         self.with_source(false, |source, exists| match source.filter(|s| s.is_unlocked()) {
             Some(_) => VaultState::Unlocked,
             None if exists => VaultState::Locked,
@@ -47,17 +92,27 @@ impl Host for AppHost<'_> {
     fn items(&self) -> Option<Vec<Item>> {
         self.with_source(false, |source, _| {
             let items = source.filter(|s| s.is_unlocked())?.list()?;
-            Some(items.into_iter().map(|i| Item { id: i.id, title: i.title, username: i.username, url: i.url }).collect())
+            Some(items.into_iter().map(|i| Item { id: i.id, title: i.title, username: i.username, url: i.url, has_totp: i.has_totp }).collect())
         })
     }
 
     fn approve(&self, agent: &str, origin: &str, item: &Item) -> bool {
-        match self.state.device_guard() {
+        if let Some(shared) = self.confirming() {
+            // 端末に、どの AI がどのサイトで使うかを伝えて頼む。端末の利用者が本人確認を通したときだけ開く。
+            let purpose = sync_engine::Purpose { kind: "agent_fill".into(), agent: agent.into(), origin: origin.into() };
+            let opened = shared.open(&item.id, Some(&purpose), true).ok();
+            let approved = opened.is_some();
+            *self.held.lock().unwrap_or_else(|e| e.into_inner()) =
+                opened.map(|opened| Held { item_id: item.id.clone(), opened, at: Instant::now() });
+            return approved;
+        }
+        let state = self.app.state::<AppState>();
+        match state.device_guard() {
             // 端末が登録されていれば、画面の確認では許可しない。端末の署名だけが許可になる。
-            Some(link) => link.approve(link::agent_operation(agent, origin, &item.id, &item.title, &item.username)),
+            Some(link) => link.approve(link::agent_operation("agent_fill", agent, origin, Some(&item.id), &item.title, &item.username)),
             None => {
                 let app = self.app.clone();
-                self.state.approvals.request_from("agent_fill", agent, origin, &item.title, &item.username, APPROVAL_TIMEOUT, move || {
+                state.approvals.request_from("agent_fill", agent, origin, &item.title, &item.username, APPROVAL_TIMEOUT, move || {
                     show_main(&app)
                 })
             }
@@ -65,6 +120,9 @@ impl Host for AppHost<'_> {
     }
 
     fn password(&self, item: &Item) -> Option<String> {
+        if self.confirming().is_some() {
+            return self.take_held(item, |o| std::mem::take(&mut *o.password));
+        }
         // 許可を待つ間に状態が変わっているかもしれない。施錠された、項目が消えた、内容が変わった場合は渡さない。
         self.with_source(true, |source, _| {
             let source = source.filter(|s| s.is_unlocked())?;
@@ -74,11 +132,36 @@ impl Host for AppHost<'_> {
         })
     }
 
+    fn code(&self, item: &Item) -> Option<String> {
+        let setup = if self.confirming().is_some() {
+            self.take_held(item, |o| std::mem::take(&mut *o.totp))?
+        } else {
+            self.with_source(true, |source, _| {
+                let source = source.filter(|s| s.is_unlocked())?;
+                let now = source.list()?.into_iter().find(|i| i.id == item.id)?;
+                let unchanged = (&now.title, &now.username, &now.url) == (&item.title, &item.username, &item.url);
+                unchanged.then(|| source.totp(&item.id)).flatten()
+            })?
+        };
+        let totp = totp::Totp::parse(&setup).ok()?;
+        let code = totp.at(now());
+        // 切り替わる直前のコードは、届く前に無効になる。次のコードを待つ。
+        if code.seconds_left <= 3 {
+            std::thread::sleep(std::time::Duration::from_secs(code.seconds_left));
+            return Some(totp.at(now()).code);
+        }
+        Some(code.code)
+    }
+
+    fn passkey(&self, agent: &str, request: &Request) -> Response {
+        passkey_request(&self.app, &self.app.state::<AppState>(), request, Some(agent))
+    }
+
     fn record(&self, record: &Record) {
-        let Some(dir) = self.state.vault_path.parent() else { return };
+        let state = self.app.state::<AppState>();
+        let Some(dir) = state.vault_path.parent() else { return };
         let Ok(mut value) = serde_json::to_value(record) else { return };
-        let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        value["at"] = at.into();
+        value["at"] = now().into();
         // 記録に失敗しても、入力そのものは止めない。
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(LOG_NAME)) {
             let _ = writeln!(file, "{value}");

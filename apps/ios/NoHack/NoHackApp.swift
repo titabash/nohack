@@ -4,6 +4,7 @@ import SwiftUI
 struct NoHackApp: App {
     @StateObject private var model = AppModel()
     @StateObject private var approval = ApprovalModel()
+    @StateObject private var shared = SharedModel()
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -20,7 +21,8 @@ struct NoHackApp: App {
             RootView()
                 .environmentObject(model)
                 .environmentObject(approval)
-                .task { approval.start() }
+                .environmentObject(shared)
+                .task { approval.start(); shared.start() }
                 #if DEBUG
                 .task {
                     let args = CommandLine.arguments
@@ -28,13 +30,26 @@ struct NoHackApp: App {
                        let code = try? String(contentsOfFile: args[i + 1], encoding: .utf8) {
                         approval.pair(code: code)
                     }
+                    // 検証用: この端末のコードを、データ置き場のファイルに書き出す（シミュレーターの画面から写せないため）。
+                    if args.contains("-nohack-shared-code") {
+                        let file = VaultLocation.dataDirectory().appendingPathComponent("shared-code.txt")
+                        try? FileManager.default.removeItem(at: file)
+                        for attempt in 0..<60 {
+                            if case .code(let code) = shared.stage, !code.isEmpty {
+                                try? code.write(to: file, atomically: true, encoding: .utf8)
+                                break
+                            }
+                            if attempt % 8 == 0, shared.stage == .off { shared.begin() }
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                        }
+                    }
                 }
                 #endif
                 .onChange(of: scenePhase) { phase in
                     // バックグラウンドに回ったら、すぐ施錠する。戻ってきたら解錠を求める。
                     switch phase {
-                    case .background: model.lockNow(); approval.stop()
-                    case .active: model.becameActive(); approval.start()
+                    case .background: model.lockNow(); approval.stop(); shared.stop()
+                    case .active: model.becameActive(); approval.start(); shared.start()
                     default: break
                     }
                 }

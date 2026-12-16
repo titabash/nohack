@@ -4,14 +4,18 @@
 //! - ページの場所は、ブラウザが報告するフレームの URL から取る。ページの中のスクリプトには聞かない。
 //! - 欄を探すスクリプトは、ページのスクリプトから切り離した世界（isolated world）で動かす。
 //!   ページが組み込みの関数を書き換えていても、影響を受けない。
-//! - パスワードは `Input.insertText`（キー入力の代わり）でだけ渡す。スクリプトの文面には入れない。
+//! - パスワードと確認コードは `Input.insertText`（キー入力の代わり）でだけ渡す。スクリプトの文面には入れない。
 //!   文面は、同じブラウザにつないでいる他の接続から見えることがあるため。
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use browser_protocol::{web_origin, AgentPage, ErrorCode};
+use browser_protocol::{web_origin, AgentPage, ErrorCode, Request, Response};
+
+use crate::Step;
 use serde_json::{json, Value};
 use tungstenite::{Message, WebSocket};
 
@@ -83,49 +87,39 @@ fn pages(host: &str, port: u16) -> Option<Vec<AgentPage>> {
     )
 }
 
-/// ページの上から順に: ユーザー名を入れ、パスワードの欄にカーソルを置く。パスワードには触れない。
-/// `__USERNAME__` は JSON の文字列に置き換える。
-const PREPARE: &str = r#"(() => {
-  const visible = (el) => {
-    const rect = el.getBoundingClientRect();
-    const style = getComputedStyle(el);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && !el.disabled && !el.readOnly;
-  };
-  const set = (el, value) => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, value);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-  };
-  const username = __USERNAME__;
-  const passwordField = [...document.querySelectorAll('input[type="password"]')].find(visible);
-  const candidates = [...(passwordField?.form ?? document).querySelectorAll("input")].filter(
-    (el) => ["text", "email", "tel", ""].includes(el.getAttribute("type") ?? "") && visible(el),
-  );
-  const usernameField = passwordField
-    ? candidates.filter((el) => el.compareDocumentPosition(passwordField) & Node.DOCUMENT_POSITION_FOLLOWING).pop()
-    : candidates.find((el) => /user|email|login|id/i.test(`${el.autocomplete} ${el.name} ${el.id}`));
-  if (usernameField && username) set(usernameField, username);
-  if (!passwordField) return usernameField ? "username_only" : "no_field";
-  passwordField.focus();
-  passwordField.select();
-  return document.activeElement === passwordField ? "ready" : "no_field";
+/// 欄を見分けて入力する部品。拡張と同じファイルを使う（`nohackPage` を定義する）。
+const PAGE_JS: &str = include_str!("../../../apps/browser-extension/extension/agent_page.js");
+/// ページの世界で `navigator.credentials` の呼び出しを受ける部分。拡張と同じファイル。
+const PASSKEY_MAIN_JS: &str = include_str!("../../../apps/browser-extension/extension/passkey_main.js");
+/// パスキーの依頼を、ページの世界からアプリへ渡す中継。隔離された世界で動く。拡張の中継スクリプトと同じ役。
+const PASSKEY_RELAY_JS: &str = r#"(() => {
+  if (window.top !== window || globalThis.__nohackRelay) return;
+  globalThis.__nohackRelay = true;
+  window.addEventListener("message", (event) => {
+    const data = event.data;
+    if (event.source !== window || !data || data.nohackPasskey !== "request" || typeof data.id !== "string") return;
+    try {
+      nohackPasskey(JSON.stringify({ id: data.id, request: data.request }));
+    } catch {
+      window.postMessage({ nohackPasskey: "response", id: data.id, response: { type: "error", code: "unavailable" } }, location.origin);
+    }
+  });
 })()"#;
+const WORLD: &str = "nohack";
+const BINDING: &str = "nohackPasskey";
 
-/// 見えているパスワードの欄があるか。許可を求める前に確かめる。
-const HAS_FIELD: &str = r#"[...document.querySelectorAll('input[type="password"]')].some((el) => {
-  const rect = el.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== "hidden" && !el.disabled && !el.readOnly;
-})"#;
-
-/// 入力のあと、カーソルのある欄がパスワードの欄で、何文字入っているか。中身は返さない。
-const CHECK: &str = r#"(() => {
-  const el = document.activeElement;
-  return el instanceof HTMLInputElement && el.type === "password" ? el.value.length : -1;
-})()"#;
+/// `nohackPage` の関数を呼ぶ式。結果は JSON の文字列で返る。
+fn page_call(call: &str) -> String {
+    format!("(() => {{ {PAGE_JS}\nreturn JSON.stringify(nohackPage.{call}); }})()")
+}
 
 pub struct CdpPage {
     socket: WebSocket<TcpStream>,
     next: u64,
+    /// どのブラウザのどのページか（重ねて見張らないための名前）。
+    key: String,
+    /// 応答を待つ間に届いた通知。
+    events: VecDeque<Value>,
     /// 許可を待つ前に見た、一番上のフレーム（ID と、読み込みの ID）。
     frame: Option<(String, String)>,
 }
@@ -152,7 +146,7 @@ impl CdpPage {
         let stream = connect(&host, port).ok_or(ErrorCode::NoBrowser)?;
         let url = format!("ws://{host}:{port}/devtools/page/{}", page.id);
         let (socket, _) = tungstenite::client::client(url.as_str(), stream).map_err(|_| ErrorCode::NoBrowser)?;
-        Ok(Self { socket, next: 0, frame: None })
+        Ok(Self { socket, next: 0, key: format!("{port}/{}", page.id), events: VecDeque::new(), frame: None })
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, ErrorCode> {
@@ -167,20 +161,104 @@ impl CdpPage {
                 _ => continue,
             };
             let value: Value = serde_json::from_str(&text).map_err(|_| ErrorCode::NoBrowser)?;
-            // 通知（id のないもの）は読み飛ばす。
             if value["id"].as_u64() == Some(id) {
                 return if value.get("error").is_some() { Err(ErrorCode::NoBrowser) } else { Ok(value["result"].clone()) };
+            }
+            // 通知（id のないもの）は取っておく。古いものから捨てる。
+            if value.get("method").is_some() {
+                if self.events.len() >= 256 {
+                    self.events.pop_front();
+                }
+                self.events.push_back(value);
             }
         }
     }
 
-    /// 一番上のフレームの（ID、読み込みの ID、オリジン）。
-    fn top_frame(&mut self) -> Result<(String, String, String), ErrorCode> {
+    /// 一番上のフレームの（ID、読み込みの ID、URL）。ブラウザの報告。
+    fn frame(&mut self) -> Result<(String, String, String), ErrorCode> {
         let tree = self.call("Page.getFrameTree", json!({}))?;
         let frame = &tree["frameTree"]["frame"];
         let text = |key: &str| frame[key].as_str().map(str::to_owned).ok_or(ErrorCode::NoBrowser);
-        let origin = web_origin(&text("url")?).ok_or(ErrorCode::UnsupportedPage)?;
-        Ok((text("id")?, text("loaderId")?, origin))
+        Ok((text("id")?, text("loaderId")?, text("url")?))
+    }
+
+    /// 一番上のフレームの（ID、読み込みの ID、オリジン）。
+    fn top_frame(&mut self) -> Result<(String, String, String), ErrorCode> {
+        let (id, loader, url) = self.frame()?;
+        Ok((id, loader, web_origin(&url).ok_or(ErrorCode::UnsupportedPage)?))
+    }
+
+    /// `nohackPage` の関数を、隔離された世界で呼ぶ。
+    fn page(&mut self, context: u64, call: &str) -> Result<Value, ErrorCode> {
+        let text = self.evaluate(context, &page_call(call))?;
+        serde_json::from_str(text.as_str().ok_or(ErrorCode::Navigated)?).map_err(|_| ErrorCode::Navigated)
+    }
+
+    /// 次の通知。`deadline` まで待つ。接続が切れたら None。
+    fn next_event(&mut self, deadline: Instant) -> Option<Value> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                return Some(event);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            match self.socket.read() {
+                Ok(Message::Text(text)) => {
+                    if let Some(event) = serde_json::from_str::<Value>(&text).ok().filter(|v| v.get("method").is_some()) {
+                        return Some(event);
+                    }
+                }
+                Ok(Message::Close(_)) => return None,
+                Ok(_) => {}
+                // 待ち時間切れ。まだ期限でなければ待ち直す。
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// パスキーの依頼を受け付ける。期限か、接続が切れるまで。
+    fn serve(&mut self, deadline: Instant, handler: &mut PasskeyHandler) {
+        // 中継スクリプトの世界（実行の場の ID → フレームの ID）。
+        let mut worlds: HashMap<u64, String> = HashMap::new();
+        while let Some(event) = self.next_event(deadline) {
+            let params = &event["params"];
+            match event["method"].as_str().unwrap_or("") {
+                "Runtime.executionContextCreated" => {
+                    let context = &params["context"];
+                    if let (Some(id), WORLD, Some(frame)) = (context["id"].as_u64(), context["name"].as_str().unwrap_or(""), context["auxData"]["frameId"].as_str()) {
+                        worlds.insert(id, frame.to_owned());
+                    }
+                }
+                "Runtime.executionContextDestroyed" => {
+                    worlds.remove(&params["executionContextId"].as_u64().unwrap_or(0));
+                }
+                "Runtime.executionContextsCleared" => worlds.clear(),
+                "Runtime.bindingCalled" if params["name"] == BINDING => {
+                    let Some(context) = params["executionContextId"].as_u64() else { continue };
+                    let Ok(call) = serde_json::from_str::<Value>(params["payload"].as_str().unwrap_or("")) else { continue };
+                    let Some(id) = call["id"].as_str().filter(|id| id.len() <= 64) else { continue };
+                    let response = self.passkey_request(worlds.get(&context), &call["request"], handler).unwrap_or(Response::error(ErrorCode::Unavailable));
+                    // 依頼を出したページ（実行の場）にだけ返す。その間に移動していれば、届かずに終わる。
+                    let message = json!({ "nohackPasskey": "response", "id": id, "response": response });
+                    let _ = self.evaluate(context, &format!("window.postMessage({message}, location.origin)"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// ページからのパスキーの依頼 1 件。オリジンは、ブラウザが報告する一番上のフレームの URL から取る。
+    fn passkey_request(&mut self, world: Option<&String>, request: &Value, handler: &mut PasskeyHandler) -> Option<Response> {
+        let (top, _, url) = self.frame().ok()?;
+        if world != Some(&top) {
+            return None;
+        }
+        let mut request = request.clone();
+        request.as_object_mut()?.insert("origin".into(), json!(web_origin(&url)?));
+        let request: Request = serde_json::from_value(request).ok()?;
+        matches!(request, Request::PasskeyCreate { .. } | Request::PasskeyGet { .. }).then(|| handler(request))
     }
 
     fn evaluate(&mut self, context: u64, expression: &str) -> Result<Value, ErrorCode> {
@@ -209,19 +287,76 @@ impl CdpPage {
     }
 }
 
+/// パスキーの依頼 1 件を処理する（利用者の許可と署名）。
+pub type PasskeyHandler = Box<dyn FnMut(Request) -> Response + Send>;
+
+/// エージェントのページで、パスキーの依頼を受け付け始める。いまのページの場所（対象外のページなら空）を返す。
+///
+/// ページの `navigator.credentials` を差し替えるスクリプトを入れ、接続を保ったまま依頼を待つ。
+/// 署名はアプリが行い、ページに渡るのは署名だけ。秘密鍵をブラウザに入れる方法（仮想の認証器）は、
+/// デバッグ接続から鍵を読めてしまうので使わない。
+pub fn watch(
+    endpoint: &str,
+    target: Option<&str>,
+    watches: &Arc<Mutex<HashSet<String>>>,
+    limit: usize,
+    duration: Duration,
+    mut handler: PasskeyHandler,
+) -> Result<String, OpenError> {
+    let mut page = CdpPage::open(endpoint, target)?;
+    let (frame, _, url) = page.frame()?;
+    let origin = web_origin(&url).unwrap_or_default();
+    {
+        let mut watching = watches.lock().unwrap_or_else(|e| e.into_inner());
+        // すでに見張っているページなら、そのまま使う。
+        if watching.contains(&page.key) {
+            return Ok(origin);
+        }
+        if watching.len() >= limit {
+            return Err(ErrorCode::NoBrowser.into());
+        }
+        watching.insert(page.key.clone());
+    }
+    let release = |key: &str| {
+        watches.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+    };
+    let setup = (|| {
+        page.call("Page.enable", json!({}))?;
+        page.call("Runtime.enable", json!({}))?;
+        // アプリを呼ぶ関数は、中継スクリプトの世界にだけ出す。ページのスクリプトからは見えない。
+        page.call("Runtime.addBinding", json!({ "name": BINDING, "executionContextName": WORLD }))?;
+        // これから開くページにも入れる。
+        page.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": PASSKEY_RELAY_JS, "worldName": WORLD }))?;
+        page.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": PASSKEY_MAIN_JS }))?;
+        // いま開いているページにも入れる。
+        let world = page.isolated_world(&frame)?;
+        page.evaluate(world, PASSKEY_RELAY_JS)?;
+        page.call("Runtime.evaluate", json!({ "expression": PASSKEY_MAIN_JS, "silent": true }))?;
+        Ok::<(), ErrorCode>(())
+    })();
+    if let Err(code) = setup {
+        release(&page.key);
+        return Err(code.into());
+    }
+    let watches = Arc::clone(watches);
+    std::thread::spawn(move || {
+        page.serve(Instant::now() + duration, &mut handler);
+        watches.lock().unwrap_or_else(|e| e.into_inner()).remove(&page.key);
+    });
+    Ok(origin)
+}
+
 impl super::Page for CdpPage {
-    fn origin(&mut self) -> Result<String, ErrorCode> {
+    fn locate(&mut self) -> Result<(String, Step), ErrorCode> {
         let (id, loader, origin) = self.top_frame()?;
         // 欄がないページで、利用者に許可を求めない。
         let context = self.isolated_world(&id)?;
-        if self.evaluate(context, HAS_FIELD)? != true {
-            return Err(ErrorCode::NoField);
-        }
+        let step = self.page(context, "locate()")?.as_str().and_then(Step::parse).ok_or(ErrorCode::NoField)?;
         self.frame = Some((id, loader));
-        Ok(origin)
+        Ok((origin, step))
     }
 
-    fn fill(&mut self, origin: &str, username: &str, password: &str, submit: bool) -> Result<String, ErrorCode> {
+    fn fill(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>, submit: bool) -> Result<String, ErrorCode> {
         // 許可を待つ間に、ページが切り替わっていないか確かめる。
         let (id, loader, now) = self.top_frame()?;
         if self.frame.as_ref() != Some(&(id.clone(), loader)) || now != origin {
@@ -230,16 +365,35 @@ impl super::Page for CdpPage {
         // キー入力は前面のページにだけ届く。
         self.call("Page.bringToFront", json!({}))?;
         let context = self.isolated_world(&id)?;
-        let prepare = PREPARE.replace("__USERNAME__", &serde_json::to_string(username).map_err(|_| ErrorCode::BadRequest)?);
-        let state = self.evaluate(context, &prepare)?;
-        if state != "ready" {
-            return super::outcome(state.as_str().unwrap_or("no_field"));
-        }
-        self.call("Input.insertText", json!({ "text": password }))?;
-        // 入った先がパスワードの欄で、長さが合っていることだけ確かめる。
-        let length = self.evaluate(context, CHECK)?.as_i64().unwrap_or(-1);
-        if length != password.encode_utf16().count() as i64 {
-            return Err(ErrorCode::NoField);
+        let username = serde_json::to_string(username).map_err(|_| ErrorCode::BadRequest)?;
+        let prepare = |page: &mut Self, index: usize| page.page(context, &format!("prepare({:?}, {username}, {index})", step.name()));
+        let state = prepare(self, 0)?;
+        match (state["state"].as_str().unwrap_or(""), secret) {
+            // ユーザー名だけの画面。秘密はない。
+            ("done", None) => {}
+            ("ready", Some(secret)) => {
+                let boxes = state["boxes"].as_u64().unwrap_or(0) as usize;
+                if boxes == 0 {
+                    self.call("Input.insertText", json!({ "text": secret }))?;
+                    // 入った先の欄の長さが合っていることだけ確かめる。
+                    if self.page(context, "check()")?.as_i64() != Some(secret.encode_utf16().count() as i64) {
+                        return Err(ErrorCode::NoField);
+                    }
+                } else {
+                    // 1 文字ずつの箱。
+                    let digits: Vec<char> = secret.chars().collect();
+                    if digits.len() != boxes {
+                        return Err(ErrorCode::NoField);
+                    }
+                    for (index, digit) in digits.iter().enumerate() {
+                        if index > 0 && prepare(self, index)?["state"] != "ready" {
+                            return Err(ErrorCode::NoField);
+                        }
+                        self.call("Input.insertText", json!({ "text": digit.to_string() }))?;
+                    }
+                }
+            }
+            (other, _) => return super::outcome(other).and(Err(ErrorCode::NoField)),
         }
         if !submit {
             return Ok("filled".into());

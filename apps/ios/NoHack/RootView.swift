@@ -3,6 +3,7 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var approval: ApprovalModel
+    @EnvironmentObject var shared: SharedModel
 
     var body: some View {
         Group {
@@ -32,7 +33,8 @@ struct RootView: View {
         }
         // Mac の承認。一覧ではツールバーのボタンから、解錠の画面では右上のボタンから開く。
         .overlay(alignment: .topTrailing) {
-            if model.screen == .locked {
+            // Vault をまだ作っていなくても、承認する端末としては使える。
+            if model.screen == .locked || model.screen == .setup {
                 ApprovalButton().padding(16)
             }
         }
@@ -40,6 +42,13 @@ struct RootView: View {
         // 承認の要求が届いたら、自動で承認の画面を開く。
         .onChange(of: approval.pending.count) { count in
             if count > 0 { approval.sheet = true }
+        }
+        .onChange(of: shared.requests.count) { count in
+            if count > 0 { approval.sheet = true }
+        }
+        // パソコンから構成の提案が届いたときも、確認の画面を開く。
+        .onChange(of: shared.stage) { stage in
+            if case .proposal = stage { approval.sheet = true }
         }
         // 起動したとき、施錠されていれば本人確認を始める。
         .task { model.becameActive() }

@@ -316,6 +316,14 @@ fn Setup() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let create = move |_| ctx.run("create_vault", NoArgs {}, move |info: RecoveryInfo| ctx.show_recovery(info));
     let share = move |_| ctx.run("shared_start", NoArgs {}, move |_: ()| ctx.go(Screen::Pairing));
+    // 前に人がいなくても動く端末として始める。秘密を開くには、毎回スマートフォンの確認が要る。
+    let remote = move |_| {
+        #[derive(Serialize)]
+        struct Args {
+            unattended: bool,
+        }
+        ctx.run("shared_start", Args { unattended: true }, move |_: ()| ctx.go(Screen::Pairing))
+    };
     view! {
         <div class="panel">
             <div class="hero">
@@ -344,6 +352,14 @@ fn Setup() -> impl IntoView {
                     <span class="option-text">
                         <strong>"複数の端末で始める"</strong>
                         <span>"鍵を端末に分けて持ちます。1 台が盗まれても開けません。"</span>
+                    </span>
+                    {icon("chev-right")}
+                </button>
+                <button class="option" disabled=move || ctx.busy.get() on:click=remote>
+                    {icon("phone")}
+                    <span class="option-text">
+                        <strong>"スマートフォンの確認で使う"</strong>
+                        <span>{format!("この{}の前にいなくても、AI のログインをスマートフォンで許可できます。", pad(platform().0))}</span>
                     </span>
                     {icon("chev-right")}
                 </button>
@@ -1181,13 +1197,15 @@ fn Approve(approval: Approval) -> impl IntoView {
     let (heading, label, go, glyph) = match approval.kind.as_str() {
         "passkey_create" => ("このサイトのパスキーを作りますか？", "作成するパスキー", "許可して作成", "passkey"),
         "passkey_get" => ("このサイトにパスキーでログインしますか？", "使うパスキー", "許可してログイン", "passkey"),
-        "agent_fill" => ("AI エージェントの依頼で入力しますか？", "入力する項目", "許可して入力", "key"),
+        "agent_fill" => ("AI エージェントの依頼でログインしますか？", "ログインに使う項目", "許可してログイン", "key"),
         _ => ("このサイトに入力しますか？", "入力する項目", "許可して入力", "key"),
     };
-    let from_agent = approval.kind == "agent_fill";
+    let from_agent = !approval.agent.is_empty();
     let agent = approval.agent.clone();
-    let hint = if from_agent {
-        "AI に作業を頼んだ覚えがなければ「拒否」を押してください。パスワードは NoHack がページに入力し、AI には渡しません。30 秒たつと自動で拒否します。"
+    let hint = if approval.kind == "agent_fill" {
+        "AI に作業を頼んだ覚えがなければ「拒否」を押してください。許可すると、このログインの続き（ユーザー名・パスワード・確認コード）を 3 分以内に限って NoHack がページに入力します。AI には渡しません。30 秒たつと自動で拒否します。"
+    } else if from_agent {
+        "AI に作業を頼んだ覚えがなければ「拒否」を押してください。署名は NoHack が行い、秘密鍵はブラウザにも AI にも渡しません。30 秒たつと自動で拒否します。"
     } else {
         "ブラウザで自分が選んだ覚えがなければ「拒否」を押してください。30 秒たつと自動で拒否します。"
     };

@@ -14,6 +14,7 @@ hardware-security.workspace = true
 recovery-engine.workspace = true
 browser-protocol.workspace = true
 agent-gateway.workspace = true
+totp.workspace = true
 sync-engine.workspace = true
 cloud-google.workspace = true
 cloud-microsoft.workspace = true

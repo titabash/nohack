@@ -14,8 +14,8 @@ const ALIVE: Duration = Duration::from_secs(45);
 pub enum Job {
     /// 前面のタブの場所を答える。
     Locate,
-    /// タブに入力する。
-    Fill { tab: i64, origin: String, username: String, password: String, submit: bool },
+    /// タブに入力する。ページが求めているもの（ユーザー名・パスワード・確認コード）だけが入っている。
+    Fill { tab: i64, origin: String, username: Option<String>, password: Option<String>, code: Option<String>, submit: bool },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -51,10 +51,24 @@ impl Channel {
         self.state().last_wait.is_some_and(|t| t.elapsed() < ALIVE)
     }
 
+    /// 拡張がつながるのを、少しだけ待つ。ブラウザを開いた直後は、拡張の最初の「待つ」がまだ届いていないことがある。
+    pub fn await_connection(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state();
+        loop {
+            if state.last_wait.is_some_and(|t| t.elapsed() < ALIVE) {
+                return true;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false };
+            state = self.changed.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
     /// 拡張の「待つ」。作業が来たら渡す。
     pub fn wait(&self, timeout: Duration) -> Option<(u64, Job)> {
         let deadline = Instant::now() + timeout;
         let mut state = self.state();
+        self.changed.notify_all();
         loop {
             state.last_wait = Some(Instant::now());
             if let Some((id, job)) = state.job.take() {
@@ -131,7 +145,7 @@ mod tests {
     #[test]
     fn an_unclaimed_job_is_dropped() {
         let channel = Channel::default();
-        let fill = Job::Fill { tab: 1, origin: "https://example.com".into(), username: "u".into(), password: "p".into(), submit: true };
+        let fill = Job::Fill { tab: 1, origin: "https://example.com".into(), username: Some("u".into()), password: Some("p".into()), code: None, submit: true };
         assert_eq!(channel.run(fill, Duration::from_millis(50)), None);
         // 捨てたあとに拡張が来ても、古い作業（パスワード）は出てこない。
         assert_eq!(channel.wait(Duration::from_millis(50)), None);

@@ -51,6 +51,7 @@
         "http://localhost/*"
       ],
       "js": [
+        "agent_page.js",
         "passkey_relay.js"
       ],
       "run_at": "document_start",

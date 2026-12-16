@@ -23,11 +23,11 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSCameraUsageDescription</key>
-	<string>2 段階認証と、Mac とのペアリングの QR コードを読み取ります。</string>
+	<string>2 段階認証と、パソコンとのペアリングの QR コードを読み取ります。</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Face ID で Vault のロックを解除します。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>同じネットワークにある Mac の NoHack に直接接続して、承認のやり取りをします。</string>
+	<string>同じネットワークにあるパソコンの NoHack に直接接続して、承認のやり取りをします。</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

@@ -27,6 +27,10 @@ hardware-security.workspace = true
 recovery-engine.workspace = true
 approval-link.workspace = true
 signed-approval.workspace = true
+sync-engine.workspace = true
+p2p-transport = { path = "../p2p-transport" }
+policy-engine.workspace = true
+storage.workspace = true
 p256.workspace = true
 hex.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }

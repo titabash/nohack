@@ -49,8 +49,9 @@ pub enum Request {
     },
     /// パスキーでログインする（署名する）。
     PasskeyGet { origin: String, rp_id: String, challenge: String, allow: Vec<String> },
-    /// AI エージェントの窓口（MCP サーバー）からの依頼: いま開いているページにログイン情報を入力する。
-    /// どのサイトかは、アプリがブラウザに聞いて決める。エージェントの言い分は使わない。
+    /// AI エージェントの窓口（MCP サーバー）からの依頼: いま開いているページが求めているもの
+    /// （ユーザー名・パスワード・確認コードのどれか）を入力する。
+    /// どのサイトか、何を求めているかは、アプリがブラウザに聞いて決める。エージェントの言い分は使わない。
     /// 応答に認証情報は含めない。入力はアプリ（または拡張）が行う。
     AgentFill {
         via: AgentBrowser,
@@ -61,6 +62,9 @@ pub enum Request {
         #[serde(default)]
         submit: bool,
     },
+    /// AI エージェントの窓口からの依頼: エージェントが動かしているページで、パスキーを使えるようにする。
+    /// 署名はアプリが行い、ページに返るのは署名だけ。秘密鍵はブラウザにもエージェントにも渡らない。
+    AgentPasskey { via: AgentBrowser },
     /// 拡張が、エージェントの依頼による作業を待つ。作業が来るか、しばらく経つと返る。
     AgentWait,
     /// 拡張が、作業の結果を返す。
@@ -135,8 +139,10 @@ pub enum ErrorCode {
     Excluded,
     /// エージェントのブラウザに届かない（拡張がつながっていない、デバッグ接続に入れない）。
     NoBrowser,
-    /// ページにパスワードの欄がない。
+    /// ページに、入力できる欄（ユーザー名・パスワード・確認コード）がない。
     NoField,
+    /// この項目には、確認コード（2FA）の設定が保存されていない。
+    NoCode,
     /// 待っている間に、ページが別の場所へ移った。
     Navigated,
 }
@@ -157,8 +163,10 @@ pub enum Response {
         authenticator_data: String,
         signature: String,
     },
-    /// エージェントの依頼で入力した。`outcome` は "submitted" | "filled"。
-    AgentFilled { origin: String, title: String, username: String, outcome: String },
+    /// エージェントの依頼で入力した。`step` は "username" | "password" | "code"、`outcome` は "submitted" | "filled"。
+    AgentFilled { origin: String, title: String, username: String, step: String, outcome: String },
+    /// エージェントのページで、パスキーの依頼を受け付けている。`seconds` の間だけ。
+    AgentWatching { origin: String, seconds: u64 },
     /// このページに使える項目が複数ある。エージェントが 1 つ選んで、もう一度頼む。
     AgentChoose { origin: String, items: Vec<MatchedItem> },
     /// デバッグ接続の先にページが複数ある。エージェントが 1 つ選んで、もう一度頼む。
@@ -175,6 +183,9 @@ pub enum Response {
         username: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none", default)]
         password: Option<String>,
+        /// 確認コード（2FA）。
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        code: Option<String>,
         #[serde(default)]
         submit: bool,
     },
