@@ -59,7 +59,7 @@ jobs:
 
       # TPM のテストが実際に動いたか、TPM がなくて飛んだかをログに残す。
       - name: TPM のテスト（動いたか飛んだかを表示）
-        run: cargo test -p hardware-security windows:: -- --nocapture
+        run: "cargo test -p hardware-security windows::tests -- --nocapture"
 
       - name: 配布する 3 つのプログラムをビルドする
         run: cargo build --release -p desktop -p nohack-native-host -p nohack-mcp
