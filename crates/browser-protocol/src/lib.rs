@@ -87,11 +87,15 @@ pub enum AgentBrowser {
     Extension,
     /// 拡張のないブラウザ。デバッグ接続（CDP）で届ける。`endpoint` はこの端末の中だけ。
     Cdp {
-        endpoint: String,
-        /// 対象のページ（ID か、URL の先頭）。ページが 1 つなら省ける。
+        /// 省くと、この端末でデバッグ接続を受け付けているブラウザを探す。
+        #[serde(default)]
+        endpoint: Option<String>,
+        /// 対象のページ（ID か、URL の先頭）。省くと、ログイン欄のあるページを探す。
         #[serde(default)]
         target: Option<String>,
     },
+    /// おまかせ。デバッグ接続を受け付けているブラウザにログイン画面があればそれ、なければ拡張のあるブラウザ。
+    Auto,
 }
 
 /// エージェントの窓口が名乗る呼び出し元の先頭。後ろに、エージェントが名乗った名前が続く。
@@ -116,6 +120,9 @@ pub struct MatchedItem {
 pub struct AgentPage {
     pub id: String,
     pub url: String,
+    /// ブラウザを自動で探したときの、そのページがあるブラウザの接続先。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,13 +172,20 @@ pub enum Response {
     },
     /// エージェントの依頼で入力した。`step` は "username" | "password" | "code"、`outcome` は "submitted" | "filled"。
     AgentFilled { origin: String, title: String, username: String, step: String, outcome: String },
+    /// エージェントの依頼で、エージェントが見ていない別のタブでログインを最後まで進めた。
+    /// `steps` は入力したもの（順に）。`outcome` は "signed_in"（サイトが何も求めなくなった）|
+    /// "still_asking"（同じものをもう一度求められた）| "needs_code"（確認コードを求められたが、設定が保存されていない）|
+    /// "unknown"（送信はしたが、そのあとのページを読めなかった）。
+    AgentSignedIn { origin: String, title: String, username: String, steps: Vec<String>, outcome: String },
     /// エージェントのページで、パスキーの依頼を受け付けている。`seconds` の間だけ。
     AgentWatching { origin: String, seconds: u64 },
     /// このページに使える項目が複数ある。エージェントが 1 つ選んで、もう一度頼む。
     AgentChoose { origin: String, items: Vec<MatchedItem> },
     /// デバッグ接続の先にページが複数ある。エージェントが 1 つ選んで、もう一度頼む。
     AgentPages { pages: Vec<AgentPage> },
-    /// 拡張への作業。`action` は "locate"（前面のタブの場所を答える）| "fill"（入力する）。
+    /// 拡張への作業。`action` は "locate"（前面のタブの場所を答える）| "fill"（入力する）|
+    /// "isolate"（`tab` と同じログイン画面を別のタブで開く）| "settle"（送信のあと、`tab` が落ち着くのを待つ）|
+    /// "finish"（別のタブ `tab` を閉じる。`carry` なら、エージェントのタブ `other` をその行き先へ進める）。
     AgentJob {
         job: u64,
         action: String,
@@ -188,6 +202,11 @@ pub enum Response {
         code: Option<String>,
         #[serde(default)]
         submit: bool,
+        /// "finish" で、エージェントのタブ。
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        other: Option<i64>,
+        #[serde(default)]
+        carry: bool,
     },
     /// 拡張への作業は、いまは無い。
     AgentIdle,

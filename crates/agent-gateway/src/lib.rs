@@ -9,8 +9,14 @@
 //! - パスキーは、署名だけをページに返す。秘密鍵はブラウザにもエージェントにも渡らない。
 //! - 何をしたかを記録する（認証情報は記録しない）。
 //!
-//! 守れないこと: 入力したパスワードは、ページの中にある。ページを自由に読めるエージェントは、
-//! 送信までの間に読み取れる。入力と送信を続けて行うことで、その時間を短くするだけ。
+//! - パスワードは、できるだけエージェントが見ていない別のタブに入れる。同じログイン画面を別のタブで開き、
+//!   ユーザー名 → パスワード → 確認コードを最後まで進めてからタブを閉じ、エージェントのタブを行き先へ進める。
+//!   エージェントのページにパスワードが載ることはなく、呼び出しが返るときには、入力したページも残っていない。
+//!
+//! 守れないこと: 別のタブで進められないサイト（別のタブで開き直すとログイン画面にならない、ログインの状態が
+//! タブごと、など）では、これまでどおりエージェントのページに入力する。そのパスワードは、送信までの間、
+//! ページを自由に読めるエージェントから読める。また、別のタブも同じブラウザの中にあるので、ブラウザ全体を
+//! 操作できるエージェントが、ログインの最中にそのタブを見に行くことは止められない。
 
 #![forbid(unsafe_code)]
 
@@ -35,6 +41,8 @@ const WAIT: Duration = Duration::from_secs(25);
 const WAIT: Duration = Duration::from_millis(400);
 const LOCATE_TIMEOUT: Duration = Duration::from_secs(8);
 const FILL_TIMEOUT: Duration = Duration::from_secs(15);
+/// 別のタブを開く・落ち着くのを待つ・片付ける作業の待ち時間。拡張の側の待ち（10 秒）より長くする。
+const APART_TIMEOUT: Duration = Duration::from_secs(16);
 /// 拡張がつながるのを待つ時間。
 #[cfg(not(test))]
 const CONNECT: Duration = Duration::from_secs(6);
@@ -118,17 +126,38 @@ pub trait Host: Send + Sync {
     fn record(&self, record: &Record);
 }
 
+/// ページの様子: 場所と、求めているもの。対象外のページや、読めなかったときは、場所が None。
+type Seen = (Option<String>, Option<Step>);
+
 /// エージェントが動かしているページ。
 trait Page {
     /// ブラウザが報告した、ページの場所と、ページが求めているもの。
     fn locate(&mut self) -> Result<(String, Step), ErrorCode>;
     /// `secret` は、パスワードか確認コード。ユーザー名だけの画面では None。
+    /// 別のタブを開いている間は、そのタブに入力する。
     fn fill(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>, submit: bool) -> Result<String, ErrorCode>;
+    /// 同じログイン画面を、エージェントが見ていない別のタブで開く。開いたタブの様子を返す。
+    fn isolate(&mut self, origin: &str) -> Result<Seen, ErrorCode>;
+    /// 送信のあと、別のタブが落ち着くのを待って、その様子を返す。
+    fn settle(&mut self) -> Seen;
+    /// 別のタブを閉じる。`carry` なら、エージェントのページを、別のタブがいた場所へ進めて、その様子を返す。
+    fn finish(&mut self, carry: bool) -> Seen;
 }
 
 struct ExtensionPage<'a> {
     channel: &'a Channel,
     tab: Option<i64>,
+    /// ログインを進めている別のタブ。
+    apart: Option<i64>,
+}
+
+impl ExtensionPage<'_> {
+    fn seen(result: Option<JobResult>) -> Seen {
+        match result {
+            Some(JobResult { origin, outcome, .. }) => (origin, outcome.as_deref().and_then(Step::parse)),
+            None => (None, None),
+        }
+    }
 }
 
 impl Page for ExtensionPage<'_> {
@@ -145,7 +174,7 @@ impl Page for ExtensionPage<'_> {
     }
 
     fn fill(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>, submit: bool) -> Result<String, ErrorCode> {
-        let tab = self.tab.ok_or(ErrorCode::NoBrowser)?;
+        let tab = self.apart.or(self.tab).ok_or(ErrorCode::NoBrowser)?;
         let secret = secret.map(str::to_owned);
         let job = Job::Fill {
             tab,
@@ -157,6 +186,116 @@ impl Page for ExtensionPage<'_> {
         };
         let result = self.channel.run(job, FILL_TIMEOUT).ok_or(ErrorCode::NoBrowser)?;
         outcome(result.outcome.as_deref().unwrap_or(""))
+    }
+
+    fn isolate(&mut self, origin: &str) -> Result<Seen, ErrorCode> {
+        let tab = self.tab.ok_or(ErrorCode::NoBrowser)?;
+        let result = self.channel.run(Job::Isolate { tab, origin: origin.to_owned() }, APART_TIMEOUT).ok_or(ErrorCode::NoBrowser)?;
+        self.apart = Some(result.tab.ok_or(ErrorCode::NoBrowser)?);
+        Ok(Self::seen(Some(result)))
+    }
+
+    fn settle(&mut self) -> Seen {
+        match self.apart {
+            Some(tab) => Self::seen(self.channel.run(Job::Settle { tab }, APART_TIMEOUT)),
+            None => (None, None),
+        }
+    }
+
+    fn finish(&mut self, carry: bool) -> Seen {
+        match (self.apart.take(), self.tab) {
+            (Some(tab), Some(agent)) => Self::seen(self.channel.run(Job::Finish { tab, agent, carry }, APART_TIMEOUT)),
+            _ => (None, None),
+        }
+    }
+}
+
+/// 見つけたログイン画面: ページ、届き方（"extension" | "cdp"）、ページの場所、求めているもの。
+type Found<'a> = Result<(Box<dyn Page + 'a>, &'static str, String, Step), cdp::OpenError>;
+
+/// 別のタブでのログインの終わり方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// サイトが何も求めなくなった（または、別のサイトへ進んだ）。
+    SignedIn,
+    /// 入力したものを、もう一度求められた。受け付けられなかった見込み。
+    StillAsking,
+    /// 確認コードを求められたが、設定が保存されていない。
+    NeedsCode,
+    /// 送信はしたが、そのあとのページを読めなかった。
+    Unknown,
+}
+
+impl End {
+    fn name(self) -> &'static str {
+        match self {
+            End::SignedIn => "signed_in",
+            End::StillAsking => "still_asking",
+            End::NeedsCode => "needs_code",
+            End::Unknown => "unknown",
+        }
+    }
+}
+
+/// 別のタブでログインを進めた結果。
+enum Apart {
+    /// 入力したものと、終わり方。別のタブは閉じて、エージェントのページは行き先へ進めた。
+    Done(Vec<Step>, End),
+    /// 別のタブでは進められなかった。エージェントのページが求めている、これを入力する。
+    InPlace(Step),
+}
+
+/// 同じログイン画面を別のタブで開いて、求められるものを順に入力していく。
+/// どの道を通っても、別のタブは閉じてから返る。
+fn sign_in_apart(host: &dyn Host, page: &mut dyn Page, origin: &str, item: &Item, asked: Step) -> Result<Apart, ErrorCode> {
+    let Ok((mut at, mut asks)) = page.isolate(origin) else {
+        page.finish(false);
+        return Ok(Apart::InPlace(asked));
+    };
+    let mut filled: Vec<Step> = Vec::new();
+    let end = loop {
+        // 別のサイトへ進んだ。そこには入力しない。
+        if at.as_deref() != Some(origin) {
+            break if at.is_some() { End::SignedIn } else { End::Unknown };
+        }
+        let Some(step) = asks else { break End::SignedIn };
+        if filled.contains(&step) {
+            break End::StillAsking;
+        }
+        let secret = match step {
+            Step::Username => None,
+            Step::Password => match host.password(item) {
+                Some(password) => Some(password),
+                None => {
+                    page.finish(!filled.is_empty());
+                    return Err(ErrorCode::NotFound);
+                }
+            },
+            Step::Code => match host.code(item) {
+                Some(code) => Some(code),
+                None => break End::NeedsCode,
+            },
+        };
+        if let Err(code) = page.fill(origin, step, &item.username, secret.as_deref(), true) {
+            if filled.is_empty() {
+                break End::Unknown;
+            }
+            page.finish(true);
+            return Err(code);
+        }
+        filled.push(step);
+        (at, asks) = page.settle();
+    };
+    // 何も入力していない（別のタブではログイン画面にならなかった）。エージェントのページはそのままにする。
+    if filled.is_empty() {
+        page.finish(false);
+        return Ok(Apart::InPlace(asked));
+    }
+    let (back, wants) = page.finish(true);
+    // ログインは済んだはずなのに、エージェントのページが同じものをまだ求めている。ログインの状態がタブごとのサイト。
+    match wants {
+        Some(step) if end == End::SignedIn && back.as_deref() == Some(origin) && filled.contains(&step) => Ok(Apart::InPlace(step)),
+        _ => Ok(Apart::Done(filled, end)),
     }
 }
 
@@ -178,6 +317,7 @@ fn via_name(via: &AgentBrowser) -> &'static str {
     match via {
         AgentBrowser::Extension => "extension",
         AgentBrowser::Cdp { .. } => "cdp",
+        AgentBrowser::Auto => "auto",
     }
 }
 
@@ -226,6 +366,8 @@ impl Gateway {
                     password: None,
                     code: None,
                     submit: false,
+                    other: None,
+                    carry: false,
                 },
                 Some((job, Job::Fill { tab, origin, username, password, code, submit })) => Response::AgentJob {
                     job,
@@ -236,7 +378,29 @@ impl Gateway {
                     password,
                     code,
                     submit,
+                    other: None,
+                    carry: false,
                 },
+                Some((job, apart)) => {
+                    let (action, tab, origin, other, carry) = match apart {
+                        Job::Isolate { tab, origin } => ("isolate", tab, Some(origin), None, false),
+                        Job::Settle { tab } => ("settle", tab, None, None, false),
+                        Job::Finish { tab, agent, carry } => ("finish", tab, None, Some(agent), carry),
+                        Job::Locate | Job::Fill { .. } => unreachable!("handled above"),
+                    };
+                    Response::AgentJob {
+                        job,
+                        action: action.into(),
+                        tab: Some(tab),
+                        origin,
+                        username: None,
+                        password: None,
+                        code: None,
+                        submit: false,
+                        other,
+                        carry,
+                    }
+                }
                 None => Response::AgentIdle,
             },
             Request::AgentResult { job, origin, tab, outcome } if from_extension => {
@@ -264,7 +428,7 @@ impl Gateway {
             Err(code) => Response::error(code),
         };
         record.outcome = match &response {
-            Response::AgentFilled { outcome, .. } => outcome.clone(),
+            Response::AgentFilled { outcome, .. } | Response::AgentSignedIn { outcome, .. } => outcome.clone(),
             Response::AgentChoose { .. } => "choose_item".into(),
             Response::AgentPages { .. } => "choose_page".into(),
             Response::Error { code } => code_name(*code),
@@ -272,6 +436,32 @@ impl Gateway {
         };
         host.record(&record);
         response
+    }
+
+    /// ログイン画面を開いているページを見つける。（ページ、届き方、ページの場所、求めているもの）を返す。
+    fn find_login(&self, via: &AgentBrowser) -> Found<'_> {
+        let extension = || -> Found<'_> {
+            let mut page = ExtensionPage { channel: &self.channel, tab: None, apart: None };
+            let (origin, step) = page.locate()?;
+            Ok((Box::new(page), "extension", origin, step))
+        };
+        let direct = |endpoint: Option<&str>, target: Option<&str>| -> Found<'_> {
+            let (page, origin, step) = cdp::CdpPage::open_login(endpoint, target)?;
+            Ok((Box::new(page), "cdp", origin, step))
+        };
+        match via {
+            AgentBrowser::Extension => extension(),
+            AgentBrowser::Cdp { endpoint, target } => direct(endpoint.as_deref(), target.as_deref()),
+            // エージェントが動かすブラウザは、たいていデバッグ接続を受け付けている。まずそこを探す。
+            // そこにログイン画面がなく、拡張がつながっていれば、拡張のあるブラウザを見る。
+            AgentBrowser::Auto => match direct(None, None) {
+                Err(cdp::OpenError::Failed(first)) if self.channel.connected() => extension().map_err(|second| match second {
+                    cdp::OpenError::Failed(ErrorCode::NoBrowser) => first.into(),
+                    other => other,
+                }),
+                found => found,
+            },
+        }
     }
 
     fn fill_inner(
@@ -288,15 +478,12 @@ impl Gateway {
             VaultState::Locked => return Err(ErrorCode::Locked),
             VaultState::Unlocked => {}
         }
-        let mut page: Box<dyn Page + '_> = match via {
-            AgentBrowser::Extension => Box::new(ExtensionPage { channel: &self.channel, tab: None }),
-            AgentBrowser::Cdp { endpoint, target } => match cdp::CdpPage::open(endpoint, target.as_deref()) {
-                Ok(page) => Box::new(page),
-                Err(cdp::OpenError::Choose(pages)) => return Ok(Response::AgentPages { pages }),
-                Err(cdp::OpenError::Failed(code)) => return Err(code),
-            },
+        let (mut page, via, origin, mut step) = match self.find_login(via) {
+            Ok(found) => found,
+            Err(cdp::OpenError::Choose(pages)) => return Ok(Response::AgentPages { pages }),
+            Err(cdp::OpenError::Failed(code)) => return Err(code),
         };
-        let (origin, step) = page.locate()?;
+        record.via = via;
         // 正規化して変わる値や、対象外のページ（https 以外など）は受け付けない。
         if web_origin(&origin).as_deref() != Some(origin.as_str()) {
             return Err(ErrorCode::UnsupportedPage);
@@ -310,7 +497,6 @@ impl Gateway {
             .filter(|i| web_origin(&i.url).as_deref() == Some(origin.as_str()))
             .collect();
         // すでに許可されたログインの続きなら、その項目を使う。
-        let via = via_name(via);
         let granted = {
             let grant = self.grant.lock().unwrap_or_else(|e| e.into_inner());
             grant.as_ref().filter(|g| g.covers(agent, via, &origin, step) && wanted.is_none_or(|w| w == g.item)).map(|g| g.item.clone())
@@ -338,6 +524,22 @@ impl Gateway {
             let grant = Grant { agent: agent.to_owned(), via, origin: origin.clone(), item: item.id.clone(), until: Instant::now() + GRANT, used: Vec::new() };
             *self.grant.lock().unwrap_or_else(|e| e.into_inner()) = Some(grant);
         }
+        // 許可をもらったばかりで、送信まで任されているなら、エージェントが見ていない別のタブで最後まで進める。
+        if submit && granted.is_none() {
+            match sign_in_apart(host, page.as_mut(), &origin, &item, step)? {
+                Apart::Done(filled, end) => {
+                    // このログインは終わり。続きを頼まれたら、もう一度利用者に聞く。
+                    *self.grant.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    record.step = filled.last().map(|s| s.name());
+                    let steps = filled.iter().map(|s| s.name().to_owned()).collect();
+                    return Ok(Response::AgentSignedIn { origin, title: item.title, username: item.username, steps, outcome: end.name().into() });
+                }
+                Apart::InPlace(now) => {
+                    step = now;
+                    record.step = Some(step.name());
+                }
+            }
+        }
         let secret = match step {
             Step::Username => None,
             Step::Password => Some(host.password(&item).ok_or(ErrorCode::NotFound)?),
@@ -355,14 +557,22 @@ impl Gateway {
     fn passkey(&self, host: &Arc<dyn Host>, agent: &str, via: &AgentBrowser) -> Response {
         let mut record =
             Record { agent: agent.to_owned(), via: via_name(via), origin: None, title: None, username: None, step: Some("passkey"), outcome: String::new() };
-        let result = match via {
-            // 拡張のあるブラウザでは、拡張がいつでもページの依頼を中継している。
-            AgentBrowser::Extension if self.channel.await_connection(CONNECT) => Ok(String::new()),
-            AgentBrowser::Extension => Err(ErrorCode::NoBrowser),
-            AgentBrowser::Cdp { .. } if host.state() != VaultState::Unlocked => {
+        // 拡張のあるブラウザでは、拡張がいつでもページの依頼を中継している。
+        let extension = matches!(via, AgentBrowser::Extension) && self.channel.await_connection(CONNECT)
+            || matches!(via, AgentBrowser::Auto) && self.channel.connected();
+        let direct = match via {
+            AgentBrowser::Extension => None,
+            AgentBrowser::Cdp { endpoint, target } => Some((endpoint.as_deref(), target.as_deref())),
+            AgentBrowser::Auto => Some((None, None)),
+        };
+        // 拡張のないブラウザでは、デバッグ接続でページの依頼を受ける。（ページの場所、受け付ける秒数）
+        let watching: Result<(String, u64), ErrorCode> = match direct {
+            None if extension => Ok((String::new(), 0)),
+            None => Err(ErrorCode::NoBrowser),
+            Some(_) if host.state() != VaultState::Unlocked => {
                 Err(if host.state() == VaultState::Locked { ErrorCode::Locked } else { ErrorCode::NoVault })
             }
-            AgentBrowser::Cdp { endpoint, target } => {
+            Some((endpoint, target)) => {
                 let (watcher, name) = (Arc::clone(host), agent.to_owned());
                 let handler = move |request: Request| {
                     let response = watcher.passkey(&name, &request);
@@ -379,8 +589,10 @@ impl Gateway {
                     watcher.record(&Record { agent: name.clone(), via: "cdp", origin, title: None, username: None, step: Some("passkey"), outcome });
                     response
                 };
-                match cdp::watch(endpoint, target.as_deref(), &self.watches, MAX_WATCHES, WATCH, Box::new(handler)) {
-                    Ok(origin) => Ok(origin),
+                match cdp::watch(endpoint, target, &self.watches, MAX_WATCHES, WATCH, Box::new(handler)) {
+                    Ok(origin) => Ok((origin, WATCH.as_secs())),
+                    // おまかせで、デバッグ接続のブラウザを決められなくても、拡張がつながっていればそれで足りる。
+                    Err(_) if extension => Ok((String::new(), 0)),
                     Err(cdp::OpenError::Choose(pages)) => {
                         record.outcome = "choose_page".into();
                         host.record(&record);
@@ -390,10 +602,9 @@ impl Gateway {
                 }
             }
         };
-        let response = match result {
-            Ok(origin) => {
+        let response = match watching {
+            Ok((origin, seconds)) => {
                 record.origin = Some(origin.clone()).filter(|o| !o.is_empty());
-                let seconds = if matches!(via, AgentBrowser::Cdp { .. }) { WATCH.as_secs() } else { 0 };
                 Response::AgentWatching { origin, seconds }
             }
             Err(code) => Response::error(code),
@@ -476,33 +687,200 @@ mod tests {
     /// 入力の作業で受け取った（ユーザー名、パスワード、確認コード）。
     type Filled = (Option<String>, Option<String>, Option<String>);
 
+    /// エージェントのタブと、ログインを進める別のタブ。
+    const AGENT_TAB: i64 = 5;
+    const APART_TAB: i64 = 9;
+
+    /// 拡張の役の、別のタブのふるまい。
+    #[derive(Clone, Copy)]
+    struct ApartScript {
+        /// 別のタブが求めるもの。開いたとき、そのあとは送信のたびに、順に答える（尽きたら "no_field"）。
+        /// 空なら、別のタブは開けない。
+        asks: &'static [&'static str],
+        /// 別のタブを片付けたあと、エージェントのタブが求めるもの。
+        after: &'static str,
+    }
+
+    /// 別のタブを開けない拡張。エージェントのタブに入力する、これまでの形になる。
+    const IN_PLACE: ApartScript = ApartScript { asks: &[], after: "no_field" };
+
     /// 拡張の役。前面のタブは `origin` にあり、聞かれるたびに `steps` を順に答える（尽きたら最後のものを繰り返す）。
-    /// 作業が来なくなったら、受け取った入力を返して終わる。
+    /// 作業が来なくなったら、エージェントのタブで受け取った入力を返して終わる。
     fn extension(gateway: &Arc<Gateway>, origin: &'static str, steps: &'static [&'static str]) -> std::thread::JoinHandle<Vec<Filled>> {
+        let both = extension_apart(gateway, origin, steps, IN_PLACE);
+        std::thread::spawn(move || both.join().unwrap().0)
+    }
+
+    /// 拡張の役。（エージェントのタブで受け取った入力、別のタブで受け取った入力と片付けの記録）を返す。
+    fn extension_apart(
+        gateway: &Arc<Gateway>,
+        origin: &'static str,
+        steps: &'static [&'static str],
+        apart: ApartScript,
+    ) -> std::thread::JoinHandle<(Vec<Filled>, Vec<String>)> {
         let gateway = Arc::clone(gateway);
         // 先に 1 回「待つ」を出して、つながっていることにする。
         gateway.channel.wait(Duration::from_millis(1));
         std::thread::spawn(move || {
             let (_, host) = fake(true);
-            let (mut filled, mut asked) = (Vec::new(), 0);
+            let (mut filled, mut log, mut asked, mut seen, mut open) = (Vec::new(), Vec::new(), 0, 0, false);
+            let next = |seen: &mut usize| {
+                *seen += 1;
+                apart.asks.get(*seen - 1).copied().unwrap_or("no_field")
+            };
             loop {
                 match gateway.handle(&host, &envelope(EXTENSION, Request::AgentWait)).unwrap() {
-                    Response::AgentJob { job, action, tab, origin: to, username, password, code, .. } => {
-                        let result = if action == "locate" {
-                            let step = steps[asked.min(steps.len() - 1)];
-                            asked += 1;
-                            Request::AgentResult { job, origin: Some(origin.into()), tab: Some(5), outcome: Some(step.into()) }
-                        } else {
-                            assert_eq!((tab, to.as_deref()), (Some(5), Some(origin)));
-                            filled.push((username, password, code));
-                            Request::AgentResult { job, origin: None, tab: None, outcome: Some("submitted".into()) }
+                    Response::AgentJob { job, action, tab, origin: to, username, password, code, other, carry, .. } => {
+                        let answer = |tab: Option<i64>, outcome: &str| Request::AgentResult {
+                            job,
+                            origin: Some(origin.into()),
+                            tab,
+                            outcome: Some(outcome.into()),
+                        };
+                        let result = match action.as_str() {
+                            "locate" => {
+                                let step = steps[asked.min(steps.len() - 1)];
+                                asked += 1;
+                                answer(Some(AGENT_TAB), step)
+                            }
+                            "isolate" if apart.asks.is_empty() => Request::AgentResult { job, origin: None, tab: None, outcome: None },
+                            "isolate" => {
+                                assert_eq!((tab, to.as_deref(), open), (Some(AGENT_TAB), Some(origin), false));
+                                open = true;
+                                log.push("open".to_owned());
+                                answer(Some(APART_TAB), next(&mut seen))
+                            }
+                            "settle" => {
+                                assert_eq!((tab, open), (Some(APART_TAB), true));
+                                answer(None, next(&mut seen))
+                            }
+                            "finish" => {
+                                assert_eq!((tab, other, open), (Some(APART_TAB), Some(AGENT_TAB), true));
+                                open = false;
+                                log.push(format!("close carry={carry}"));
+                                answer(None, apart.after)
+                            }
+                            _ => {
+                                assert_eq!(to.as_deref(), Some(origin));
+                                if tab == Some(APART_TAB) {
+                                    assert!(open, "the tab apart is filled only while it is open");
+                                    let what = [("username", &username), ("password", &password), ("code", &code)];
+                                    log.extend(what.iter().filter_map(|(name, value)| value.as_ref().map(|v| format!("{name}={v}"))));
+                                } else {
+                                    assert_eq!(tab, Some(AGENT_TAB));
+                                    filled.push((username, password, code));
+                                }
+                                Request::AgentResult { job, origin: None, tab: None, outcome: Some("submitted".into()) }
+                            }
                         };
                         gateway.handle(&host, &envelope(EXTENSION, result)).unwrap();
                     }
-                    _ => return filled,
+                    _ => {
+                        assert!(!open, "the tab apart is closed before the work ends");
+                        return (filled, log);
+                    }
                 }
             }
         })
+    }
+
+    fn signed_in(steps: &[&str], outcome: &str) -> Response {
+        Response::AgentSignedIn {
+            origin: "https://shop.example".into(),
+            title: "Shop".into(),
+            username: "Shop-user".into(),
+            steps: steps.iter().map(|s| (*s).to_owned()).collect(),
+            outcome: outcome.into(),
+        }
+    }
+
+    #[test]
+    fn a_whole_login_runs_in_a_tab_apart_with_one_approval() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (fake, host) = fake(true);
+        let script = ApartScript { asks: &["username", "password", "code"], after: "no_field" };
+        let ext = extension_apart(&gateway, "https://shop.example", &["username"], script);
+        let response = gateway.handle(&host, &fill_request(None)).unwrap();
+        assert_eq!(response, signed_in(&["username", "password", "code"], "signed_in"));
+        assert!(!serde_json::to_string(&response).unwrap().contains("secret"));
+        let (in_place, log) = ext.join().unwrap();
+        // エージェントのタブには、何も入力していない。
+        assert!(in_place.is_empty());
+        assert_eq!(
+            log,
+            ["open", "username=Shop-user", "username=Shop-user", "password=secret-1", "code=123456", "close carry=true"]
+        );
+        assert_eq!(fake.asked.lock().unwrap().len(), 1);
+        let records = fake.records.lock().unwrap();
+        assert_eq!((records.len(), records[0].outcome.as_str(), records[0].step), (1, "signed_in", Some("code")));
+        // 許可は使い切り。続きを頼まれたら、もう一度聞く。
+        assert!(gateway.grant.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_login_the_site_does_not_accept_is_reported_and_not_retried() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (fake, host) = fake(true);
+        // パスワードを送ったあと、もう一度パスワードを求められる。
+        let script = ApartScript { asks: &["password", "password"], after: "password" };
+        let ext = extension_apart(&gateway, "https://shop.example", &["password"], script);
+        assert_eq!(gateway.handle(&host, &fill_request(None)).unwrap(), signed_in(&["password"], "still_asking"));
+        let (in_place, log) = ext.join().unwrap();
+        assert!(in_place.is_empty());
+        assert_eq!(log, ["open", "username=Shop-user", "password=secret-1", "close carry=true"]);
+        assert_eq!(fake.asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_code_the_item_cannot_make_stops_the_login_at_the_code_step() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (_, host) = fake(true);
+        let script = ApartScript { asks: &["password", "code"], after: "code" };
+        let ext = extension_apart(&gateway, "https://bank.example", &["password"], script);
+        let response = gateway.handle(&host, &fill_request(Some("2"))).unwrap();
+        assert!(matches!(&response, Response::AgentSignedIn { steps, outcome, .. } if steps == &["password"] && outcome == "needs_code"));
+        let (in_place, log) = ext.join().unwrap();
+        assert!(in_place.is_empty());
+        assert_eq!(log, ["open", "username=Bank-user", "password=secret-2", "close carry=true"]);
+    }
+
+    #[test]
+    fn a_site_that_shows_no_form_in_another_tab_is_filled_in_place() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (_, host) = fake(true);
+        // 別のタブで開き直すと、ログイン画面にならない。
+        let script = ApartScript { asks: &["no_field"], after: "no_field" };
+        let ext = extension_apart(&gateway, "https://shop.example", &["password"], script);
+        assert_eq!(gateway.handle(&host, &fill_request(None)).unwrap(), filled("https://shop.example", "Shop", "password"));
+        let (in_place, log) = ext.join().unwrap();
+        assert_eq!(in_place, vec![(Some("Shop-user".to_owned()), Some("secret-1".to_owned()), None)]);
+        // 別のタブには何も入れず、エージェントのタブも動かさない。
+        assert_eq!(log, ["open", "close carry=false"]);
+    }
+
+    #[test]
+    fn a_site_whose_session_stays_in_its_tab_is_filled_in_place_afterwards() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (fake, host) = fake(true);
+        // 別のタブではログインできたが、エージェントのタブは、まだパスワードを求めている。
+        let script = ApartScript { asks: &["password"], after: "password" };
+        let ext = extension_apart(&gateway, "https://shop.example", &["password"], script);
+        assert_eq!(gateway.handle(&host, &fill_request(None)).unwrap(), filled("https://shop.example", "Shop", "password"));
+        let (in_place, log) = ext.join().unwrap();
+        assert_eq!(in_place, vec![(Some("Shop-user".to_owned()), Some("secret-1".to_owned()), None)]);
+        assert_eq!(log, ["open", "username=Shop-user", "password=secret-1", "close carry=true"]);
+        // 利用者に聞くのは 1 回だけ。
+        assert_eq!(fake.asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_denied_login_opens_no_tab() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (_, host) = fake(false);
+        let script = ApartScript { asks: &["password"], after: "no_field" };
+        let ext = extension_apart(&gateway, "https://shop.example", &["password"], script);
+        assert_eq!(gateway.handle(&host, &fill_request(None)).unwrap(), Response::error(ErrorCode::Denied));
+        assert_eq!(ext.join().unwrap(), (vec![], vec![]));
     }
 
     fn filled(origin: &str, title: &str, step: &str) -> Response {
@@ -640,7 +1018,7 @@ mod tests {
         let locked: Arc<dyn Host> = Arc::new(FakeHost { state: VaultState::Locked, allow: true, asked: Mutex::default(), records: Mutex::default() });
         assert_eq!(gateway.handle(&locked, &fill_request(None)), Some(Response::error(ErrorCode::Locked)));
         // この端末の外のデバッグ接続では、パスキーも受け付けない。
-        let far = AgentBrowser::Cdp { endpoint: "http://192.168.1.5:9222".into(), target: None };
+        let far = AgentBrowser::Cdp { endpoint: Some("http://192.168.1.5:9222".into()), target: None };
         assert_eq!(gateway.handle(&host, &envelope("agent:test", Request::AgentPasskey { via: far })), Some(Response::error(ErrorCode::BadRequest)));
     }
 }

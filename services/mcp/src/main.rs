@@ -23,10 +23,13 @@ const TOOL: &str = "nohack_fill_login";
 const PASSKEY_TOOL: &str = "nohack_passkey";
 
 const INSTRUCTIONS: &str = "NoHack is the user's password manager. When a page you are driving asks you to sign in, \
-do not ask the user for credentials: use these tools. nohack_fill_login types whatever the page is asking for right \
-now (a username, a password, or a one-time 2FA code) into the page itself after the user approves; call it again on \
-each following step of the same login. You never receive the password or the code, so do not try to read them back \
-from the page. If the site offers passkey sign-in, prefer it: call nohack_passkey once, then start the site's passkey \
+do not ask the user for credentials: use these tools. Open the site's sign-in form, then call nohack_fill_login once, \
+with no arguments (NoHack finds your browser and the page showing the sign-in form by itself): \
+after the user approves, NoHack signs in for you in a separate background tab (username, password and one-time 2FA \
+code, as the site asks for them), closes that tab, and moves your page on to where the sign-in ended, already signed \
+in. Do not open, inspect or touch other tabs while it runs. On sites where that is not possible it types into your \
+page instead, one step per call, and says so. You never receive the password or the code, so do not try to read them \
+back from any page. If the site offers passkey sign-in, prefer it: call nohack_passkey once, then start the site's passkey \
 sign-in; NoHack signs after the user approves and the secret key never reaches the browser or you. NoHack decides \
 which account to use from the page's real address as reported by the browser, never from what you tell it.";
 
@@ -35,16 +38,18 @@ fn browser_properties() -> Value {
         "browser": {
             "type": "string",
             "enum": ["extension", "cdp"],
-            "description": "How NoHack reaches the browser. \"extension\": the browser has the NoHack extension; the \
-front tab is used. \"cdp\": a browser you launched with remote debugging; set cdp_endpoint."
+            "description": "Normally leave this out: NoHack finds the browser itself (a browser on this machine that \
+accepts remote debugging, as agent browsers do, or else a browser with the NoHack extension). Set \"cdp\" or \
+\"extension\" only to force one."
         },
         "cdp_endpoint": {
             "type": "string",
-            "description": "For browser=cdp: the debugging address on this machine, e.g. http://127.0.0.1:9222."
+            "description": "Only when a previous answer listed pages with an endpoint, or to pick one of several \
+browsers: the debugging address on this machine, e.g. http://127.0.0.1:9222."
         },
         "page": {
             "type": "string",
-            "description": "For browser=cdp with several pages open: the page id, or the start of its URL."
+            "description": "Only when a previous answer listed several pages: the page id, or the start of its URL."
         }
     })
 }
@@ -56,7 +61,7 @@ fn passkey_tool() -> Value {
 start the site's passkey sign-in (or passkey registration). With browser=cdp NoHack then answers the page's passkey \
 requests for the next 10 minutes, across navigations in that page; with browser=extension the extension already does. \
 The user must approve each passkey use in NoHack. Only the signature reaches the page.",
-        "inputSchema": { "type": "object", "properties": browser_properties(), "required": ["browser"] }
+        "inputSchema": { "type": "object", "properties": browser_properties() }
     })
 }
 
@@ -77,13 +82,14 @@ fn tool() -> Value {
     }
     json!({
         "name": TOOL,
-        "description": "Fill what the sign-in page that is currently open asks for (the username, the password, or \
-the one-time 2FA code of the user's saved login) and submit it. Call it once per step: for a login that asks for the \
-username first, then the password, then a code, call it three times as each step appears. The user approves the login \
-in NoHack once; that approval covers the following steps of the same login for 3 minutes. Returns only which step was \
-filled and which account was used; secrets are never returned. If it answers with a list of accounts or pages, call \
-it again with item_id or page set to one of them.",
-        "inputSchema": { "type": "object", "properties": properties, "required": ["browser"] }
+        "description": "Sign in on the site whose sign-in form is open in the page you are driving, with the user's \
+saved login. The user approves once in NoHack. NoHack then completes the whole sign-in (username, password, one-time \
+2FA code) in a separate background tab that it closes afterwards, and navigates your page to where the sign-in ended: \
+result \"signed_in\" means your page is now signed in, so just continue the task. On sites where a separate tab \
+cannot be used, it fills the step your page is asking for and submits it (result \"filled and submitted\"): then call \
+it again for each following step. Returns only what happened and which account was used; secrets are never returned. \
+If it answers with a list of accounts or pages, call it again with item_id or page set to one of them.",
+        "inputSchema": { "type": "object", "properties": properties }
     })
 }
 
@@ -97,8 +103,9 @@ fn explain(code: ErrorCode) -> &'static str {
         ErrorCode::UnsupportedPage => "This page cannot be filled (it must be an https page, or localhost).",
         ErrorCode::NotFound => "NoHack has no saved login for the site this page is on. Do not try other sites' logins; tell the user.",
         ErrorCode::Denied => "The user did not approve this request (or did not answer in time). Do not retry unless the user asks.",
-        ErrorCode::NoBrowser => "NoHack could not reach the browser. For browser=extension the NoHack extension must be installed \
-and the page must be the front tab; for browser=cdp check cdp_endpoint.",
+        ErrorCode::NoBrowser => "NoHack could not find your browser. It looks for a browser on this machine that accepts remote \
+debugging (started with --remote-debugging-port), or one with the NoHack extension installed. If yours listens on a known \
+debugging address, pass it as cdp_endpoint.",
         ErrorCode::NoField => "No visible username, password or one-time-code field was found on the page. Open the sign-in form first, then try again.",
         ErrorCode::NoCode => "The page asks for a one-time code, but this account has no 2FA setup saved in NoHack. Ask the user to enter the code themselves.",
         ErrorCode::Navigated => "The page changed while waiting for approval. Go back to the login form and try again.",
@@ -125,11 +132,13 @@ fn request(tool: &str, arguments: &Value) -> Result<Request, String> {
     let text = |key: &str| arguments.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let via = match arguments.get("browser").and_then(Value::as_str) {
         Some("extension") => AgentBrowser::Extension,
-        Some("cdp") => AgentBrowser::Cdp {
-            endpoint: text("cdp_endpoint").ok_or("cdp_endpoint is required when browser is \"cdp\".")?,
-            target: text("page"),
-        },
-        _ => return Err("browser must be \"extension\" or \"cdp\".".into()),
+        Some("cdp") => AgentBrowser::Cdp { endpoint: text("cdp_endpoint"), target: text("page") },
+        // ブラウザを言わなければ、おまかせ。接続先やページを言っていれば、デバッグ接続のブラウザのこと。
+        None | Some("") | Some("auto") if text("cdp_endpoint").is_some() || text("page").is_some() => {
+            AgentBrowser::Cdp { endpoint: text("cdp_endpoint"), target: text("page") }
+        }
+        None | Some("") | Some("auto") => AgentBrowser::Auto,
+        _ => return Err("browser must be \"extension\", \"cdp\" or left out.".into()),
     };
     if tool == PASSKEY_TOOL {
         return Ok(Request::AgentPasskey { via });
@@ -143,8 +152,33 @@ fn describe(response: &Response) -> (String, bool) {
     match response {
         Response::AgentFilled { origin, title, username, step, outcome } => {
             let done = if outcome == "submitted" { "filled and submitted" } else { "filled (not submitted)" };
-            let next = "If the page now asks for the next step (password or one-time code), call this tool again.";
+            let next = "This was typed into your page (a separate tab could not be used on this site). If the page now asks for the next step (password or one-time code), call this tool again.";
             (json!({ "result": done, "step": step, "site": origin, "account": title, "username": username, "next": next }).to_string(), false)
+        }
+        Response::AgentSignedIn { origin, title, username, steps, outcome } => {
+            let (result, next, failed) = match outcome.as_str() {
+                "signed_in" => (
+                    "signed_in",
+                    "The sign-in was completed in a separate tab and your page was moved to where it ended. Look at your page and continue the task. Do not sign in again.",
+                    false,
+                ),
+                "still_asking" => (
+                    "not_accepted",
+                    "The site asked for the same thing again, so it probably did not accept the saved login. Do not retry; tell the user the saved login for this site may be out of date.",
+                    true,
+                ),
+                "needs_code" => (
+                    "needs_code",
+                    "The site now asks for a one-time code, and this account has no 2FA setup saved in NoHack. Your page was moved to that step. Ask the user to enter the code themselves.",
+                    true,
+                ),
+                _ => (
+                    "submitted",
+                    "The sign-in was submitted in a separate tab, but NoHack could not read the page that followed. Look at your page to see whether you are signed in.",
+                    false,
+                ),
+            };
+            (json!({ "result": result, "steps": steps, "site": origin, "account": title, "username": username, "next": next }).to_string(), failed)
         }
         Response::AgentWatching { seconds: 0, .. } => (
             json!({ "result": "ready", "next": "The NoHack extension handles passkeys in this browser. Start the site's passkey sign-in now; the user will be asked to approve." })
@@ -166,8 +200,14 @@ fn describe(response: &Response) -> (String, bool) {
             .to_string(),
             false,
         ),
+        // 複数のブラウザにまたがるときは、接続先だけが届く（ほかのブラウザのページの場所は届かない）。
+        Response::AgentPages { pages } if pages.iter().all(|page| page.id.is_empty()) => {
+            let browsers: Vec<&str> = pages.iter().filter_map(|page| page.endpoint.as_deref()).collect();
+            let next = "Several browsers on this machine accept remote debugging. Call again with cdp_endpoint set to the one you are driving.";
+            (json!({ "result": "choose_browser", "browsers": browsers, "next": next }).to_string(), false)
+        }
         Response::AgentPages { pages } => (
-            json!({ "result": "choose_page", "pages": pages, "next": "Call again with page set to the id of the page that shows the login form." })
+            json!({ "result": "choose_page", "pages": pages, "next": "NoHack found several candidate pages. Call again with page set to the id of the one you are driving (and cdp_endpoint set to its endpoint, if one is listed)." })
                 .to_string(),
             false,
         ),
@@ -286,7 +326,7 @@ mod tests {
         assert_eq!(
             request(TOOL, &json!({ "browser": "cdp", "cdp_endpoint": "http://127.0.0.1:9222", "page": "ABC", "submit": false })),
             Ok(Request::AgentFill {
-                via: AgentBrowser::Cdp { endpoint: "http://127.0.0.1:9222".into(), target: Some("ABC".into()) },
+                via: AgentBrowser::Cdp { endpoint: Some("http://127.0.0.1:9222".into()), target: Some("ABC".into()) },
                 item: None,
                 submit: false
             })
@@ -297,10 +337,21 @@ mod tests {
         );
         assert_eq!(
             request(PASSKEY_TOOL, &json!({ "browser": "cdp", "cdp_endpoint": "http://127.0.0.1:9222" })),
-            Ok(Request::AgentPasskey { via: AgentBrowser::Cdp { endpoint: "http://127.0.0.1:9222".into(), target: None } })
+            Ok(Request::AgentPasskey { via: AgentBrowser::Cdp { endpoint: Some("http://127.0.0.1:9222".into()), target: None } })
         );
-        assert!(request(TOOL, &json!({ "browser": "cdp" })).is_err());
-        assert!(request(PASSKEY_TOOL, &json!({})).is_err());
+        // 接続先を省くと、アプリがこの端末のブラウザを探す。
+        let found = AgentBrowser::Cdp { endpoint: None, target: None };
+        assert_eq!(request(TOOL, &json!({ "browser": "cdp" })), Ok(Request::AgentFill { via: found, item: None, submit: true }));
+    }
+
+    #[test]
+    fn the_browser_can_be_left_to_nohack() {
+        assert_eq!(request(TOOL, &json!({})), Ok(Request::AgentFill { via: AgentBrowser::Auto, item: None, submit: true }));
+        assert_eq!(request(PASSKEY_TOOL, &json!({})), Ok(Request::AgentPasskey { via: AgentBrowser::Auto }));
+        // ページだけ言われたら、デバッグ接続のブラウザを探して、そのページを使う。
+        let chosen = AgentBrowser::Cdp { endpoint: None, target: Some("ABC".into()) };
+        assert_eq!(request(TOOL, &json!({ "page": "ABC" })), Ok(Request::AgentFill { via: chosen, item: None, submit: true }));
+        assert!(request(TOOL, &json!({ "browser": "firefox" })).is_err());
     }
 
     #[test]
@@ -320,5 +371,17 @@ mod tests {
         let (text, failed) = describe(&Response::Credentials { username: "me".into(), password: "hunter2".into() });
         assert!(failed && !text.contains("hunter2"));
         assert!(describe(&Response::error(ErrorCode::Denied)).1);
+        let apart = |outcome: &str| {
+            describe(&Response::AgentSignedIn {
+                origin: "https://shop.example".into(),
+                title: "Shop".into(),
+                username: "me".into(),
+                steps: vec!["username".into(), "password".into()],
+                outcome: outcome.into(),
+            })
+        };
+        let (text, failed) = apart("signed_in");
+        assert!(!failed && text.contains("\"result\":\"signed_in\"") && text.contains("[\"username\",\"password\"]"));
+        assert!(apart("still_asking").1 && apart("needs_code").1 && !apart("unknown").1);
     }
 }

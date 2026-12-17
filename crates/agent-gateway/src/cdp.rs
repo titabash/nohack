@@ -20,6 +20,14 @@ use serde_json::{json, Value};
 use tungstenite::{Message, WebSocket};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
+/// ページが落ち着くのを待つ、いちばん長い時間。
+const ARRIVE: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_millis(250);
+/// 欄が見えているページを、落ち着いたと見なすまでの時間。
+const SETTLED: Duration = Duration::from_millis(600);
+/// 欄のないページを、ログインが済んだと見なすまでの時間。読み込み直したページと、同じ読み込みのままのページ。
+const NO_FIELD: Duration = Duration::from_millis(1200);
+const NO_FIELD_SAME_PAGE: Duration = Duration::from_millis(2500);
 
 pub enum OpenError {
     /// ページが複数あって、どれか決められない。
@@ -49,6 +57,96 @@ fn connect(host: &str, port: u16) -> Option<TcpStream> {
     stream.set_read_timeout(Some(TIMEOUT)).ok()?;
     stream.set_write_timeout(Some(TIMEOUT)).ok()?;
     Some(stream)
+}
+
+/// プロセスのコマンドラインから、デバッグ接続のポートを取り出す。ブラウザ本体でなければ None。
+/// `--remote-debugging-port=0`（空いているポートを使う）のときは、プロファイルの置き場にブラウザが書く
+/// `DevToolsActivePort` から読む。`read` は、そのファイルを読む関数。
+fn debugging_port(command: &str, read: &dyn Fn(&std::path::Path) -> Option<String>) -> Option<u16> {
+    // 描画などの子プロセスは対象外。
+    if command.contains("--type=") {
+        return None;
+    }
+    let value = |flag: &str| command.split_once(flag).map(|(_, rest)| rest);
+    let digits: String = value("--remote-debugging-port=")?.chars().take_while(char::is_ascii_digit).collect();
+    match digits.parse::<u16>().ok()? {
+        0 => {
+            let rest = value("--user-data-dir=")?;
+            // 引用符つきならその中。そうでなければ、次のオプションの手前まで（場所に空白が入ることがある）。
+            let dir = match rest.strip_prefix('"') {
+                Some(quoted) => quoted.split('"').next()?,
+                None => rest.split(" --").next()?.trim(),
+            };
+            let file = read(&std::path::Path::new(dir).join("DevToolsActivePort"))?;
+            file.lines().next()?.trim().parse().ok().filter(|port| *port != 0)
+        }
+        port => Some(port),
+    }
+}
+
+/// 動いているプロセスのコマンドライン。
+fn process_commands() -> Vec<String> {
+    use std::process::{Command, Stdio};
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new("/bin/ps");
+        command.args(["-axww", "-o", "command="]);
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }"]);
+        command
+    };
+    let Ok(output) = command.stdin(Stdio::null()).stderr(Stdio::null()).output() else { return Vec::new() };
+    String::from_utf8_lossy(&output.stdout).lines().map(str::to_owned).collect()
+}
+
+/// この端末で、デバッグ接続を受け付けているブラウザのポート。
+fn discover() -> Vec<u16> {
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).ok();
+    let mut ports: Vec<u16> = process_commands().iter().filter_map(|command| debugging_port(command, &read)).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+const LOCALHOST: &str = "127.0.0.1";
+
+/// 探す先のブラウザ。`endpoint` があればそれだけ。なければ、この端末で見つかったもの全部。
+fn browsers(endpoint: Option<&str>) -> Result<Vec<(String, u16)>, ErrorCode> {
+    match endpoint.filter(|e| !e.is_empty()) {
+        Some(endpoint) => Ok(vec![local_endpoint(endpoint).ok_or(ErrorCode::BadRequest)?]),
+        None => Ok(discover().into_iter().map(|port| (LOCALHOST.to_owned(), port)).collect()),
+    }
+}
+
+/// ブラウザのページのうち、Web のページ（入力の対象になりうるもの）。どのブラウザのものかを付ける。
+fn web_pages(browsers: &[(String, u16)]) -> Vec<(String, u16, AgentPage)> {
+    let mut all = Vec::new();
+    for (host, port) in browsers {
+        for mut page in pages(host, *port).unwrap_or_default() {
+            if web_origin(&page.url).is_some() {
+                page.endpoint = Some(format!("http://{host}:{port}"));
+                all.push((host.clone(), *port, page));
+            }
+        }
+    }
+    all
+}
+
+/// 候補が複数あって決められないときの答え。
+/// 候補が 1 つのブラウザの中ならページの一覧。複数のブラウザにまたがるなら、ブラウザの接続先だけ
+/// （エージェントが動かしていないブラウザで開いているページの場所を、エージェントに教えないため）。
+fn choose(candidates: Vec<AgentPage>) -> OpenError {
+    let mut endpoints: Vec<Option<String>> = candidates.iter().map(|page| page.endpoint.clone()).collect();
+    endpoints.sort();
+    endpoints.dedup();
+    if endpoints.len() <= 1 {
+        return OpenError::Choose(candidates);
+    }
+    OpenError::Choose(endpoints.into_iter().map(|endpoint| AgentPage { id: String::new(), url: String::new(), endpoint }).collect())
 }
 
 /// 開いているページの一覧（`/json/list`）。
@@ -82,7 +180,7 @@ fn pages(host: &str, port: u16) -> Option<Vec<AgentPage>> {
     Some(
         list.iter()
             .filter(|t| t["type"] == "page")
-            .filter_map(|t| Some(AgentPage { id: t["id"].as_str()?.to_owned(), url: t["url"].as_str()?.to_owned() }))
+            .filter_map(|t| Some(AgentPage { id: t["id"].as_str()?.to_owned(), url: t["url"].as_str()?.to_owned(), endpoint: None }))
             .collect(),
     )
 }
@@ -122,31 +220,136 @@ pub struct CdpPage {
     events: VecDeque<Value>,
     /// 許可を待つ前に見た、一番上のフレーム（ID と、読み込みの ID）。
     frame: Option<(String, String)>,
+    host: String,
+    port: u16,
+    /// ページ（タブ）の ID。
+    id: String,
+    /// ログインを進めている別のタブ。
+    apart: Option<Box<CdpPage>>,
+    /// 最後に入力した段階。
+    asked: Option<Step>,
+}
+
+/// ある時点のページ: 一番上のフレーム（ID と、読み込みの ID）、場所、読み込みが済んだか、求めているもの。
+#[derive(Clone, PartialEq, Eq)]
+struct Look {
+    frame: (String, String),
+    origin: Option<String>,
+    complete: bool,
+    step: Option<Step>,
 }
 
 impl CdpPage {
-    pub fn open(endpoint: &str, target: Option<&str>) -> Result<Self, OpenError> {
-        let (host, port) = local_endpoint(endpoint).ok_or(ErrorCode::BadRequest)?;
-        let pages = pages(&host, port).ok_or(ErrorCode::NoBrowser)?;
-        let page = match target {
-            Some(t) if !t.is_empty() => pages.iter().find(|p| p.id == t).or_else(|| {
-                let mut by_url = pages.iter().filter(|p| p.url.starts_with(t));
+    /// エージェントのページにつなぐ。`endpoint` を省くと、この端末のブラウザを探す。
+    /// `target`（ID か、URL の先頭）を省くと、Web のページが 1 つならそれ。決められなければ、候補を返す。
+    pub fn open(endpoint: Option<&str>, target: Option<&str>) -> Result<Self, OpenError> {
+        let pages = web_pages(&browsers(endpoint)?);
+        let page = match target.filter(|t| !t.is_empty()) {
+            Some(t) => pages.iter().find(|(_, _, p)| p.id == t).or_else(|| {
+                let mut by_url = pages.iter().filter(|(_, _, p)| p.url.starts_with(t));
                 by_url.next().filter(|_| by_url.next().is_none())
             }),
-            _ if pages.len() == 1 => pages.first(),
-            _ => None,
+            None if pages.len() == 1 => pages.first(),
+            None => None,
         };
-        let Some(page) = page else {
-            return Err(if pages.is_empty() { OpenError::Failed(ErrorCode::NoBrowser) } else { OpenError::Choose(pages) });
-        };
-        // ID は英数字だけのはず。URL に混ぜるので確かめる。
-        if !page.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        match page {
+            Some((host, port, page)) => Ok(Self::attach(host, *port, &page.id)?),
+            None if pages.is_empty() => Err(ErrorCode::NoBrowser.into()),
+            None => Err(choose(pages.into_iter().map(|(_, _, page)| page).collect())),
+        }
+    }
+
+    /// ログイン画面を開いているページにつなぐ。ページの場所と、求めているものも返す。
+    /// `target` を省くと、ログイン欄のあるページを探す。1 つならそれ。複数なら、候補を返す。
+    pub fn open_login(endpoint: Option<&str>, target: Option<&str>) -> Result<(Self, String, Step), OpenError> {
+        use super::Page;
+        if target.is_some_and(|t| !t.is_empty()) {
+            let mut page = Self::open(endpoint, target)?;
+            let (origin, step) = page.locate()?;
+            return Ok((page, origin, step));
+        }
+        let pages = web_pages(&browsers(endpoint)?);
+        if pages.is_empty() {
             return Err(ErrorCode::NoBrowser.into());
         }
-        let stream = connect(&host, port).ok_or(ErrorCode::NoBrowser)?;
-        let url = format!("ws://{host}:{port}/devtools/page/{}", page.id);
+        let mut found = Vec::new();
+        for (host, port, listed) in pages {
+            let Ok(mut page) = Self::attach(&host, port, &listed.id) else { continue };
+            if let Ok((origin, step)) = page.locate() {
+                found.push((page, origin, step, listed));
+            }
+        }
+        if found.len() > 1 {
+            return Err(choose(found.into_iter().map(|(_, _, _, listed)| listed).collect()));
+        }
+        // 欄のあるページがない。利用者に許可を求めずに断る。
+        let (page, origin, step, _) = found.pop().ok_or(ErrorCode::NoField)?;
+        Ok((page, origin, step))
+    }
+
+    /// ID で指したページにつなぐ。
+    fn attach(host: &str, port: u16, id: &str) -> Result<Self, ErrorCode> {
+        // ID は英数字だけのはず。URL に混ぜるので確かめる。
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(ErrorCode::NoBrowser);
+        }
+        let stream = connect(host, port).ok_or(ErrorCode::NoBrowser)?;
+        let url = format!("ws://{host}:{port}/devtools/page/{id}");
         let (socket, _) = tungstenite::client::client(url.as_str(), stream).map_err(|_| ErrorCode::NoBrowser)?;
-        Ok(Self { socket, next: 0, key: format!("{port}/{}", page.id), events: VecDeque::new(), frame: None })
+        Ok(Self {
+            socket,
+            next: 0,
+            key: format!("{port}/{id}"),
+            events: VecDeque::new(),
+            frame: None,
+            host: host.to_owned(),
+            port,
+            id: id.to_owned(),
+            apart: None,
+            asked: None,
+        })
+    }
+
+    /// いまのページの様子。移動の途中などで読めなければ None。
+    fn look(&mut self) -> Option<Look> {
+        let (id, loader, url) = self.frame().ok()?;
+        let frame = (id.clone(), loader);
+        let Some(origin) = web_origin(&url) else {
+            return Some(Look { frame, origin: None, complete: true, step: None });
+        };
+        let context = self.isolated_world(&id).ok()?;
+        let complete = self.evaluate(context, "document.readyState").ok()?.as_str() == Some("complete");
+        let step = self.page(context, "locate()").ok()?.as_str().and_then(Step::parse);
+        Some(Look { frame, origin: Some(origin), complete, step })
+    }
+
+    /// ページが落ち着くのを待って、その様子を返す。`changed` が真になる様子だけを「着いた」と見なす。
+    /// 欄のないページは、あとから欄が出てくることがあるので、`quiet` が答える時間だけ変わらないのを見てから決める。
+    fn arrive(&mut self, changed: &dyn Fn(&Look) -> bool, quiet: &dyn Fn(&Look) -> Duration) -> super::Seen {
+        let deadline = Instant::now() + ARRIVE;
+        let mut last: Option<Look> = None;
+        let mut candidate: Option<(Look, Instant)> = None;
+        while Instant::now() < deadline {
+            let look = self.look();
+            match &look {
+                Some(now) if now.complete && changed(now) => match &candidate {
+                    Some((seen, since)) if seen == now => {
+                        let wait = if now.step.is_some() { SETTLED } else { quiet(now) };
+                        if since.elapsed() >= wait {
+                            break;
+                        }
+                    }
+                    _ => candidate = Some((now.clone(), Instant::now())),
+                },
+                _ => candidate = None,
+            }
+            last = look;
+            std::thread::sleep(POLL);
+        }
+        let Some(look) = candidate.map(|(look, _)| look).or(last) else { return (None, None) };
+        // 続けて入力できるよう、見たフレームを覚えておく。
+        self.frame = Some(look.frame);
+        (look.origin, look.step)
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, ErrorCode> {
@@ -296,7 +499,7 @@ pub type PasskeyHandler = Box<dyn FnMut(Request) -> Response + Send>;
 /// 署名はアプリが行い、ページに渡るのは署名だけ。秘密鍵をブラウザに入れる方法（仮想の認証器）は、
 /// デバッグ接続から鍵を読めてしまうので使わない。
 pub fn watch(
-    endpoint: &str,
+    endpoint: Option<&str>,
     target: Option<&str>,
     watches: &Arc<Mutex<HashSet<String>>>,
     limit: usize,
@@ -346,7 +549,71 @@ pub fn watch(
     Ok(origin)
 }
 
+impl CdpPage {
+    /// 別のタブを閉じる。
+    fn close_apart(&mut self) -> Option<String> {
+        let mut apart = self.apart.take()?;
+        let url = apart.frame().ok().map(|(_, _, url)| url).filter(|url| web_origin(url).is_some());
+        let id = apart.id.clone();
+        drop(apart);
+        let _ = self.call("Target.closeTarget", json!({ "targetId": id }));
+        url
+    }
+}
+
 impl super::Page for CdpPage {
+    fn isolate(&mut self, origin: &str) -> Result<super::Seen, ErrorCode> {
+        let (_, _, url) = self.frame()?;
+        if web_origin(&url).as_deref() != Some(origin) {
+            return Err(ErrorCode::Navigated);
+        }
+        // 前面には出さない。エージェントのページの見た目は変えない。
+        let created = self.call("Target.createTarget", json!({ "url": url, "background": true }))?;
+        let id = created["targetId"].as_str().ok_or(ErrorCode::NoBrowser)?.to_owned();
+        let mut apart = match Self::attach(&self.host, self.port, &id) {
+            Ok(apart) => apart,
+            Err(code) => {
+                let _ = self.call("Target.closeTarget", json!({ "targetId": id }));
+                return Err(code);
+            }
+        };
+        let seen = apart.arrive(&|_| true, &|_| NO_FIELD_SAME_PAGE);
+        self.apart = Some(Box::new(apart));
+        Ok(seen)
+    }
+
+    fn settle(&mut self) -> super::Seen {
+        let Some(apart) = self.apart.as_mut() else { return (None, None) };
+        // 入力の前に見たページと、求めていたもの。
+        let Some(before) = apart.frame.clone() else { return (None, None) };
+        let asked = apart.asked;
+        let same = before.clone();
+        apart.arrive(
+            &move |now| now.frame != before || now.step != asked,
+            // 同じ読み込みのまま欄が消えたときは、次の欄があとから出てくることがあるので、長めに待つ。
+            &move |now| if now.frame == same { NO_FIELD_SAME_PAGE } else { NO_FIELD },
+        )
+    }
+
+    fn finish(&mut self, carry: bool) -> super::Seen {
+        let url = self.close_apart();
+        if !carry {
+            return (None, None);
+        }
+        let Ok((id, loader, here)) = self.frame() else { return (None, None) };
+        let before = (id, loader);
+        // 別のタブがいた場所へ進める。場所が同じなら、読み込み直す。
+        let moved = match url {
+            Some(url) if url != here => self.call("Page.navigate", json!({ "url": url })),
+            _ => self.call("Page.reload", json!({})),
+        };
+        if moved.is_err() {
+            return (None, None);
+        }
+        let _ = self.call("Page.bringToFront", json!({}));
+        self.arrive(&move |now| now.frame != before, &|_| NO_FIELD)
+    }
+
     fn locate(&mut self) -> Result<(String, Step), ErrorCode> {
         let (id, loader, origin) = self.top_frame()?;
         // 欄がないページで、利用者に許可を求めない。
@@ -357,6 +624,18 @@ impl super::Page for CdpPage {
     }
 
     fn fill(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>, submit: bool) -> Result<String, ErrorCode> {
+        match self.apart.as_mut() {
+            Some(apart) => {
+                apart.asked = Some(step);
+                apart.fill_here(origin, step, username, secret, submit)
+            }
+            None => self.fill_here(origin, step, username, secret, submit),
+        }
+    }
+}
+
+impl CdpPage {
+    fn fill_here(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>, submit: bool) -> Result<String, ErrorCode> {
         // 許可を待つ間に、ページが切り替わっていないか確かめる。
         let (id, loader, now) = self.top_frame()?;
         if self.frame.as_ref() != Some(&(id.clone(), loader)) || now != origin {
@@ -424,5 +703,39 @@ mod tests {
         ] {
             assert_eq!(local_endpoint(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_debugging_port_is_read_from_the_browser_process_only() {
+        let none = |_: &std::path::Path| None;
+        assert_eq!(debugging_port("/x/Chrome --remote-debugging-port=9222 --no-first-run", &none), Some(9222));
+        // 子プロセスや、デバッグ接続のないブラウザは対象外。
+        assert_eq!(debugging_port("/x/Chrome Helper --type=renderer --remote-debugging-port=9222", &none), None);
+        assert_eq!(debugging_port("/x/Chrome --user-data-dir=/tmp/p", &none), None);
+        assert_eq!(debugging_port("/x/Chrome --remote-debugging-port=abc", &none), None);
+        // ポート 0 は、プロファイルの置き場のファイルから読む。場所に空白があっても、引用符つきでも読める。
+        let file = |expected: &'static str| {
+            move |path: &std::path::Path| (path == std::path::Path::new(expected).join("DevToolsActivePort")).then(|| "62105\n/devtools/browser/abc\n".to_owned())
+        };
+        let spaced = "/x/Chrome --remote-debugging-port=0 --user-data-dir=/Users/me/Library/Application Support/p --headless=new";
+        assert_eq!(debugging_port(spaced, &file("/Users/me/Library/Application Support/p")), Some(62105));
+        let quoted = r#"C:\chrome.exe --remote-debugging-port=0 --user-data-dir="C:\Users\me\App Data\p" --x"#;
+        assert_eq!(debugging_port(quoted, &file(r"C:\Users\me\App Data\p")), Some(62105));
+        let last = "/x/Chrome --remote-debugging-port=0 --user-data-dir=/tmp/p";
+        assert_eq!(debugging_port(last, &file("/tmp/p")), Some(62105));
+        // ファイルがまだない（起動の途中）。
+        assert_eq!(debugging_port(last, &none), None);
+    }
+
+    #[test]
+    fn pages_of_other_browsers_are_not_listed() {
+        let page = |id: &str, port: u16| AgentPage { id: id.into(), url: format!("https://{id}.example/"), endpoint: Some(format!("http://127.0.0.1:{port}")) };
+        // 1 つのブラウザの中なら、ページを選んでもらう。
+        let OpenError::Choose(one) = choose(vec![page("a", 9222), page("b", 9222)]) else { panic!() };
+        assert_eq!(one, vec![page("a", 9222), page("b", 9222)]);
+        // 複数のブラウザにまたがるなら、接続先だけ。ページの場所は出さない。
+        let OpenError::Choose(many) = choose(vec![page("a", 9222), page("b", 9222), page("bank", 9333)]) else { panic!() };
+        assert_eq!(many.len(), 2);
+        assert!(many.iter().all(|entry| entry.id.is_empty() && entry.url.is_empty() && entry.endpoint.is_some()));
     }
 }

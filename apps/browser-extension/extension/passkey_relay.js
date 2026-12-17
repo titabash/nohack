@@ -25,9 +25,19 @@ function fillStep({ origin, username, password, code, submit }) {
   return outcome === "changed" ? "navigated" : outcome;
 }
 
+// この読み込みの名前。ページが読み込み直されたかを、バックグラウンドが見分けるのに使う（秘密ではない）。
+const NOHACK_DOC = `${Date.now()}-${Math.random()}`;
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || sender.tab || window.top !== window) return false;
-  if (message?.type === "nohack_locate") sendResponse({ origin: location.origin, step: nohackPage.locate() });
+  if (message?.type === "nohack_locate") {
+    sendResponse({
+      origin: location.origin,
+      step: nohackPage.locate(),
+      doc: NOHACK_DOC,
+      ready: document.readyState === "complete",
+    });
+  } else if (message?.type === "nohack_where") sendResponse({ origin: location.origin, href: location.href });
   else if (message?.type === "nohack_fill") sendResponse(fillStep(message));
   return false;
 });

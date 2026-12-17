@@ -16,6 +16,12 @@ pub enum Job {
     Locate,
     /// タブに入力する。ページが求めているもの（ユーザー名・パスワード・確認コード）だけが入っている。
     Fill { tab: i64, origin: String, username: Option<String>, password: Option<String>, code: Option<String>, submit: bool },
+    /// `tab` と同じログイン画面を、別のタブで開く。結果の `tab` が、開いたタブ。
+    Isolate { tab: i64, origin: String },
+    /// 送信のあと、`tab` のページが落ち着くのを待って、求めているものを答える。
+    Settle { tab: i64 },
+    /// 別のタブ `tab` を閉じる。`carry` なら、エージェントのタブ `agent` を、別のタブがいた場所へ進める。
+    Finish { tab: i64, agent: i64, carry: bool },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

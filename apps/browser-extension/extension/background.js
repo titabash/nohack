@@ -107,6 +107,10 @@ async function passkey(message, sender) {
 // デスクトップアプリが「作業」を出すのを待ち、前面のタブの場所を答えたり、タブに入力したりする。
 // どの項目を使うか、許可するかはアプリが決める。ここは、ブラウザの報告を伝えて、言われたタブに入れるだけ。
 // パスワードや確認コードを受け取るのは、アプリで利用者が許可したあとだけ。ページへ渡したら手放す。
+//
+// パスワードは、できるだけエージェントが見ていない別のタブに入れる。同じログイン画面を背面の別のタブで開き
+// （"isolate"）、入力のたびにページが落ち着くのを待ち（"settle"）、終わったらそのタブを閉じて、
+// エージェントのタブを別のタブがいた場所へ進める（"finish"）。
 async function ask(tabId, message) {
   try {
     return await chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
@@ -132,10 +136,113 @@ async function locate() {
   return here ? { origin: here.origin, tab: front.id, outcome: "no_field" } : {};
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const hasField = (seen) => STEPS.includes(seen?.step);
+
+// ページが落ち着くのを待って、その様子（場所、求めているもの）を返す。`changed` が真になる様子だけを「着いた」と見なす。
+// 欄のないページは、あとから欄が出てくることがあるので、`quiet` が答える時間だけ変わらないのを見てから決める。
+async function arrive(tabId, changed, quiet) {
+  const deadline = Date.now() + 10000;
+  let last = null;
+  let candidate = null;
+  let since = 0;
+  while (Date.now() < deadline) {
+    const seen = await ask(tabId, { type: "nohack_locate" });
+    if (seen?.ready && changed(seen)) {
+      if (candidate && candidate.doc === seen.doc && candidate.step === seen.step) {
+        if (Date.now() - since >= (hasField(seen) ? 600 : quiet(seen))) break;
+      } else {
+        candidate = seen;
+        since = Date.now();
+      }
+    } else {
+      candidate = null;
+    }
+    last = seen;
+    await sleep(250);
+  }
+  const seen = candidate ?? last;
+  return seen ? { origin: seen.origin, outcome: hasField(seen) ? seen.step : "no_field" } : {};
+}
+
+// 開いている別のタブ（タブ → 片付けのタイマー）と、入力の直前に見たページ。
+const apartTabs = new Map();
+const filledAt = new Map();
+async function closeApart(tabId) {
+  clearTimeout(apartTabs.get(tabId));
+  apartTabs.delete(tabId);
+  filledAt.delete(tabId);
+  try {
+    await chrome.tabs.remove(tabId);
+  } catch {
+    // もう閉じている。
+  }
+}
+
+// エージェントのタブと同じログイン画面を、背面の別のタブで開く。
+async function isolate(job) {
+  const where = await ask(job.tab, { type: "nohack_where" });
+  if (!where || where.origin !== job.origin) return {};
+  let tab;
+  try {
+    const agent = await chrome.tabs.get(job.tab);
+    tab = await chrome.tabs.create({ url: where.href, active: false, windowId: agent.windowId, index: agent.index + 1 });
+  } catch {
+    return {};
+  }
+  // アプリが片付けを頼んでこなかったときに備える。パスワードを入れたページを残さない。
+  apartTabs.set(
+    tab.id,
+    setTimeout(() => closeApart(tab.id), 120000),
+  );
+  return { tab: tab.id, ...(await arrive(tab.id, () => true, () => 2500)) };
+}
+
+// 送信のあと、別のタブが落ち着くのを待つ。
+async function settle(job) {
+  if (!apartTabs.has(job.tab)) return {};
+  const before = filledAt.get(job.tab);
+  return arrive(
+    job.tab,
+    (seen) => !before || seen.doc !== before.doc || seen.step !== before.step,
+    // 同じ読み込みのまま欄が消えたときは、次の欄があとから出てくることがあるので、長めに待つ。
+    (seen) => (before && seen.doc === before.doc ? 2500 : 1200),
+  );
+}
+
+// 別のタブを閉じる。carry なら、エージェントのタブを、別のタブがいた場所へ進める。
+async function finish(job) {
+  if (!apartTabs.has(job.tab)) return {};
+  const there = await ask(job.tab, { type: "nohack_where" });
+  await closeApart(job.tab);
+  if (job.carry !== true || !Number.isInteger(job.other)) return {};
+  const here = await ask(job.other, { type: "nohack_where" });
+  const before = await ask(job.other, { type: "nohack_locate" });
+  try {
+    // 場所が同じなら、読み込み直す。
+    if (there?.href && there.href !== here?.href) await chrome.tabs.update(job.other, { url: there.href });
+    else await chrome.tabs.reload(job.other);
+  } catch {
+    return {};
+  }
+  return arrive(
+    job.other,
+    (seen) => !before || seen.doc !== before.doc,
+    () => 1200,
+  );
+}
+
 async function agentJob(job) {
   const result = { type: "agent_result", job: job.job };
   if (job.action === "locate") return { ...result, ...(await locate()) };
+  if (Number.isInteger(job.tab)) {
+    if (job.action === "isolate" && typeof job.origin === "string") return { ...result, ...(await isolate(job)) };
+    if (job.action === "settle") return { ...result, ...(await settle(job)) };
+    if (job.action === "finish") return { ...result, ...(await finish(job)) };
+  }
   if (job.action === "fill" && Number.isInteger(job.tab) && typeof job.origin === "string") {
+    // 別のタブなら、入力の直前のページを覚えておく（送信のあと、変わったかを見るため）。
+    if (apartTabs.has(job.tab)) filledAt.set(job.tab, await ask(job.tab, { type: "nohack_locate" }));
     const outcome = await ask(job.tab, {
       type: "nohack_fill",
       origin: job.origin,
