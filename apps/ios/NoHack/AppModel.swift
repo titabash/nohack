@@ -56,6 +56,9 @@ final class AppModel: ObservableObject {
 
     /// 前面に戻ったとき、施錠されていれば本人確認を始める（取り消されたら、ボタンで再開する）。
     func becameActive() {
+        #if DEBUG
+        if Preview.active { return }
+        #endif
         if screen == .locked && !didAutoUnlock {
             didAutoUnlock = true
             Task { await unlock() }

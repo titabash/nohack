@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
@@ -25,7 +26,8 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        // いつも暗い表示。上下のバーも暗い地に明るいアイコンにそろえる。
+        enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT), SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         // 画面の写しや、アプリ切り替えの一覧に中身を出さない（確認用のビルドでは、画面を撮れるようにしておく）。
         if (!BuildConfig.DEBUG) {
             window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
@@ -41,6 +43,8 @@ class MainActivity : FragmentActivity() {
             // 検証用: 中継を使わずにつなぎ、この端末のコードを作っておく。
             if (intent?.getBooleanExtra("nohack_shared_direct", false) == true) shared.directOnly = true
             if (intent?.getBooleanExtra("nohack_shared_begin", false) == true) shared.begin()
+            // 検証用: 相手がいないと出せない画面を、見本のデータで出す。
+            intent?.getStringExtra("nohack_preview")?.let { showPreview(it, model, approval, shared) }
         }
     }
 

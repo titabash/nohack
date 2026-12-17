@@ -6,10 +6,6 @@ import UIKit
 ///
 /// 入力のたびに、Face ID（使えなければパスコード）で本人確認をしてから、選んだ 1 件のパスワードだけを
 /// 読み出して渡す。一覧に出すのは題名とユーザー名だけ。OS の識別子の登録には、パスワードを入れない。
-final class AutofillStatus: ObservableObject {
-    @Published var text = "確認しています…"
-}
-
 final class CredentialProviderViewController: ASCredentialProviderViewController {
     private let status = AutofillStatus()
     private var vault: MobileVault?
@@ -285,7 +281,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         guard let code else {
             return show(AutofillMessageView(
                 title: "確認コードがありません",
-                message: "この項目には 2FA が設定されていません。NoHack アプリで秘密鍵を追加してください。",
+                message: "この項目には 2FA が設定されていません。NoHack アプリで 2FA を設定してください。",
                 close: { [weak self] in self?.cancel(.userCanceled) }
             ))
         }
@@ -304,7 +300,11 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     private func show<V: View>(_ view: V) {
         children.forEach { $0.willMove(toParent: nil); $0.view.removeFromSuperview(); $0.removeFromParent() }
-        let host = UIHostingController(rootView: view.tint(Brand.accent))
+        // 「暗い金庫」: OS が明るい設定でも、常に暗い表示。
+        let host = UIHostingController(rootView: view.tint(Brand.accent).preferredColorScheme(.dark).background { VaultBackground() })
+        host.overrideUserInterfaceStyle = .dark
+        host.view.backgroundColor = UIColor(red: 0.027, green: 0.035, blue: 0.039, alpha: 1)
+        overrideUserInterfaceStyle = .dark
         addChild(host)
         host.view.frame = self.view.bounds
         host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -313,200 +313,3 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
 }
 
-// MARK: 画面
-
-struct AutofillWorkingView: View {
-    @ObservedObject var status: AutofillStatus
-    let cancel: () -> Void
-    var body: some View {
-        VStack(spacing: 16) {
-            ProgressView().controlSize(.large)
-            Text(status.text).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
-            Button("キャンセル", action: cancel)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-struct AutofillListView: View {
-    let hosts: [String]
-    let unlock: () async -> Bool
-    let list: () async -> [Item]
-    let pick: (String) async -> Void
-    var title: String? = nil
-    let cancel: () -> Void
-
-    @State private var items: [Item] = []
-    @State private var unlocked = false
-    @State private var asked = false
-    @State private var query = ""
-
-    private var matching: [Item] {
-        items.filter { item in
-            guard let host = VaultLocation.host(of: item.url) else { return false }
-            return hosts.contains { VaultLocation.matches(itemHost: host, serviceHost: $0) }
-        }
-    }
-
-    private func filtered(_ list: [Item]) -> [Item] {
-        let q = query.lowercased()
-        return q.isEmpty ? list : list.filter { $0.title.lowercased().contains(q) || $0.username.lowercased().contains(q) }
-    }
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if !unlocked {
-                    VStack(spacing: 0) {
-                        IconBadge(systemName: "lock.fill")
-                        Text("ロックされています").font(.title3.bold()).padding(.top, 20)
-                        Button { Task { await start() } } label: { Label("ロックを解除", systemImage: "faceid") }
-                            .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 260).padding(.top, 24)
-                    }
-                } else {
-                    List {
-                        if !matching.isEmpty && query.isEmpty {
-                            Section("このサイトの項目") { ForEach(matching, id: \.id) { row($0) } }
-                        }
-                        Section(query.isEmpty ? "すべての項目" : "検索結果") {
-                            ForEach(filtered(items), id: \.id) { row($0) }
-                        }
-                    }
-                    .searchable(text: $query, prompt: "検索")
-                    .overlay { if items.isEmpty { Text("項目がありません").foregroundStyle(.secondary) } }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .navigationTitle(title ?? "NoHack")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("キャンセル", action: cancel) } }
-        }
-        .task { if !asked { asked = true; await start() } }
-    }
-
-    private func row(_ item: Item) -> some View {
-        Button { Task { await pick(item.id) } } label: {
-            HStack(spacing: 12) {
-                LetterAvatar(title: item.title, size: 34)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title).font(.body.weight(.medium)).foregroundStyle(.primary)
-                    Text(item.username.isEmpty ? "ユーザー名なし" : item.username).font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    private func start() async {
-        if await unlock() {
-            items = await list()
-            unlocked = true
-        }
-    }
-}
-
-
-struct AutofillMessageView: View {
-    let title: String
-    let message: String
-    let close: () -> Void
-    var body: some View {
-        VStack(spacing: 0) {
-            IconBadge(systemName: "lock.slash")
-            Text(title).font(.title3.bold()).multilineTextAlignment(.center).padding(.top, 20)
-            Text(message).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 8)
-            Button("閉じる", action: close).buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 260).padding(.top, 28)
-        }
-        .padding(.horizontal, 28)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-
-/// パスキーを作る前の確認。何のサイトに、どのユーザーで作るかを見せる。
-struct PasskeyConfirmView: View {
-    let site: String
-    let user: String
-    let create: () async -> Void
-    let cancel: () -> Void
-    @State private var working = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Spacer()
-            IconBadge(systemName: "person.badge.key.fill", tint: Brand.accent)
-            Text("パスキーを作成").font(.title2.bold()).padding(.top, 20)
-            HStack(spacing: 12) {
-                LetterAvatar(title: site)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(site).font(.headline).lineLimit(1)
-                    Text(user).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(14)
-            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .padding(.top, 24)
-            Text("このパスキーは NoHack の Vault に暗号化して保存され、あなたの端末だけで使えます。")
-                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 14)
-            Spacer()
-            Button {
-                working = true
-                Task { await create(); working = false }
-            } label: { Label("Face ID で作成", systemImage: "faceid") }
-                .buttonStyle(PrimaryButtonStyle()).disabled(working)
-            Button("キャンセル", action: cancel).foregroundStyle(.secondary).padding(.top, 16)
-        }
-        .padding(.horizontal, 24).padding(.bottom, 16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-/// パスキーでログインするときの候補。該当するサイトのパスキーだけを出す。
-struct PasskeyListView: View {
-    let site: String
-    let unlock: () async -> Bool
-    let load: () async -> [PasskeyInfo]
-    let pick: (PasskeyInfo) -> Void
-    let usePassword: () -> Void
-    let cancel: () -> Void
-
-    @State private var passkeys: [PasskeyInfo] = []
-    @State private var unlocked = false
-    @State private var asked = false
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if !unlocked {
-                    VStack(spacing: 0) {
-                        IconBadge(systemName: "lock.fill")
-                        Text("ロックされています").font(.title3.bold()).padding(.top, 20)
-                        Button { Task { await start() } } label: { Label("ロックを解除", systemImage: "faceid") }
-                            .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 260).padding(.top, 24)
-                    }
-                } else {
-                    List {
-                        Section("\(site) のパスキー") {
-                            ForEach(passkeys, id: \.credentialId) { info in
-                                Button { pick(info) } label: {
-                                    Label(info.userName.isEmpty ? "ユーザー名なし" : info.userName, systemImage: "person.badge.key.fill")
-                                }
-                            }
-                        }
-                        Section { Button("パスワードを使う", action: usePassword) }
-                    }
-                    .overlay { if passkeys.isEmpty { Text("このサイトのパスキーはありません").foregroundStyle(.secondary) } }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .navigationTitle("NoHack")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("キャンセル", action: cancel) } }
-        }
-        .task { if !asked { asked = true; await start() } }
-    }
-
-    private func start() async {
-        if await unlock() { passkeys = await load(); unlocked = true }
-    }
-}

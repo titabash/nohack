@@ -1,85 +1,125 @@
-/* NoHack のポップアップ。デスクトップアプリと同じ、墨色とエメラルドの 2 色。 */
+/* NoHack のポップアップ「暗い金庫」。デスクトップアプリと同じ、黒に近い面と緑の光。常に暗い表示。 */
 :root {
-  --bg: #f5f5f2;
-  --surface: #ffffff;
-  --surface-2: #ecece8;
-  --text: #15171a;
-  --muted: #666a71;
-  --faint: #9b9ea4;
-  --line: rgba(21, 23, 26, 0.1);
-  --brand: #0e9f6e;
-  color-scheme: light dark;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #101214;
-    --surface: #191c1f;
-    --surface-2: #24282c;
-    --text: #edeef0;
-    --muted: #9da2a9;
-    --faint: #6d7279;
-    --line: rgba(255, 255, 255, 0.09);
-    --brand: #2fd39b;
-  }
+  --bg: #07090a;
+  --surface: #0f1314;
+  --surface-2: #161b1d;
+  --surface-3: #1a2022;
+  --text: #e9eef0;
+  --muted: #8a979c;
+  --faint: #5f6d72;
+  --line: rgba(255, 255, 255, 0.07);
+  --line-strong: rgba(255, 255, 255, 0.13);
+  --brand: #2fe0a0;
+  --brand-text: #38e2a5;
+  --brand-soft: rgba(56, 226, 165, 0.12);
+  --brand-line: rgba(56, 226, 165, 0.3);
+  --danger: #ff6b5b;
+  --danger-soft: rgba(255, 107, 91, 0.12);
+  --warn-text: #f1c26b;
+  --warn-soft: rgba(241, 194, 107, 0.12);
+  color-scheme: dark;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body {
   margin: 0;
-  padding: 12px;
-  width: 320px;
+  padding: 12px 12px 8px;
+  width: 328px;
   background: var(--bg);
   color: var(--text);
   font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI", "Segoe UI", sans-serif;
+  letter-spacing: 0.01em;
   -webkit-font-smoothing: antialiased;
+  word-break: auto-phrase;
+  background-image: radial-gradient(420px 220px at 50% -60px, rgba(36, 214, 149, 0.16), transparent 70%);
+  background-repeat: no-repeat;
 }
-header { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
-.mark { width: 30px; height: 30px; flex: none; border-radius: 8px; }
-.head-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
-.head-text > strong { font-size: 13.5px; font-weight: 650; }
-#origin { color: var(--muted); font: 11.5px/1.4 ui-monospace, "SF Mono", Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#origin:empty { display: none; }
-#message {
-  margin: 0 0 4px; padding: 12px 14px; border-radius: 11px; background: var(--surface); border: 1px solid var(--line);
-  color: var(--muted); font-size: 12.5px; line-height: 1.6; text-wrap: pretty;
+.ic { display: inline-flex; width: 16px; height: 16px; flex: none; }
+.ic svg { width: 100%; height: 100%; display: block; }
+
+/* 上の帯: 印と、いま開いているサイト */
+header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; min-height: 28px; }
+.mark { width: 26px; height: 26px; flex: none; border-radius: 7px; box-shadow: 0 0 0 1px var(--brand-line), 0 0 18px rgba(36, 214, 149, 0.25); }
+.name { font-size: 13.5px; font-weight: 650; flex: none; }
+.site {
+  margin-left: auto; min-width: 0; display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px 4px 7px;
+  border-radius: 999px; background: var(--surface); border: 1px solid var(--line); color: var(--muted); font: 600 11.5px ui-monospace, "SF Mono", Menlo, monospace;
 }
-#message:empty { display: none; }
+.site .ic { width: 12px; height: 12px; color: var(--brand-text); }
+.site.plain .ic { color: var(--warn-text); }
+#origin { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+
+/* 状態（起動していない・ロック中・許可待ち など） */
+#state {
+  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 4px; padding: 22px 20px 20px;
+  border-radius: 16px; background: linear-gradient(180deg, #121719, #0e1213); border: 1px solid var(--line); animation: rise 0.16s ease-out;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+.state-icon {
+  width: 44px; height: 44px; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin-bottom: 8px;
+  background: var(--surface-2); color: var(--text);
+}
+.state-icon .ic { width: 20px; height: 20px; }
+.state-icon.ok { background: radial-gradient(circle, #10201a, #0b1110); color: var(--brand-text); box-shadow: 0 0 0 1px var(--brand-line), 0 0 0 8px rgba(56, 226, 165, 0.05), 0 0 28px rgba(36, 214, 149, 0.3); }
+.state-icon.warn { background: var(--warn-soft); color: var(--warn-text); }
+.state-icon.bad { background: var(--danger-soft); color: var(--danger); }
+.state-icon.plain { background: none; }
+#state-title { font-size: 14px; font-weight: 650; line-height: 1.4; text-wrap: balance; }
+#state-body { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.6; text-wrap: balance; }
+#state-body:empty { display: none; }
+.action {
+  margin-top: 12px; width: auto; min-height: 34px; padding: 0 16px; justify-content: center; border-radius: 11px;
+  background: var(--brand); color: #04140d; font-weight: 700; font-size: 12.5px; box-shadow: 0 6px 18px rgba(47, 224, 160, 0.25);
+}
+.spinner { width: 20px; height: 20px; border-radius: 50%; border: 2.5px solid var(--line-strong); border-top-color: var(--text); animation: spin 0.8s linear infinite; }
+
+/* 項目の一覧 */
+.label { display: flex; align-items: center; gap: 6px; margin: 0 4px 6px; color: var(--faint); font-size: 11px; font-weight: 600; letter-spacing: 0.08em; }
+#count { color: var(--faint); font-weight: 550; }
 ul {
-  list-style: none; margin: 0; padding: 4px; display: flex; flex-direction: column; gap: 1px;
-  background: var(--surface); border: 1px solid var(--line); border-radius: 12px; max-height: 320px; overflow-y: auto;
+  list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px;
+  max-height: 312px; overflow-y: auto;
 }
-ul:empty { display: none; }
 button {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  text-align: left;
-  font: inherit;
-  color: inherit;
-  background: none;
-  border: none;
-  border-radius: 9px;
-  padding: 7px 8px;
-  min-height: 48px;
-  cursor: pointer;
+  display: flex; align-items: center; gap: 11px; text-align: left; font: inherit; color: inherit; letter-spacing: inherit;
+  background: none; border: none; cursor: pointer;
 }
-button:hover, button:focus-visible { background: var(--surface-2); }
+#items button { width: 100%; border-radius: 12px; padding: 7px 10px 7px 8px; min-height: 52px; }
+#items button:hover, #items button:focus-visible { background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); outline: none; }
 button:focus { outline: none; }
-button:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+button:focus-visible { outline: 2px solid rgba(233, 238, 240, 0.35); outline-offset: 2px; }
+.action:hover { background: #4be8b0; }
 .avatar {
   width: 32px; height: 32px; border-radius: 9px; flex: none; display: flex; align-items: center; justify-content: center;
   font-weight: 700; font-size: 14px;
 }
-.avatar.h0 { background: #dfe9ff; color: #1f4fc4; } .avatar.h1 { background: #d9f3e8; color: #0a7551; }
-.avatar.h2 { background: #ffe7d6; color: #b0440a; } .avatar.h3 { background: #ebe2ff; color: #6a35d1; }
-.avatar.h4 { background: #ffe0ec; color: #b01c5c; } .avatar.h5 { background: #e6e8eb; color: #3f4650; }
-@media (prefers-color-scheme: dark) {
-  .avatar.h0 { background: #1c2c52; color: #9db9ff; } .avatar.h1 { background: #11352a; color: #5fe0b3; }
-  .avatar.h2 { background: #45260f; color: #ffb27d; } .avatar.h3 { background: #2e2152; color: #c3a6ff; }
-  .avatar.h4 { background: #471a2e; color: #ff9cc2; } .avatar.h5 { background: #2a2e33; color: #c3c8cf; }
-}
+.avatar.h0 { background: #1d2a4a; color: #9db9ff; } .avatar.h1 { background: #11352a; color: #5fe0b3; }
+.avatar.h2 { background: #45260f; color: #ffb27d; } .avatar.h3 { background: #2e2152; color: #c3a6ff; }
+.avatar.h4 { background: #471a2e; color: #ff9cc2; } .avatar.h5 { background: #2a2e33; color: #c3c8cf; }
 .text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .text > strong, .text > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .text > strong { font-weight: 600; font-size: 13.5px; }
 .text > span { color: var(--muted); font-size: 12px; }
-footer { margin-top: 10px; color: var(--faint); font-size: 11px; text-align: center; }
+/* 選んでいる行にだけ「入力」を出す。 */
+.go { display: none; align-items: center; gap: 4px; color: var(--brand-text); font-size: 12px; font-weight: 700; flex: none; }
+.go .ic { width: 14px; height: 14px; }
+#items button:hover .go, #items button:focus-visible .go { display: inline-flex; }
+.keys { display: flex; align-items: center; gap: 4px; margin: 8px 2px 0; color: var(--faint); font-size: 11px; }
+.keys > span { margin-right: 6px; }
+kbd { font: 600 10.5px/1 ui-monospace, "SF Mono", Menlo, monospace; padding: 3px 5px; border-radius: 5px; background: var(--surface-3); border: 1px solid var(--line); color: var(--muted); }
+
+/* 読み込み中の仮の行 */
+.skeleton li { height: 50px; border-radius: 9px; display: flex; align-items: center; gap: 11px; padding: 0 8px; }
+.skeleton li::before { content: ""; width: 32px; height: 32px; border-radius: 9px; background: var(--surface); flex: none; }
+.skeleton li::after { content: ""; height: 10px; width: 46%; border-radius: 5px; background: var(--surface); }
+.skeleton { animation: pulse 1.2s ease-in-out infinite; }
+
+footer { margin-top: 8px; color: var(--faint); font-size: 10.5px; text-align: center; }
+
+@keyframes rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes pulse { 50% { opacity: 0.55; } }
+@media (prefers-reduced-motion: reduce) {
+  #state, .skeleton { animation: none; }
+  .spinner { animation-duration: 2.4s; }
+}

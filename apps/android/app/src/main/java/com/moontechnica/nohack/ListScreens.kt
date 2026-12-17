@@ -10,7 +10,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,7 +28,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,16 +37,19 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.Laptop
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Pin
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -72,8 +78,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -81,6 +89,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -99,15 +108,27 @@ private fun AutofillSetupCard() {
     val context = LocalContext.current
     val manager = remember { context.getSystemService(android.view.autofill.AutofillManager::class.java) }
     var enabled by remember { mutableStateOf(true) }
+    var resumed by remember { mutableStateOf(0) }
     // 設定から戻ってきたときに、確かめ直す。
     androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
-        enabled = manager == null || !manager.isAutofillSupported || manager.hasEnabledAutofillServices()
+        resumed++
         onPauseOrDispose { }
+    }
+    // 起動した直後は、OS が「有効でない」と返すことがある。少し待って確かめ直し、
+    // それでも有効でないときだけ案内を出す（有効なのに一瞬出るのを防ぐ）。
+    LaunchedEffect(resumed) {
+        fun check() = manager == null || !manager.isAutofillSupported || manager.hasEnabledAutofillServices()
+        if (check()) {
+            enabled = true
+            return@LaunchedEffect
+        }
+        kotlinx.coroutines.delay(700)
+        enabled = check()
     }
     if (enabled) return
     val shape = RoundedCornerShape(14.dp)
     Row(
-        Modifier.padding(horizontal = 16.dp).padding(top = 12.dp).fillMaxWidth().clip(shape).background(p.surface).border(1.dp, p.line, shape)
+        Modifier.padding(horizontal = 20.dp).padding(top = 8.dp).fillMaxWidth().clip(shape).background(p.surface).border(1.dp, p.line, shape)
             .clickable(role = Role.Button) {
                 val open = android.content.Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE, android.net.Uri.parse("package:" + context.packageName))
                 try { context.startActivity(open) } catch (e: Exception) { }
@@ -115,11 +136,14 @@ private fun AutofillSetupCard() {
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(Icons.Outlined.Key, null, tint = p.accent, modifier = Modifier.size(22.dp))
-        Column(Modifier.weight(1f).padding(start = 12.dp)) {
-            Text("自動入力を有効にする", color = p.text, style = Type.body, fontWeight = FontWeight.SemiBold)
-            Text("他のアプリやブラウザのログイン欄に、NoHack から入力できます。", color = p.muted, style = Type.foot)
+        Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(p.brandSoft), contentAlignment = Alignment.Center) {
+            Icon(Icons.Outlined.Key, null, tint = p.accent, modifier = Modifier.size(20.dp))
         }
+        Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text("自動入力を有効にする", color = p.text, style = Type.sub, fontWeight = FontWeight.SemiBold)
+            Text("アプリやブラウザのログイン欄に、NoHack から入力できます。", color = p.muted, style = Type.foot)
+        }
+        Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = p.muted, modifier = Modifier.size(22.dp))
     }
 }
 
@@ -143,52 +167,69 @@ fun ListScreen(model: AppModel, approval: ApprovalModel) {
         else model.items.filter { it.title.lowercase().contains(q) || it.username.lowercase().contains(q) || it.url.lowercase().contains(q) }
     }
 
-    Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-        Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            BarButton(Icons.Outlined.Lock, "今すぐロック") { model.lockNow(manual = true) }
-            Spacer(Modifier.weight(1f))
+    Column(Modifier.fillMaxSize().topGlow(380.dp, 0.75f).safeDrawingPadding()) {
+        // 印と「NoHack」、右にアイコンのボタン（承認・ロック・緑の追加）。
+        Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = 20.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            BrandMark(30.dp)
+            Text(
+                "NoHack", Modifier.weight(1f).padding(start = 10.dp, end = 4.dp).semantics { heading() }, color = p.text,
+                fontSize = 21.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
             ApprovalButton(approval)
-            BarButton(Icons.Outlined.Add, "項目を追加") { editing = EditTarget(null) }
+            BoxIconButton(Icons.Outlined.Lock, "今すぐロック") { model.lockNow(manual = true) }
+            BoxIconButton(Icons.Outlined.Add, "項目を追加", filled = true) { editing = EditTarget(null) }
         }
-        Text("NoHack", Modifier.padding(horizontal = 20.dp), color = p.text, fontSize = 32.sp, fontWeight = FontWeight.Bold)
         AutofillSetupCard()
 
         if (model.items.isEmpty()) {
+            StatusChips(approval, Modifier.padding(horizontal = 20.dp).padding(top = 10.dp))
             Column(Modifier.fillMaxSize().padding(bottom = 72.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                IconBadge(Icons.Filled.Key)
-                Text("まだ項目がありません", Modifier.padding(top = 20.dp), color = p.text, style = Type.heading)
-                Text("ログイン情報を追加すると、ここに並びます。", Modifier.padding(top = 6.dp), color = p.muted, style = Type.sub)
-                PrimaryButton("最初の項目を追加", Modifier.padding(top = 24.dp).widthIn(max = 240.dp), icon = Icons.Outlined.Add) { editing = EditTarget(null) }
+                GlowRing(96.dp) { Icon(Icons.Filled.Key, null, tint = p.accent, modifier = Modifier.size(40.dp)) }
+                Text("まだ項目がありません", Modifier.padding(top = 40.dp), color = p.text, fontSize = 20.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold)
+                Text("ログイン情報を追加すると、ここに並びます。", Modifier.padding(top = 6.dp, start = 32.dp, end = 32.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
+                PrimaryButton("最初の項目を追加", Modifier.padding(top = 28.dp).widthIn(max = 260.dp), icon = Icons.Outlined.Add) { editing = EditTarget(null) }
             }
         } else {
-            Row(
-                Modifier.padding(horizontal = 16.dp).padding(top = 12.dp, bottom = 4.dp).fillMaxWidth().height(44.dp)
-                    .clip(RoundedCornerShape(12.dp)).background(p.fill).padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Outlined.Search, null, tint = p.muted, modifier = Modifier.size(20.dp))
-                Box(Modifier.weight(1f).padding(start = 8.dp)) {
-                    if (query.isEmpty()) Text("検索", color = p.muted, style = Type.body)
-                    BasicTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, textStyle = Type.body.copy(color = p.text), cursorBrush = SolidColor(p.accent))
+            SearchField(query, { query = it }, Modifier.padding(horizontal = 20.dp).padding(top = 6.dp))
+            StatusChips(approval, Modifier.padding(horizontal = 20.dp).padding(top = 12.dp))
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = 88.dp)) {
+                item(key = "label") {
+                    SectionLabel(
+                        if (query.isBlank()) "すべての項目　${model.items.size}" else "検索結果　${filtered.size}",
+                        Modifier.padding(start = 12.dp, top = 20.dp, bottom = 8.dp),
+                    )
                 }
-            }
-            LazyColumn(Modifier.fillMaxSize()) {
-                items(filtered, key = { it.id }) { item ->
+                itemsIndexed(filtered, key = { _, it -> it.id }) { _, item ->
                     ItemRow(model, item) { editing = EditTarget(item) }
-                    HorizontalDivider(Modifier.padding(start = 68.dp), color = p.line)
                 }
                 if (filtered.isEmpty()) {
-                    item { Text("一致する項目がありません", Modifier.fillMaxWidth().padding(40.dp), color = p.muted, style = Type.sub, textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
+                    item {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(Icons.Outlined.Search, null, tint = p.muted, modifier = Modifier.size(28.dp))
+                            Text("一致する項目がありません", Modifier.padding(top = 10.dp), color = p.text, style = Type.sub, fontWeight = FontWeight.SemiBold)
+                            Text("題名・ユーザー名・URL で探せます。", Modifier.padding(top = 2.dp), color = p.muted, style = Type.foot)
+                        }
+                    }
                 }
             }
         }
     }
 }
 
+/** 状態の小さな札を横に並べる。入りきらなければ折り返す。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StatusChips(approval: ApprovalModel, modifier: Modifier = Modifier) {
+    FlowRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        StatusChip(Icons.Outlined.Shield, "鍵はこの端末だけ")
+        if (approval.state == PairState.Paired) StatusChip(Icons.Outlined.Laptop, "パソコンと登録済み")
+    }
+}
+
 /** 帯の上の、アイコンだけのボタン。 */
 @Composable
 fun BarButton(icon: ImageVector, label: String, tint: Color = LocalPalette.current.text, onClick: () -> Unit) {
-    Box(Modifier.size(44.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
         Icon(icon, label, tint = tint, modifier = Modifier.size(23.dp))
     }
 }
@@ -198,21 +239,25 @@ fun BarButton(icon: ImageVector, label: String, tint: Color = LocalPalette.curre
 private fun ItemRow(model: AppModel, item: Item, open: () -> Unit) {
     val p = LocalPalette.current
     var menu by remember { mutableStateOf(false) }
+    val haptics = rememberHaptics()
     Row(
-        Modifier.fillMaxWidth().combinedClickable(onClick = open, onLongClick = { menu = true }).padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+            .combinedClickable(onClick = open, onLongClick = { haptics.tick(); menu = true }, onLongClickLabel = "コピーの操作を開く")
+            .heightIn(min = 64.dp).padding(start = 12.dp, end = 0.dp, top = 9.dp, bottom = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         LetterAvatar(item.title)
-        Column(Modifier.weight(1f).padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(item.title, color = p.text, style = Type.body, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (item.hasPasskey) Icon(Icons.Filled.Key, "パスキーあり", tint = p.accent, modifier = Modifier.size(14.dp))
-                Text(item.username.ifEmpty { "ユーザー名なし" }, color = p.muted, style = Type.foot, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(Modifier.weight(1f).padding(start = 13.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(item.title, Modifier.weight(1f, fill = false), color = p.text, style = Type.body, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (item.hasPasskey) MiniTag("PASSKEY")
+                if (item.hasTotp) MiniTag("2FA")
             }
+            Text(item.username.ifEmpty { "ユーザー名なし" }, color = Color(0xFF74838A), style = Type.foot, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (item.hasTotp) BarButton(Icons.Outlined.Pin, "確認コードをコピー", p.muted) { model.copyCode(item.id) }
-        BarButton(Icons.Outlined.Key, "パスワードをコピー", p.muted) { model.copyPassword(item.id) }
-        DropdownMenu(menu, { menu = false }) {
+        if (item.hasTotp) BarButton(Icons.Outlined.Pin, "確認コードをコピー", p.faint) { haptics.tick(); model.copyCode(item.id) }
+        BarButton(Icons.Outlined.Key, "パスワードをコピー", p.faint) { haptics.tick(); model.copyPassword(item.id) }
+        DropdownMenu(menu, { menu = false }, containerColor = p.fill, shape = RoundedCornerShape(14.dp)) {
             DropdownMenuItem({ Text("ユーザー名をコピー") }, enabled = item.username.isNotEmpty(), onClick = { menu = false; model.copy(item.username, "ユーザー名", 60) })
             DropdownMenuItem({ Text("パスワードをコピー") }, onClick = { menu = false; model.copyPassword(item.id) })
             if (item.hasTotp) DropdownMenuItem({ Text("確認コードをコピー") }, onClick = { menu = false; model.copyCode(item.id) })
@@ -264,7 +309,7 @@ private fun EditScreen(model: AppModel, item: Item?, close: () -> Unit) {
     }
     BackHandler(onBack = close)
 
-    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+    Column(Modifier.fillMaxSize().topGlow(300.dp, 0.5f).safeDrawingPadding().imePadding()) {
         TopBar(
             if (item == null) "項目を追加" else "項目を編集",
             leading = { LinkButton("キャンセル", onClick = close) },
@@ -275,15 +320,15 @@ private fun EditScreen(model: AppModel, item: Item?, close: () -> Unit) {
             },
         )
         Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 96.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 96.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp),
         ) {
             Group {
-                Field("題名", title, { title = it })
+                Field("GitHub など", title, { title = it }, label = "題名")
                 Line()
-                Field("ユーザー名", username, { username = it }, plain = true)
+                Field("メールアドレスなど", username, { username = it }, plain = true, label = "ユーザー名")
                 Line()
-                Field("URL", url, { url = it }, plain = true, keyboard = KeyboardType.Uri)
+                Field("https://…", url, { url = it }, plain = true, keyboard = KeyboardType.Uri, label = "URL")
             }
             Group("パスワード") {
                 Field("パスワード", password, { password = it }, plain = true, keyboard = KeyboardType.Password, hidden = !showPassword, mono = true) {
@@ -297,9 +342,12 @@ private fun EditScreen(model: AppModel, item: Item?, close: () -> Unit) {
                 Group("パスキー", "サイトでパスキーを削除しても、ここには残ります。不要になったものはここで削除してください。") {
                     passkeys.forEachIndexed { i, info ->
                         if (i > 0) Line()
-                        Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp).heightIn(min = 50.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 2.dp).heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.Key, null, tint = p.accent, modifier = Modifier.size(20.dp))
-                            Text(if (info.userName.isEmpty()) info.rpId else "${info.rpId}（${info.userName}）", Modifier.weight(1f).padding(horizontal = 12.dp), color = p.text, style = Type.body)
+                            Column(Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                Text(info.rpId, color = p.text, style = Type.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                if (info.userName.isNotEmpty()) Text(info.userName, color = p.muted, style = Type.foot, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                             BarButton(Icons.Outlined.Delete, "このパスキーを削除", p.danger) { removing = info }
                         }
                     }
@@ -328,11 +376,11 @@ fun Confirm(title: String, text: String?, action: String, dismiss: () -> Unit, a
     val p = LocalPalette.current
     AlertDialog(
         onDismissRequest = dismiss,
-        title = { Text(title, style = Type.heading) },
+        title = { Text(title, style = Type.heading, color = p.text) },
         text = text?.let { { Text(it, style = Type.sub, color = p.muted) } },
         confirmButton = { TextButton({ dismiss(); act() }) { Text(action, color = p.danger, fontWeight = FontWeight.SemiBold) } },
         dismissButton = { TextButton(dismiss) { Text("キャンセル", color = p.text) } },
-        containerColor = p.surface,
+        containerColor = p.fill, shape = RoundedCornerShape(22.dp),
     )
 }
 
@@ -341,9 +389,9 @@ fun Confirm(title: String, text: String?, action: String, dismiss: () -> Unit, a
 private fun Group(header: String? = null, footer: String? = null, content: @Composable () -> Unit) {
     val p = LocalPalette.current
     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-        if (header != null) Text(header, Modifier.padding(start = 6.dp), color = p.muted, style = Type.foot, fontWeight = FontWeight.SemiBold)
+        if (header != null) Text(header, Modifier.padding(start = 6.dp).semantics { heading() }, color = p.faint, style = Type.label)
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.surface).border(1.dp, p.line, RoundedCornerShape(14.dp))) { content() }
-        if (footer != null) Text(footer, Modifier.padding(horizontal = 6.dp), color = p.muted, style = Type.foot)
+        if (footer != null) Text(footer, Modifier.padding(horizontal = 6.dp), color = p.faint, style = Type.foot)
     }
 }
 
@@ -353,14 +401,17 @@ private fun Line() = HorizontalDivider(Modifier.padding(start = 14.dp), color = 
 @Composable
 private fun Field(
     placeholder: String, value: String, change: (String) -> Unit, plain: Boolean = false, keyboard: KeyboardType = KeyboardType.Text,
-    hidden: Boolean = false, mono: Boolean = false, lines: Int = 1, trailing: @Composable (() -> Unit)? = null,
+    hidden: Boolean = false, mono: Boolean = false, lines: Int = 1, label: String? = null, trailing: @Composable (() -> Unit)? = null,
 ) {
     val p = LocalPalette.current
-    Row(Modifier.fillMaxWidth().heightIn(min = 50.dp).padding(start = 14.dp, end = if (trailing != null) 4.dp else 14.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f).padding(vertical = 12.dp)) {
-            if (value.isEmpty()) Text(placeholder, color = p.muted.copy(alpha = 0.75f), style = Type.body)
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 14.dp, end = if (trailing != null) 2.dp else 14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(vertical = if (label != null) 9.dp else 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            // 入力したあとも、何の欄かが分かるように、名前を小さく残す。
+            if (label != null) Text(label, color = p.faint, fontSize = 12.5.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium)
+            Box {
+            if (value.isEmpty()) Text(placeholder, color = p.faint, style = Type.body)
             BasicTextField(
-                value, change, Modifier.fillMaxWidth(),
+                value, change, Modifier.fillMaxWidth().semantics { contentDescription = label ?: placeholder },
                 textStyle = Type.body.copy(color = p.text, fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default),
                 singleLine = lines == 1, minLines = lines, cursorBrush = SolidColor(p.accent),
                 visualTransformation = if (hidden) PasswordVisualTransformation() else VisualTransformation.None,
@@ -369,6 +420,7 @@ private fun Field(
                     autoCorrectEnabled = !plain, keyboardType = keyboard,
                 ),
             )
+            }
         }
         trailing?.invoke()
     }
@@ -377,9 +429,9 @@ private fun Field(
 /** 枠の中の、押せる行。 */
 @Composable
 private fun Action(text: String, icon: ImageVector, color: Color = LocalPalette.current.text, strong: Boolean = false, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).heightIn(min = 50.dp).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, null, tint = color, modifier = Modifier.size(20.dp))
-        Text(text, Modifier.padding(start = 12.dp), color = color, style = Type.body, fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal)
+    Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).heightIn(min = 52.dp).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, tint = if (color == LocalPalette.current.text) LocalPalette.current.accent else color, modifier = Modifier.size(20.dp))
+        Text(text, Modifier.padding(start = 12.dp, top = 12.dp, bottom = 12.dp), color = color, style = Type.body, fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal)
     }
 }
 
@@ -394,9 +446,9 @@ private fun TotpGroup(
     val context = LocalContext.current
     var problem by remember { mutableStateOf<String?>(null) }
     val footer = if (totp.isEmpty()) {
-        "サイトの 2 段階認証の設定に出る QR コードを読み取ります。QR を読めないときは、「セットアップキー」をコピーして貼り付けてください。"
+        "サイトの 2 段階認証の QR を読み取ります。読めないときは「セットアップキー」を貼り付けます。"
     } else {
-        "コードをタップするとコピーします（30 秒後にクリップボードから消します）。"
+        "コードを押すとコピーします。30 秒後に消去します。"
     }
     Group("確認コード（2FA）", footer) {
         if (totp.isEmpty() || typing) {
@@ -432,6 +484,7 @@ private fun TotpGroup(
 @Composable
 private fun TotpCard(model: AppModel, secret: String) {
     val p = LocalPalette.current
+    val haptics = rememberHaptics()
     val code by produceState<TotpCode?>(null, secret) {
         while (true) {
             value = runCatching { totpPreview(secret) }.getOrNull()
@@ -450,21 +503,24 @@ private fun TotpCard(model: AppModel, secret: String) {
     val color = if (left <= 5) p.danger else p.text
     val half = c.code.length / 2
     Row(
-        Modifier.fillMaxWidth().clickable { model.copy(c.code, "確認コード", 30) }.padding(horizontal = 14.dp, vertical = 14.dp)
-            .semantics(mergeDescendants = true) { contentDescription = "確認コード ${c.code}、残り $left 秒。タップでコピー" },
+        Modifier.fillMaxWidth().clickable(role = Role.Button) { haptics.tick(); model.copy(c.code, "確認コード", 30) }.padding(horizontal = 14.dp, vertical = 14.dp)
+            .semantics(mergeDescendants = true) { contentDescription = "確認コード ${c.code}、残り $left 秒。押すとコピー" },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(c.code.take(half) + " " + c.code.drop(half), Modifier.weight(1f), color = color, fontSize = 32.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
+        Text(
+            c.code.take(half) + " " + c.code.drop(half), Modifier.weight(1f), color = color,
+            fontSize = with(LocalDensity.current) { 30.dp.toSp() }, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false,
+        )
         Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
             val ring = if (left <= 5) p.danger else p.accent
-            val track = p.fill
+            val track = p.surface3
             Canvas(Modifier.fillMaxSize()) {
                 val w = 4.dp.toPx()
                 val box = Size(size.width - w, size.height - w)
                 drawArc(track, 0f, 360f, false, Offset(w / 2, w / 2), box, style = Stroke(w))
                 drawArc(ring, -90f, 360f * left / c.period.toInt().coerceAtLeast(1), false, Offset(w / 2, w / 2), box, style = Stroke(w, cap = StrokeCap.Round))
             }
-            Text("$left", color = p.muted, fontSize = 11.sp)
+            Text("$left", color = p.muted, fontSize = with(LocalDensity.current) { 11.dp.toSp() })
         }
     }
 }

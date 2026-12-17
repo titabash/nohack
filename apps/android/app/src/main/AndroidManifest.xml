@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- パソコンの承認（P2P）と、その中継。 -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -43,12 +44,14 @@
             android:excludeFromRecents="true"
             android:exported="false"
             android:taskAffinity=""
+            android:theme="@style/Theme.NoHack.Sheet"
             android:windowSoftInputMode="adjustResize" />
 
         <!-- パスキーの作成とログイン（Android 14 以降）。本人確認と署名は PasskeyActivity で行う。 -->
         <service
             android:name=".NoHackCredentialService"
-            android:enabled="true"
+            android:enabled="@bool/credential_provider_enabled"
+            tools:targetApi="34"
             android:exported="true"
             android:icon="@mipmap/ic_launcher"
             android:label="NoHack"
@@ -62,6 +65,7 @@
             android:name=".PasskeyActivity"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:taskAffinity="" />
+            android:taskAffinity=""
+            android:theme="@style/Theme.NoHack.Sheet" />
     </application>
 </manifest>

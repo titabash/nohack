@@ -10,30 +10,31 @@ import android.view.autofill.AutofillManager
 import android.view.autofill.AutofillValue
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -44,7 +45,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -79,7 +81,8 @@ class AutofillActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        // いつも暗い表示。上下のバーも暗い地に明るいアイコンにそろえる。
+        enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT), SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         if (!BuildConfig.DEBUG) {
             window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         }
@@ -180,36 +183,39 @@ class AutofillActivity : FragmentActivity() {
     private fun Content() {
         val p = LocalPalette.current
         val target = fields ?: return
+        val name = remember(target) { targetName(target) }
         BackHandler { cancel() }
-        Column(Modifier.fillMaxSize().background(p.bg).safeDrawingPadding()) {
-            TopBar("ログイン情報を選ぶ", trailing = { LinkButton("キャンセル") { cancel() } })
+        BottomSheetFrame(onDismiss = { cancel() }) {
+            SheetHeader("ログイン情報を選ぶ", if (target.domain != null) "$name に入力します" else "「$name」に入力します") { cancel() }
             when (val now = phase) {
-                Phase.Unlocking -> Centered {
-                    CircularProgressIndicator(color = p.accent, strokeWidth = 3.dp, modifier = Modifier.size(28.dp))
-                    Text("本人確認をしています", Modifier.padding(top = 18.dp), color = p.muted, style = Type.sub)
+                Phase.Unlocking -> Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 28.dp, bottom = 44.dp),
+                    horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(color = p.accent, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+                    Text("本人確認をしています", Modifier.padding(start = 12.dp), color = p.muted, style = Type.sub)
                 }
-                is Phase.Message -> Centered {
-                    IconBadge(Icons.Outlined.Lock)
-                    Text(now.title, Modifier.padding(top = 20.dp), color = p.text, style = Type.heading)
-                    Text(now.text, Modifier.padding(top = 6.dp, start = 32.dp, end = 32.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
+                is Phase.Message -> Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    IconBadge(Icons.Outlined.Lock, size = 64.dp)
+                    Text(now.title, Modifier.padding(top = 14.dp), color = p.text, style = Type.heading, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                    Text(now.text, Modifier.padding(top = 4.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
                     if (now.retry) {
-                        PrimaryButton("ロックを解除", Modifier.padding(top = 24.dp).widthIn(max = 240.dp), icon = Icons.Outlined.Fingerprint) { unlock() }
+                        PrimaryButton("ロックを解除", Modifier.padding(top = 20.dp), icon = Icons.Outlined.Fingerprint) { unlock() }
+                    } else {
+                        SecondaryButton("閉じる", Modifier.padding(top = 20.dp)) { cancel() }
                     }
                 }
-                is Phase.Pick -> Picker(target, now.items)
+                is Phase.Pick -> Picker(target, name, now.items)
             }
         }
     }
 
     @Composable
-    private fun Centered(content: @Composable () -> Unit) {
-        Column(Modifier.fillMaxSize().padding(bottom = 72.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) { content() }
-    }
-
-    @Composable
-    private fun Picker(target: LoginFields, all: List<Item>) {
+    private fun ColumnScope.Picker(target: LoginFields, name: String, all: List<Item>) {
         val p = LocalPalette.current
-        val name = remember(target) { targetName(target) }
         var query by remember { mutableStateOf("") }
         /** ページのドメインと合わない項目を選んだとき、入れる前に確かめる。 */
         var doubtful by remember { mutableStateOf<Item?>(null) }
@@ -223,22 +229,11 @@ class AutofillActivity : FragmentActivity() {
         val matching = remember(shown, domain) { if (domain == null) emptyList() else shown.filter { matchesDomain(it.url, domain) } }
         val others = remember(shown, matching) { shown - matching.toSet() }
 
-        Text(
-            if (domain != null) "$name に入力します。" else "「$name」に入力します。",
-            Modifier.padding(horizontal = 20.dp), color = p.muted, style = Type.sub,
-        )
-        Row(
-            Modifier.padding(horizontal = 16.dp).padding(top = 12.dp, bottom = 4.dp).fillMaxWidth().height(44.dp)
-                .clip(RoundedCornerShape(12.dp)).background(p.fill).padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Outlined.Search, null, tint = p.muted, modifier = Modifier.size(20.dp))
-            Box(Modifier.weight(1f).padding(start = 8.dp)) {
-                if (query.isEmpty()) Text("検索", color = p.muted, style = Type.body)
-                BasicTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, textStyle = Type.body.copy(color = p.text), cursorBrush = SolidColor(p.accent))
-            }
-        }
-        LazyColumn(Modifier.fillMaxSize()) {
+        // 項目が少ないうちは、検索の欄を出さずに小さく保つ。
+        if (all.size > 4) SearchField(query, { query = it }, Modifier.padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 4.dp))
+        // 画面の 6 割までの高さにとどめて、後ろの画面が見えるようにする。
+        val maxList = with(LocalDensity.current) { (LocalWindowInfo.current.containerSize.height * 0.56f).toDp() }
+        LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = maxList), contentPadding = PaddingValues(bottom = 12.dp)) {
             if (domain != null) {
                 item { Header(if (matching.isEmpty()) "このサイトの項目はありません" else "このサイトの項目") }
                 items(matching, key = { it.id }) { item -> PickRow(item) { fill(item) } }
@@ -246,11 +241,11 @@ class AutofillActivity : FragmentActivity() {
                 items(others, key = { it.id }) { item -> PickRow(item) { doubtful = item } }
             } else {
                 // アプリは、どのサイトのものか確かめられない。選ぶのは利用者に任せる。
-                item { Header("入力先のアプリは確かめられません。項目をよく確かめて選んでください。") }
+                item { Caution("入力先のアプリは確かめられません。項目をよく確かめて選んでください。") }
                 items(others, key = { it.id }) { item -> PickRow(item) { fill(item) } }
             }
             if (shown.isEmpty()) {
-                item { Text(if (all.isEmpty()) "まだ項目がありません" else "一致する項目がありません", Modifier.fillMaxWidth().padding(40.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center) }
+                item { Text(if (all.isEmpty()) "まだ項目がありません" else "一致する項目がありません", Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 28.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center) }
             }
         }
 
@@ -266,22 +261,36 @@ class AutofillActivity : FragmentActivity() {
 
     @Composable
     private fun Header(text: String) {
-        Text(text, Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 6.dp), color = LocalPalette.current.muted, style = Type.foot, fontWeight = FontWeight.SemiBold)
+        SectionLabel(text, Modifier.fillMaxWidth().padding(start = 16.dp, end = 20.dp, top = 16.dp, bottom = 6.dp))
+    }
+
+    /** 気を付けてほしいことの一言。 */
+    @Composable
+    private fun Caution(text: String) {
+        val p = LocalPalette.current
+        Row(
+            Modifier.padding(horizontal = 16.dp).padding(top = 6.dp, bottom = 6.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.warn.copy(alpha = 0.12f))
+                .border(1.dp, p.warn.copy(alpha = 0.25f), RoundedCornerShape(14.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(Icons.Filled.Warning, null, tint = p.warn, modifier = Modifier.padding(top = 1.dp).size(17.dp))
+            Text(text, Modifier.weight(1f), color = p.text, style = Type.foot)
+        }
     }
 
     @Composable
     private fun PickRow(item: Item, pick: () -> Unit) {
         val p = LocalPalette.current
         Row(
-            Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = pick).padding(horizontal = 16.dp, vertical = 10.dp),
+            Modifier.padding(horizontal = 8.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable(role = Role.Button, onClick = pick).heightIn(min = 60.dp)
+                .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             LetterAvatar(item.title)
-            Column(Modifier.weight(1f).padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Column(Modifier.weight(1f).padding(start = 13.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text(item.title, color = p.text, style = Type.body, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(item.username.ifEmpty { "ユーザー名なし" }, color = p.muted, style = Type.foot, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        HorizontalDivider(Modifier.padding(start = 68.dp), color = p.line)
     }
 }

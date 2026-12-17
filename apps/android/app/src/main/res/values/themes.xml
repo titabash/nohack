@@ -1,9 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ink">#12151B</color>
-    <style name="Theme.NoHack" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">#F5F5F2</item>
+    <color name="ink">#07090A</color>
+    <!-- いつも暗い表示（「暗い金庫」）。端末の明暗の設定によらず、同じ見た目にする。 -->
+    <style name="Theme.NoHack" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#07090A</item>
+        <item name="android:colorBackground">#07090A</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowSplashScreenBackground">#07090A</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#101614</item>
+    </style>
+
+    <!-- 自動入力・パスキーの小さな画面。窓は透けていて、呼び出し元の画面が後ろに暗く見える。 -->
+    <style name="Theme.NoHack.Sheet">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.55</item>
+        <item name="android:windowAnimationStyle">@null</item>
     </style>
 </resources>

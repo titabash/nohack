@@ -44,13 +44,14 @@ final class SharedModel: ObservableObject {
     }
 
     /// 通信を伴う処理を、画面のスレッドの外で実行する。
-    private func run(_ work: @escaping @Sendable (SharedDevice) throws -> Void) {
+    private func run(feedback: (() -> Void)? = nil, _ work: @escaping @Sendable (SharedDevice) throws -> Void) {
         guard let device, !busy else { return }
         busy = true
         Task {
             do {
                 try await Task.detached { try work(device) }.value
                 message = nil
+                feedback?()
             } catch {
                 message = text(error)
             }
@@ -63,6 +64,9 @@ final class SharedModel: ObservableObject {
 
     /// 前面にいる間だけ、依頼を受け取れる（アプリを閉じている間の通知は未対応）。
     func start() {
+        #if DEBUG
+        if Preview.active { return }
+        #endif
         guard poller == nil, let device else { return }
         let direct = self.direct
         poller = Task { [weak self] in
@@ -93,6 +97,8 @@ final class SharedModel: ObservableObject {
         let (status, proposal, code, pending, count) = snapshot
         unlocked = status.unlocked
         itemCount = count
+        // 新しい依頼が届いたら、振動で知らせる（パソコンの承認と同じ）。
+        if pending.count > requests.count { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
         requests = pending
         if !status.started {
             stage = .off
@@ -121,12 +127,12 @@ final class SharedModel: ObservableObject {
 
     func approve(_ request: DecryptRequest) {
         let id = request.id
-        run { try $0.approve(id: id) }
+        run(feedback: { UINotificationFeedbackGenerator().notificationOccurred(.success) }) { try $0.approve(id: id) }
     }
 
     func deny(_ request: DecryptRequest) {
         let id = request.id
-        run { $0.deny(id: id) }
+        run(feedback: { UIImpactFeedbackGenerator(style: .light).impactOccurred() }) { $0.deny(id: id) }
     }
 }
 
@@ -139,10 +145,95 @@ private func qrImage(_ text: String) -> UIImage? {
     return UIImage(cgImage: image)
 }
 
-/// 承認の画面の中の、「パソコンと鍵を分けて持つ」の部分。
+
+/// パソコンから届いた「項目を開く」依頼（1 件）。承認の画面のいちばん上に並べる。
+struct SharedRequestCard: View {
+    @EnvironmentObject var shared: SharedModel
+    let request: DecryptRequest
+    var hero = false
+
+    private var fromAgent: Bool { ["agent_fill", "passkey_get", "passkey_create"].contains(request.kind) }
+    private var site: String { URL(string: request.origin)?.host ?? request.origin }
+
+    private var action: String {
+        switch request.kind {
+        case "agent_fill": return "ログインしようとしています"
+        case "passkey_get": return "パスキーでログインしようとしています"
+        case "passkey_create": return "パスキーを作ろうとしています"
+        default: return "項目を開こうとしています"
+        }
+    }
+
+    private var fallback: String {
+        switch request.kind {
+        case "agent_fill": return "ログイン"
+        case "passkey_get": return "パスキーでログイン"
+        case "passkey_create": return "パスキーを作成"
+        default: return "項目を開く"
+        }
+    }
+
+    var body: some View {
+        RequestCard(
+            hero: hero, fromAgent: fromAgent,
+            site: ["agent_fill", "passkey_get", "passkey_create"].contains(request.kind) ? site : "",
+            action: action, fallback: fallback,
+            secondsLeft: request.secondsLeft, busy: shared.busy,
+            deny: { shared.deny(request) }, approve: { shared.approve(request) },
+            rows: {
+                if !request.origin.isEmpty { SiteRow(origin: request.origin) }
+                if request.title.isEmpty {
+                    RequestRow(label: "項目", icon: IconBox(systemName: "lock.fill", tint: Brand.muted, background: Brand.surface3)) {
+                        Text("ロック解除後に表示されます").font(.subheadline).foregroundStyle(Brand.muted)
+                    }
+                } else {
+                    RequestRow(label: "項目", icon: LetterAvatar(title: request.title, size: 30)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(request.title).font(.subheadline.weight(.semibold)).foregroundStyle(Brand.text).lineLimit(2)
+                            if !request.username.isEmpty {
+                                Text(request.username).font(.footnote).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
+                            }
+                        }
+                    }
+                }
+                if !request.agent.isEmpty {
+                    RequestRow(label: "依頼元", icon: IconBox(systemName: "sparkles", tint: Brand.muted, background: Brand.surface3)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(request.agent).font(.subheadline.weight(.semibold)).foregroundStyle(Brand.text).lineLimit(2)
+                            Text("AI が名乗った名前").font(.footnote).foregroundStyle(Brand.muted)
+                        }
+                    }
+                }
+            },
+            extra: {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "checkmark.shield").font(.caption.weight(.semibold)).foregroundStyle(Brand.brandText)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("承認すると、この項目 1 つだけがパソコンで開きます。")
+                        if !request.agent.isEmpty || !request.origin.isEmpty {
+                            Text("サイトと依頼元は、パソコンからの申告です。")
+                        }
+                    }
+                }
+                .font(.caption).foregroundStyle(Brand.faint).fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
+                if request.title.isEmpty && !shared.unlocked {
+                    Button { shared.unlock() } label: { Label("ロックを解除して項目名を見る", systemImage: "faceid") }
+                        .buttonStyle(SecondaryButtonStyle())
+                        .disabled(shared.busy)
+                }
+            }
+        )
+    }
+}
+
+/// 承認の画面の中の、「パソコンと鍵を分けて持つ」の設定と状態。
 struct SharedSections: View {
     @EnvironmentObject var shared: SharedModel
     @State private var copied = false
+
+    private let title = "パソコンと鍵を分けて持つ"
 
     var body: some View {
         switch shared.stage {
@@ -153,142 +244,118 @@ struct SharedSections: View {
         case .ready: readySection
         }
         if let message = shared.message {
-            Section { Text(message).font(.footnote).foregroundStyle(.secondary) }
+            NoticeRow(text: message)
+        }
+    }
+
+    private func point(_ icon: String, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: icon).font(.footnote.weight(.semibold)).foregroundStyle(Brand.brandText).frame(width: 20)
+                .accessibilityHidden(true)
+            Text(text).font(.subheadline).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private var offSection: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 6) {
-                Label("パソコンと鍵を分けて持つ", systemImage: "key.horizontal").font(.headline)
-                Text("パスワードは、パソコンとこの iPhone の両方がそろったときだけ開きます。パソコンの前にいなくても、AI エージェントのログインをこの iPhone の Face ID で許可できます。")
-                    .font(.subheadline).foregroundStyle(.secondary)
+        VaultSection(header: title) {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 10) {
+                    point("lock.fill", "パスワードは、パソコンとこの iPhone がそろったときだけ開きます。")
+                    point("sparkles", "AI エージェントのログインも、離れた場所から Face ID で承認できます。")
+                }
+                Button { shared.begin() } label: { Text(shared.busy ? "準備しています…" : "設定を始める") }
+                    .buttonStyle(SecondaryButtonStyle())
+                    .disabled(shared.busy || !shared.available)
             }
-            .padding(.vertical, 4)
-            Button { shared.begin() } label: { Text("この iPhone のコードを作る") }
-                .buttonStyle(SecondaryButtonStyle())
-                .disabled(shared.busy || !shared.available)
-                .listRowBackground(Color.clear).listRowInsets(EdgeInsets())
+            .padding(16)
         }
-        .listRowSeparator(.hidden)
     }
 
     private func codeSection(_ code: String) -> some View {
-        Section {
-            VStack(spacing: 14) {
-                Text("パソコンの NoHack で「スマートフォンの確認で使う」を選び、このコードを入力してください。")
-                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                if let image = qrImage(code) {
+        VaultSection(header: title, footer: "コードに秘密は含まれません。") {
+            VStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 8) {
+                    StepRow(number: 1, text: "パソコンの NoHack で「スマートフォンの確認で使う」を選ぶ")
+                    StepRow(number: 2, text: "この iPhone のコードを入力する")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if code.isEmpty {
+                    ProgressView().tint(Brand.brandText).frame(width: 200, height: 200)
+                } else if let image = qrImage(code) {
+                    // QR は読み取れるよう、白地のまま。
                     Image(uiImage: image).interpolation(.none).resizable().scaledToFit().frame(width: 200, height: 200)
-                        .padding(10).background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .padding(12).background(Color.white, in: RoundedRectangle(cornerRadius: Brand.radius, style: .continuous))
                         .accessibilityLabel("この iPhone のコードの QR")
                 }
                 Button {
                     UIPasteboard.general.string = code
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
                     copied = true
+                    Task { try? await Task.sleep(nanoseconds: 2_000_000_000); copied = false }
                 } label: { Label(copied ? "コピーしました" : "コードをコピー", systemImage: copied ? "checkmark" : "doc.on.doc") }
                     .buttonStyle(SecondaryButtonStyle())
-                HStack(spacing: 8) { ProgressView(); Text("パソコンからの提案を待っています").font(.footnote).foregroundStyle(.secondary) }
+                    .disabled(code.isEmpty)
+                WaitingRow(text: "パソコンからの提案を待っています")
             }
-            .frame(maxWidth: .infinity).padding(.vertical, 8)
-        } header: {
-            Text("パソコンと鍵を分けて持つ")
-        } footer: {
-            Text("コードに秘密は含まれません。")
+            .padding(16)
         }
     }
 
     private func proposalSection(_ fingerprint: String, _ devices: UInt32) -> some View {
-        Section {
-            VStack(spacing: 14) {
-                Text("パソコンの画面の確認コードと同じか確かめてください。同じなら承認します。")
-                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Text(fingerprint).font(.system(size: 30, weight: .bold, design: .monospaced))
-                    .frame(maxWidth: .infinity).padding(.vertical, 18)
-                    .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                Text("\(devices) 台の端末で鍵を分けます").font(.footnote).foregroundStyle(.secondary)
-                HStack(spacing: 10) {
-                    Button { shared.reject() } label: { Text("拒否") }.buttonStyle(SecondaryButtonStyle(danger: true))
-                    Button { shared.accept() } label: { Text("承認") }.buttonStyle(PrimaryButtonStyle())
-                }
-                .disabled(shared.busy)
+        VaultSection(header: title) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("確認コードを見比べてください").font(.headline).foregroundStyle(Brand.text)
+                Text("パソコンの画面と同じなら、承認します。").font(.subheadline).foregroundStyle(Brand.muted)
+                CodeDisplay(text: fingerprint, size: 32).accessibilityLabel("確認コード \(fingerprint)")
+                Label("\(devices) 台の端末で鍵を分けます", systemImage: "key.horizontal")
+                    .labelStyle(ButtonLabelStyle()).font(.footnote).foregroundStyle(Brand.muted)
+                    .frame(maxWidth: .infinity)
+                RequestActionsPlain(busy: shared.busy, deny: { shared.reject() }, approve: { shared.accept() })
             }
-            .frame(maxWidth: .infinity).padding(.vertical, 8)
-        } header: {
-            Text("パソコンと鍵を分けて持つ")
+            .padding(16)
         }
     }
 
     private var waitingSection: some View {
-        Section {
-            HStack(spacing: 10) { ProgressView(); Text("パソコンで鍵の作成を進めてください").font(.subheadline).foregroundStyle(.secondary) }
-                .frame(maxWidth: .infinity).padding(.vertical, 12)
-        } header: {
-            Text("パソコンと鍵を分けて持つ")
+        VaultSection(header: title) {
+            WaitingRow(text: "パソコンで鍵の作成を進めてください").padding(.vertical, 18)
         }
     }
 
-    private func headline(_ request: DecryptRequest) -> String {
-        let site = URL(string: request.origin)?.host ?? request.origin
-        switch request.kind {
-        case "agent_fill": return "AI エージェントが \(site) へのログインを求めています"
-        case "passkey_get": return "AI エージェントが \(site) へのパスキーでのログインを求めています"
-        case "passkey_create": return "AI エージェントが \(site) にパスキーを作ろうとしています"
-        default: return "パソコンがこの項目を開こうとしています"
-        }
-    }
-
-    @ViewBuilder
     private var readySection: some View {
-        ForEach(shared.requests, id: \.id) { request in
-            Section {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(headline(request)).font(.headline)
-                    HStack(spacing: 12) {
-                        LetterAvatar(title: request.title.isEmpty ? "?" : request.title)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(request.title.isEmpty ? "項目名はロック解除後に表示されます" : request.title).font(.subheadline.weight(.semibold))
-                            if !request.username.isEmpty { Text(request.username).font(.footnote).foregroundStyle(.secondary) }
-                        }
-                    }
-                    if !request.agent.isEmpty || !request.origin.isEmpty {
-                        VStack(alignment: .leading, spacing: 3) {
-                            if !request.origin.isEmpty {
-                                Text(request.origin).font(.system(.footnote, design: .monospaced)).lineLimit(2)
-                            }
-                            if !request.agent.isEmpty {
-                                Text("依頼元（名乗り）: \(request.agent)").font(.footnote).foregroundStyle(.secondary)
-                            }
-                            Text("サイトと依頼元は、パソコンからの申告です。").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    if request.title.isEmpty && !shared.unlocked {
-                        Button { shared.unlock() } label: { Label("ロックを解除して項目名を見る", systemImage: "faceid") }
-                            .buttonStyle(SecondaryButtonStyle())
-                    }
-                    HStack(spacing: 10) {
-                        Button { shared.deny(request) } label: { Text("拒否") }.buttonStyle(SecondaryButtonStyle(danger: true))
-                        Button { shared.approve(request) } label: { Label("許可", systemImage: "faceid") }.buttonStyle(PrimaryButtonStyle())
-                    }
-                    .disabled(shared.busy)
-                }
-                .padding(.vertical, 6)
-            } footer: {
-                Text("あと \(request.secondsLeft) 秒で取り下げられます。許可すると、この項目 1 つだけがパソコンで開きます。")
-            }
-        }
-        Section {
+        VaultSection(header: title, footer: "依頼を受け取れるのは、このアプリを開いている間だけです。") {
             HStack(spacing: 12) {
-                Image(systemName: "key.horizontal.fill").foregroundStyle(Brand.accent)
+                IconBox(systemName: "key.horizontal.fill", size: 34)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("パソコンと鍵を分けて持っています").font(.subheadline.weight(.semibold))
+                    Text("パソコンと鍵を分けて持っています").font(.subheadline.weight(.semibold)).foregroundStyle(Brand.text)
                     Text(shared.unlocked ? "共有している項目: \(shared.itemCount) 件" : "依頼が届くと、ここに表示されます。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(Brand.muted)
                 }
+                Spacer(minLength: 0)
             }
-            .padding(.vertical, 4)
-        } footer: {
-            Text("依頼を受け取れるのは、このアプリを開いている間だけです。")
+            .padding(16)
+            .accessibilityElement(children: .combine)
         }
+    }
+}
+
+/// 構成の提案の拒否・承認（Face ID は使わないので、文字だけ）。
+private struct RequestActionsPlain: View {
+    let busy: Bool
+    let deny: () -> Void
+    let approve: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let denyButton = Button(action: deny) { Text("拒否") }.buttonStyle(SecondaryButtonStyle())
+        let approveButton = Button(action: approve) { Text("承認") }.buttonStyle(PrimaryButtonStyle())
+        Group {
+            if typeSize.isAccessibilitySize {
+                VStack(spacing: 10) { approveButton; denyButton }
+            } else {
+                RatioHStack(ratio: 1.6, spacing: 10) { denyButton; approveButton }
+            }
+        }
+        .disabled(busy)
     }
 }

@@ -10,6 +10,7 @@ struct QRScannerView: View {
     var title = "QR コードを読み取る"
     var hint = "サイトの 2 段階認証の QR コードを枠に入れてください"
     var wrongHint = "これは 2FA 用の QR コードではありません"
+    var deniedHint = "設定アプリの NoHack でカメラを許可するか、セットアップキーを入力してください。"
     @State private var denied = false
     @State private var wrong = false
     @State private var accepted = false
@@ -18,15 +19,19 @@ struct QRScannerView: View {
         NavigationStack {
             ZStack {
                 if denied {
-                    VStack(spacing: 12) {
-                        IconBadge(systemName: "camera.fill")
-                        Text("カメラが許可されていません").font(.title3.bold()).padding(.top, 8)
-                        Text("設定アプリの NoHack でカメラを許可するか、秘密鍵を直接入力してください。")
-                            .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
+                    VStack(spacing: 0) {
+                        VaultRing(size: 88, systemName: "camera.fill")
+                        Text("カメラを使えません").font(.title3.bold()).foregroundStyle(Brand.text).padding(.top, 12)
+                        Text(deniedHint)
+                            .font(.subheadline).foregroundStyle(Brand.muted).multilineTextAlignment(.center).padding(.top, 8)
                         Button("設定を開く") {
                             if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                         }
+                        .buttonStyle(SecondaryButtonStyle()).frame(maxWidth: 240).padding(.top, 24)
                     }
+                    .padding(.horizontal, 32).padding(.bottom, 60)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .vaultBackground()
                 } else {
                     ScannerRepresentable(onScan: { text in
                         guard !accepted else { return }
@@ -38,25 +43,28 @@ struct QRScannerView: View {
                     }).ignoresSafeArea()
                     // 読み取る枠。QR をここに合わせる。
                     RoundedRectangle(cornerRadius: 28, style: .continuous)
-                        .strokeBorder(wrong ? Color.red : Color.white, lineWidth: 3)
+                        .strokeBorder(wrong ? Brand.danger : Brand.brand, lineWidth: 3)
                         .frame(width: 250, height: 250)
-                        .shadow(color: .black.opacity(0.4), radius: 8)
+                        .shadow(color: (wrong ? Brand.danger : Brand.brand).opacity(0.5), radius: 14)
                         .animation(.easeOut(duration: 0.2), value: wrong)
                     VStack {
                         Spacer()
                         Text(wrong ? wrongHint : hint)
                             .font(.footnote.weight(.medium)).multilineTextAlignment(.center)
-                            .foregroundStyle(wrong ? Color.red : Color.primary)
-                            .padding(.horizontal, 16).padding(.vertical, 10)
-                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .foregroundStyle(wrong ? Brand.danger : Brand.text)
+                            .padding(.horizontal, 16).padding(.vertical, 12)
+                            .background(Brand.surface2.opacity(0.92), in: RoundedRectangle(cornerRadius: Brand.radius, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: Brand.radius, style: .continuous).strokeBorder(Brand.line))
                             .padding(.horizontal, 24).padding(.bottom, 40)
                     }
                 }
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("キャンセル", action: cancel) } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("キャンセル", action: cancel).foregroundStyle(Brand.text) } }
+            .background(Brand.bg.ignoresSafeArea())
         }
+        .preferredColorScheme(.dark)
         .task {
             let status = AVCaptureDevice.authorizationStatus(for: .video)
             if status == .notDetermined { denied = !(await AVCaptureDevice.requestAccess(for: .video)) }

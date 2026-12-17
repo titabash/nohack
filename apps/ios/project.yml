@@ -31,7 +31,10 @@ targets:
       path: NoHack/Info.plist
       properties:
         CFBundleDisplayName: NoHack
-        UILaunchScreen: {}
+        # 「暗い金庫」: 常に暗い表示。
+        UIUserInterfaceStyle: Dark
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         NSFaceIDUsageDescription: Face ID で Vault のロックを解除します。
         NSCameraUsageDescription: 2 段階認証と、パソコンとのペアリングの QR コードを読み取ります。
         NSLocalNetworkUsageDescription: 同じネットワークにあるパソコンの NoHack に直接接続して、承認のやり取りをします。
@@ -75,6 +78,7 @@ targets:
       properties:
         CFBundleDisplayName: NoHack
         NSFaceIDUsageDescription: Face ID で Vault のロックを解除します。
+        UIUserInterfaceStyle: Dark
         NSExtension:
           NSExtensionPointIdentifier: com.apple.authentication-services-credential-provider-ui
           NSExtensionMainStoryboard: MainInterface

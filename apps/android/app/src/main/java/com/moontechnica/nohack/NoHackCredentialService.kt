@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
 import android.os.CancellationSignal
+import android.os.Build
 import android.os.OutcomeReceiver
+import androidx.annotation.RequiresApi
 import androidx.credentials.exceptions.ClearCredentialException
 import androidx.credentials.exceptions.CreateCredentialException
 import androidx.credentials.exceptions.GetCredentialException
@@ -25,6 +27,7 @@ import androidx.credentials.provider.ProviderClearCredentialStateRequest
  * ここでは Vault を開かない。ロック中は、どのサイトのパスキーがあるかも読めないので、
  * ログインでは「ロックを解除」を出し、解除したあとに PasskeyActivity が候補を返す。
  */
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 class NoHackCredentialService : CredentialProviderService() {
     override fun onBeginCreateCredentialRequest(
         request: BeginCreateCredentialRequest,
@@ -34,7 +37,7 @@ class NoHackCredentialService : CredentialProviderService() {
         val response = BeginCreateCredentialResponse.Builder()
         if (request is BeginCreatePublicKeyCredentialRequest) {
             response.addCreateEntry(
-                CreateEntry.Builder("NoHack", intent(this, PasskeyActivity.CREATE, 1))
+                CreateEntry.Builder("NoHack", passkeyIntent(this, PasskeyActivity.CREATE, 1))
                     .setDescription("この端末の NoHack に保存します。")
                     .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
                     .build()
@@ -50,7 +53,7 @@ class NoHackCredentialService : CredentialProviderService() {
     ) {
         val response = BeginGetCredentialResponse.Builder()
         if (request.beginGetCredentialOptions.any { it is BeginGetPublicKeyCredentialOption }) {
-            response.addAuthenticationAction(AuthenticationAction.Builder("NoHack", intent(this, PasskeyActivity.UNLOCK, 2)).build())
+            response.addAuthenticationAction(AuthenticationAction.Builder("NoHack", passkeyIntent(this, PasskeyActivity.UNLOCK, 2)).build())
         }
         callback.onResult(response.build())
     }
@@ -61,14 +64,13 @@ class NoHackCredentialService : CredentialProviderService() {
         cancellationSignal: CancellationSignal,
         callback: OutcomeReceiver<Void?, ClearCredentialException>,
     ) = callback.onResult(null)
-
-    companion object {
-        /** PasskeyActivity を開く。頼まれた中身は OS が書き足して渡すので、書き換えを許す。 */
-        fun intent(context: Context, action: String, code: Int, fill: Intent.() -> Unit = {}): PendingIntent =
-            PendingIntent.getActivity(
-                context, code,
-                Intent(context, PasskeyActivity::class.java).setAction(action).apply(fill),
-                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-    }
 }
+
+/** PasskeyActivity を開く。頼まれた中身は OS が書き足して渡すので、書き換えを許す。
+ * サービス（Android 14 以降）の外に置き、どの版の端末からも呼べるようにする。 */
+fun passkeyIntent(context: Context, action: String, code: Int, fill: Intent.() -> Unit = {}): PendingIntent =
+    PendingIntent.getActivity(
+        context, code,
+        Intent(context, PasskeyActivity::class.java).setAction(action).apply(fill),
+        PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )

@@ -1,5 +1,6 @@
 package com.moontechnica.nohack
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.app.slice.Slice
 import android.content.Context
@@ -60,6 +61,9 @@ class NoHackAutofillService : AutofillService() {
             RemoteViews(context.packageName, R.layout.autofill_row).apply { setTextViewText(R.id.autofill_title, title) }
 
         /** キーボードの上に出す候補。対応していないキーボードでは null。 */
+        // `Content.getSlice()` は androidx.autofill の InlineSuggestionUi の説明にある使い方。
+        // lint は同じライブラリ内向けと誤って判定するので、ここだけ抑える。
+        @SuppressLint("RestrictedApi")
         fun inlineRow(context: Context, spec: InlinePresentationSpec, open: PendingIntent): InlinePresentation? {
             if (!UiVersions.getVersions(spec.style).contains(UiVersions.INLINE_UI_VERSION_1)) return null
             val slice: Slice = InlineSuggestionUi.newContentBuilder(open)

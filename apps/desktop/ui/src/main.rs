@@ -61,6 +61,10 @@ fn icon(name: &'static str) -> impl IntoView {
     let body = match name {
         "search" => r#"<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>"#,
         "plus" => r#"<path d="M12 5v14M5 12h14"/>"#,
+        "seal" => r#"<path d="M18.04 8.23A7.1 7.1 0 1 1 15.77 5.96" stroke-width="2.2"/><path d="M12 8.2a2.3 2.3 0 0 1 1.24 4.28l.78 3a.45.45 0 0 1-.43.56h-3.18a.45.45 0 0 1-.43-.56l.78-3A2.3 2.3 0 0 1 12 8.2z" fill="currentColor" stroke="none"/>"#,
+        "bot" => r#"<rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4M9 13v1.5M15 13v1.500"/><circle cx="12" cy="3.500" r="1"/>"#,
+        "clock" => r#"<circle cx="12" cy="12" r="8.500"/><path d="M12 7.500V12l3 2"/>"#,
+        "info" => r#"<circle cx="12" cy="12" r="8.500"/><path d="M12 11v5M12 7.800v.2"/>"#,
         "lock" => r#"<rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>"#,
         "settings" => r#"<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/>"#,
         "user" => r#"<circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/>"#,
@@ -351,7 +355,7 @@ fn Setup() -> impl IntoView {
                     {icon("devices")}
                     <span class="option-text">
                         <strong>"複数の端末で始める"</strong>
-                        <span>"鍵を端末に分けて持ちます。1 台が盗まれても開けません。"</span>
+                        <span>"鍵を分けて持ちます。1 台を失っても開けません。"</span>
                     </span>
                     {icon("chev-right")}
                 </button>
@@ -359,7 +363,7 @@ fn Setup() -> impl IntoView {
                     {icon("phone")}
                     <span class="option-text">
                         <strong>"スマートフォンの確認で使う"</strong>
-                        <span>{format!("この{}の前にいなくても、AI のログインをスマートフォンで許可できます。", pad(platform().0))}</span>
+                        <span>"離れていても、AI のログインを手元で許可できます。"</span>
                     </span>
                     {icon("chev-right")}
                 </button>
@@ -532,7 +536,7 @@ fn Locked() -> impl IntoView {
         <div class="panel center">
             <div class="badge">{icon("lock")}</div>
             <h1>"ロックされています"</h1>
-            <p class="hint">{format!("{}、または{}のログインパスワードで解除します。", platform().1, pad(platform().0))}</p>
+            <p class="hint">{format!("{}で解除します。", pad(platform().1).trim_start())}</p>
             <button node_ref=button class="primary big" disabled=move || ctx.busy.get() on:click=unlock>
                 {icon("touch")}
                 <span>{move || if ctx.busy.get() { "本人確認を待っています…" } else { "ロックを解除" }}</span>
@@ -1194,49 +1198,100 @@ fn Approve(approval: Approval) -> impl IntoView {
             }
         });
     };
-    let (heading, label, go, glyph) = match approval.kind.as_str() {
-        "passkey_create" => ("このサイトのパスキーを作りますか？", "作成するパスキー", "許可して作成", "passkey"),
-        "passkey_get" => ("このサイトにパスキーでログインしますか？", "使うパスキー", "許可してログイン", "passkey"),
-        "agent_fill" => ("AI エージェントの依頼でログインしますか？", "ログインに使う項目", "許可してログイン", "key"),
-        _ => ("このサイトに入力しますか？", "入力する項目", "許可して入力", "key"),
-    };
     let from_agent = !approval.agent.is_empty();
-    let agent = approval.agent.clone();
-    let hint = if approval.kind == "agent_fill" {
-        "AI に作業を頼んだ覚えがなければ「拒否」を押してください。許可すると、このログインの続き（ユーザー名・パスワード・確認コード）を 3 分以内に限って NoHack がページに入力します。AI には渡しません。30 秒たつと自動で拒否します。"
-    } else if from_agent {
-        "AI に作業を頼んだ覚えがなければ「拒否」を押してください。署名は NoHack が行い、秘密鍵はブラウザにも AI にも渡しません。30 秒たつと自動で拒否します。"
-    } else {
-        "ブラウザで自分が選んだ覚えがなければ「拒否」を押してください。30 秒たつと自動で拒否します。"
+    let kind = approval.kind.as_str();
+    // 見出しにはサイト名を入れる（「github.com に / ログインしようとしています」）。
+    let (particle, heading, label, go) = match (kind, from_agent) {
+        ("passkey_create", false) => ("の", "パスキーを作りますか？", "パスキー", "許可して作成"),
+        ("passkey_create", true) => ("の", "パスキーを作ろうとしています", "パスキー", "許可して作成"),
+        ("passkey_get", false) => ("に", "パスキーでログインしますか？", "パスキー", "許可してログイン"),
+        ("passkey_get", true) => ("に", "パスキーでログインしようとしています", "パスキー", "許可してログイン"),
+        ("agent_fill", _) => ("に", "ログインしようとしています", "項目", "許可してログイン"),
+        _ => ("に", "入力しますか？", "項目", "許可して入力"),
     };
+    // 守られていること・確かめることを、短い行で並べる。
+    let facts: Vec<(&'static str, &'static str)> = match (kind, from_agent) {
+        ("agent_fill", _) => vec![
+            ("shield", "パスワードは AI に渡さず、NoHack が入力します。"),
+            ("clock", "許可は、このログインの間（3 分以内）だけです。"),
+        ],
+        (_, true) => vec![("shield", "秘密鍵は、ブラウザにも AI にも渡しません。")],
+        _ => vec![("info", "ブラウザで自分が選んだ操作か、確かめてください。")],
+    };
+    let reminder = "覚えがなければ、拒否してください。";
+    let agent = approval.agent.clone();
+    // サイトは、https かどうかと、ホスト名を分けて見せる。
+    let (scheme, host) = match approval.origin.split_once("://") {
+        Some((scheme, host)) => (format!("{scheme}://"), host.to_string()),
+        None => (String::new(), approval.origin.clone()),
+    };
+    let secure = scheme == "https://";
+    let title_host = host.clone();
     let (letter, avatar_class) = avatar(&approval.title);
     let username = if approval.username.is_empty() { "ユーザー名なし".to_string() } else { approval.username.clone() };
+    // 残りの秒数。0 になる前に、アプリの側が自動で拒否する。
+    let left = RwSignal::new(30u32);
+    if let Ok(handle) = set_interval_with_handle(move || left.update(|n| *n = n.saturating_sub(1)), Duration::from_secs(1)) {
+        on_cleanup(move || handle.clear());
+    }
+    let on_key = move |ev: leptos::ev::KeyboardEvent| {
+        if ev.key() == "Escape" {
+            answer(false);
+        }
+    };
     view! {
-        <div class="overlay" role="alertdialog" aria-labelledby="approve-title">
+        <div class="overlay" role="alertdialog" aria-labelledby="approve-title" on:keydown=on_key>
             <div class="dialog">
+                <div class="dialog-body">
                 <div class="dialog-head">
-                    <div class="badge sm brand">{icon(glyph)}</div>
-                    <h1 id="approve-title">{heading}</h1>
+                    {if from_agent {
+                        view! { <span class="tag ai">{icon("bot")}"AI エージェントからの依頼"</span> }.into_any()
+                    } else {
+                        view! { <span class="tag">{icon("globe")}"ブラウザからの確認"</span> }.into_any()
+                    }}
+                    <span class="ring" aria-hidden="true">{icon("seal")}</span>
+                    <h1 id="approve-title"><span class="title-host">{title_host}</span>" "{particle}<br />{heading}</h1>
+                    <p class="hint">{reminder}</p>
                 </div>
-                <div class="site">{icon("globe")}<span class="origin">{approval.origin}</span></div>
-                <div class="kv">
-                    <span>{label}</span>
-                    <div class="row">
-                        <span class=avatar_class aria-hidden="true">{letter}</span>
-                        <span class="row-text"><strong>{approval.title}</strong><span>{username}</span></span>
+                <dl class="request">
+                    <div>
+                        <dt>"サイト"</dt>
+                        <dd class="origin" title=approval.origin.clone()>
+                            <span class="lockmark" class:plain=!secure>{icon(if secure { "lock" } else { "alert" })}</span>
+                            <span class="row-text">
+                                <span class="host"><span class="scheme">{scheme}</span>{host}</span>
+                                <Show when=move || !secure><span class="insecure">"通信が暗号化されていません"</span></Show>
+                            </span>
+                        </dd>
                     </div>
+                    <div>
+                        <dt>{label}</dt>
+                        <dd>
+                            <span class=avatar_class aria-hidden="true">{letter}</span>
+                            <span class="row-text"><strong>{approval.title}</strong><span>{username}</span></span>
+                        </dd>
+                    </div>
+                    <Show when=move || from_agent>
+                        <div>
+                            <dt>"依頼元"</dt>
+                            <dd>
+                                <span class="chip">{icon("bot")}</span>
+                                <span class="row-text"><strong>{agent.clone()}</strong><span>"AI が名乗った名前です"</span></span>
+                            </dd>
+                        </div>
+                    </Show>
+                </dl>
+                <ul class="facts">
+                    {facts.into_iter().map(|(glyph, text)| view! { <li>{icon(glyph)}<span>{text}</span></li> }).collect_view()}
+                </ul>
                 </div>
-                <Show when=move || from_agent>
-                    <div class="kv">
-                        <span>"依頼元（名乗り）"</span>
-                        <div class="row"><span class="row-text"><strong>{agent.clone()}</strong><span>"AI エージェント"</span></span></div>
-                    </div>
-                </Show>
-                <p class="hint">{hint}</p>
-                <div class="grow"></div>
+                <p class="timer">
+                    {icon("clock")}
+                    <span class="left" aria-live="off">{move || format!("あと {} 秒で自動的に拒否", left.get())}</span>
+                </p>
                 <div class="countdown" aria-hidden="true"></div>
                 <div class="inline">
-                    <button node_ref=deny on:click=move |_| answer(false)>"拒否"</button>
+                    <button node_ref=deny on:click=move |_| answer(false)>"拒否"<kbd>"esc"</kbd></button>
                     <button class="primary" on:click=move |_| answer(true)>{go}</button>
                 </div>
             </div>

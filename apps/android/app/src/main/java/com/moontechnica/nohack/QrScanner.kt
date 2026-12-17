@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.NoPhotography
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -40,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -82,34 +86,42 @@ fun QrScannerScreen(
     LaunchedEffect(Unit) { if (!granted) ask.launch(Manifest.permission.CAMERA) }
     BackHandler(onBack = cancel)
 
+    val haptics = rememberHaptics()
     val onText by rememberUpdatedState { text: String ->
         if (!done) {
             if (accepts(text)) {
                 done = true
+                haptics.confirm()
                 onScan(text)
             } else {
+                if (!wrong) haptics.reject()
                 wrong = true
             }
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    // カメラの上は、端末の明暗の設定によらず、いつも暗い色で組む。
+    CompositionLocalProvider(LocalPalette provides DarkPalette) {
+    Box(Modifier.fillMaxSize().background(DarkPalette.bg)) {
         if (granted) {
             CameraPreview { text -> onText(text) }
+            // 明るい映像の上でも題名と案内が読めるように、上下を少し暗くする。
+            Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(160.dp).background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent))))
+            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(200.dp).background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.55f)))))
             Box(
                 Modifier.align(Alignment.Center).size(248.dp)
-                    .border(3.dp, if (wrong) Color(0xFFFF6B60) else Color.White, RoundedCornerShape(26.dp)),
+                    .border(3.dp, if (wrong) DarkPalette.danger else DarkPalette.accent, RoundedCornerShape(26.dp)),
             )
         }
-        Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(Modifier.fillMaxWidth()) {
-                BarButton(Icons.Filled.Close, "閉じる", Color.White, cancel)
-                Text(title, Modifier.align(Alignment.Center), color = Color.White, style = Type.heading)
+        Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 8.dp, vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
+                Box(Modifier.align(Alignment.CenterStart)) { BarButton(Icons.Filled.Close, "閉じる", Color.White, cancel) }
+                Text(title, Modifier.align(Alignment.Center).padding(horizontal = 56.dp), color = Color.White, style = Type.heading, textAlign = TextAlign.Center)
             }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 if (!granted && asked) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        IconBadge(Icons.Outlined.NoPhotography, Color.White)
+                    Column(Modifier.padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        IconBadge(Icons.Outlined.NoPhotography, DarkPalette.muted)
                         Text("カメラを使えません", Modifier.padding(top = 18.dp), color = Color.White, style = Type.heading)
                         Text("設定で、NoHack にカメラを許可してください。", Modifier.padding(top = 6.dp), color = Color.White.copy(alpha = 0.7f), style = Type.sub, textAlign = TextAlign.Center)
                         SecondaryButton("設定を開く", Modifier.padding(top = 22.dp).widthIn(max = 220.dp)) {
@@ -121,11 +133,13 @@ fun QrScannerScreen(
             if (granted) {
                 Text(
                     if (wrong) wrongHint else hint,
-                    Modifier.padding(bottom = 20.dp).clip(RoundedCornerShape(14.dp)).background(Color.Black.copy(alpha = 0.6f)).padding(horizontal = 16.dp, vertical = 12.dp),
-                    color = Color.White, style = Type.foot, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center,
+                    Modifier.padding(start = 16.dp, end = 16.dp, bottom = 24.dp).clip(RoundedCornerShape(14.dp)).background(DarkPalette.bg.copy(alpha = 0.78f))
+                        .border(1.dp, if (wrong) DarkPalette.danger.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp)).padding(horizontal = 16.dp, vertical = 12.dp),
+                    color = if (wrong) Color(0xFFFFB4AE) else Color.White, style = Type.foot, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center,
                 )
             }
         }
+    }
     }
 }
 

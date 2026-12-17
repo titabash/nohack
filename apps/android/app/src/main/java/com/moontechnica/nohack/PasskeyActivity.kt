@@ -8,22 +8,25 @@ import android.os.Looper
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -31,7 +34,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CreatePublicKeyCredentialRequest
 import androidx.credentials.CreatePublicKeyCredentialResponse
@@ -89,7 +94,8 @@ class PasskeyActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        // いつも暗い表示。上下のバーも暗い地に明るいアイコンにそろえる。
+        enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT), SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         if (!BuildConfig.DEBUG) {
             window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         }
@@ -190,7 +196,7 @@ class PasskeyActivity : FragmentActivity() {
         for (option in request.beginGetCredentialOptions.filterIsInstance<BeginGetPublicKeyCredentialOption>()) {
             val wanted = GetOptions(option.requestJson)
             for (passkey in passkeys.filter { it.rpId == wanted.rpId && wanted.allows(it.credentialId) }) {
-                val open = NoHackCredentialService.intent(this, ASSERT, 100 + count++) {
+                val open = passkeyIntent(this, ASSERT, 100 + count++) {
                     // どのパスキーかを、行ごとに区別する。
                     data = Uri.parse("nohack://passkey/" + b64(passkey.credentialId))
                 }
@@ -252,39 +258,51 @@ class PasskeyActivity : FragmentActivity() {
     @Composable
     private fun Content() {
         val p = LocalPalette.current
+        val creating = intent.action == CREATE
         BackHandler { cancel() }
-        Column(Modifier.fillMaxSize().background(p.bg).safeDrawingPadding()) {
-            TopBar(if (intent.action == CREATE) "パスキーを作成" else "パスキーでログイン", trailing = { LinkButton("キャンセル") { cancel() } })
-            Column(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                when (val now = phase) {
-                    is Phase.Working -> {
-                        CircularProgressIndicator(color = p.accent, strokeWidth = 3.dp, modifier = Modifier.size(28.dp))
-                        Text(now.text, Modifier.padding(top = 18.dp), color = p.muted, style = Type.sub)
-                    }
-                    is Phase.Confirm -> {
-                        IconBadge(Icons.Filled.Key, tint = p.accent)
-                        Text(now.site, Modifier.padding(top = 20.dp), color = p.text, style = Type.title, textAlign = TextAlign.Center)
-                        Text(now.user, Modifier.padding(top = 4.dp), color = p.muted, style = Type.body, textAlign = TextAlign.Center)
-                        Text(
-                            "このサイトのパスキーを、この端末の NoHack に保存します。次からは、本人確認だけでログインできます。",
-                            Modifier.padding(top = 16.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center,
-                        )
-                    }
-                    is Phase.Failed -> {
-                        IconBadge(if (now.retry) Icons.Outlined.Lock else Icons.Filled.Warning, tint = if (now.retry) p.text else p.warn)
-                        Text(now.title, Modifier.padding(top = 20.dp), color = p.text, style = Type.heading, textAlign = TextAlign.Center)
-                        Text(now.text, Modifier.padding(top = 6.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
-                    }
+        BottomSheetFrame(onDismiss = { cancel() }) {
+            SheetHeader(if (creating) "パスキーを作成" else "パスキーでログイン", null) { cancel() }
+            when (val now = phase) {
+                is Phase.Working -> Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 28.dp, bottom = 44.dp),
+                    horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(color = p.accent, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+                    Text(now.text, Modifier.padding(start = 12.dp), color = p.muted, style = Type.sub)
                 }
-            }
-            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                when (val now = phase) {
-                    is Phase.Working -> Spacer(Modifier.size(1.dp))
-                    is Phase.Confirm -> PrimaryButton("パスキーを作成", Modifier.fillMaxWidth(), icon = Icons.Outlined.Fingerprint) { run() }
-                    is Phase.Failed -> {
-                        if (now.retry) PrimaryButton("ロックを解除", Modifier.fillMaxWidth(), icon = Icons.Outlined.Fingerprint) { run() }
-                        SecondaryButton("閉じる", Modifier.fillMaxWidth()) { fail(now.title) }
+                is Phase.Confirm -> Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 8.dp, bottom = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    // どのサイトの、だれのパスキーか。偽のサイトを見分けられるように、サイトの名前は途中で切らない。
+                    CardBox(spacing = 0.dp, padding = 0.dp) {
+                        FactRow("サイト", icon = { FactIcon(Icons.Filled.Key) }, labelWidth = 70.dp) { DomainText(now.site) }
+                        if (now.user.isNotEmpty()) {
+                            CardLine()
+                            FactRow("アカウント", icon = { LetterAvatar(now.site, 30.dp) }, labelWidth = 70.dp) {
+                                Text(now.user, color = p.text, style = Type.sub, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
                     }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Bullet("このサイトのパスキーを、この端末の NoHack に保存します。")
+                        Bullet("次からは、本人確認だけでログインできます。")
+                    }
+                    PrimaryButton("パスキーを作成", Modifier.padding(top = 4.dp), icon = Icons.Outlined.Fingerprint) { run() }
+                }
+                is Phase.Failed -> Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    IconBadge(if (now.retry) Icons.Outlined.Lock else Icons.Filled.Warning, tint = if (now.retry) p.accent else p.warn, size = 64.dp)
+                    Text(now.title, Modifier.padding(top = 14.dp), color = p.text, style = Type.heading, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                    Text(now.text, Modifier.padding(top = 4.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
+                    Spacer(Modifier.height(20.dp))
+                    if (now.retry) {
+                        PrimaryButton("ロックを解除", icon = Icons.Outlined.Fingerprint) { run() }
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    SecondaryButton("閉じる") { fail(now.title) }
                 }
             }
         }

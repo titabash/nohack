@@ -51,6 +51,9 @@ internal fun dataDir(app: Application) = File(app.noBackupFilesDir, "vault")
  * 画面の状態と、コア（MobileVault）への呼び出し。
  * 画面は鍵も Vault も持たない。パスワードを受け取るのは、編集画面を開いたときとコピーするときだけ。
  */
+/** ClipDescription.EXTRA_IS_SENSITIVE（Android 13 で名前が付いた）。12 では無視されるだけ。 */
+private const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
+
 class AppModel(app: Application) : AndroidViewModel(app) {
     var screen by mutableStateOf<Screen>(Screen.Loading)
         private set
@@ -75,6 +78,14 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         } catch (e: Exception) {
             error = "データ置き場を開けません。"
         }
+    }
+
+    /** 検証用: 本人確認を始めずに、指定の画面を見本として出す（確認用のビルドだけ）。 */
+    fun preview(next: Screen, sample: List<Item>? = null) {
+        if (!BuildConfig.DEBUG) return
+        didAutoUnlock = true
+        screen = next
+        if (sample != null) items = sample
     }
 
     // 画面の切り替え
@@ -189,7 +200,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     fun copy(text: String, label: String, clearAfter: Int = 30) {
         val clipboard = getApplication<Application>().getSystemService(ClipboardManager::class.java) ?: return
         val clip = ClipData.newPlainText("NoHack", text)
-        clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+        clip.description.extras = PersistableBundle().apply { putBoolean(EXTRA_IS_SENSITIVE, true) }
         clipboard.setPrimaryClip(clip)
         clearClipboard?.let(main::removeCallbacks)
         val clear = Runnable {
@@ -257,6 +268,19 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
     private val handled = mutableSetOf<String>()
     private val device: ApprovalDevice? = try { ApprovalDevice(File(dataDir(app), "approval").path) } catch (e: Exception) { null }
     private var poller: Job? = null
+    private var previewing = false
+
+    /** 検証用: 見本の状態を出す。パソコンには問い合わせない（確認用のビルドだけ）。 */
+    fun preview(next: PairState, items: List<PendingApproval> = emptyList(), note: String? = null, working: Boolean = false) {
+        if (!BuildConfig.DEBUG) return
+        previewing = true
+        stop()
+        state = next
+        pending = items
+        message = note
+        busy = working
+        sheet = true
+    }
 
     init {
         // 確認済みかは、問い合わせて決める。
@@ -267,7 +291,7 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
 
     /** 前面にいる間だけ、パソコンに問い合わせる（アプリを閉じている間の通知は未対応）。 */
     fun start() {
-        if (poller != null || device == null) return
+        if (poller != null || device == null || previewing) return
         poller = viewModelScope.launch {
             while (isActive) {
                 tick()

@@ -2,8 +2,11 @@ import SwiftUI
 
 struct ListView: View {
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject var approval: ApprovalModel
+    @EnvironmentObject var shared: SharedModel
     @State private var query = ""
     @State private var editing: EditTarget?
+    @FocusState private var searching: Bool
 
     struct EditTarget: Identifiable {
         let id = UUID()
@@ -23,37 +26,128 @@ struct ListView: View {
             Group {
                 if model.items.isEmpty {
                     VStack(spacing: 0) {
-                        IconBadge(systemName: "key.fill")
-                        Text("まだ項目がありません").font(.title3.bold()).padding(.top, 20)
-                        Text("ログイン情報を追加すると、ここに並びます。").font(.subheadline).foregroundStyle(.secondary).padding(.top, 6)
-                        Button { editing = EditTarget(item: nil) } label: { Label("最初の項目を追加", systemImage: "plus") }
-                            .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 240).padding(.top, 24)
+                        header.padding(.horizontal, 20).padding(.top, 8)
+                        Spacer()
+                        VStack(spacing: 0) {
+                            VaultRing(size: 88, systemName: "key.fill")
+                            Text("まだ項目がありません").font(.title3.bold()).foregroundStyle(Brand.text).padding(.top, 12)
+                            Text("ログイン情報を追加すると、ここに並びます。").font(.subheadline).foregroundStyle(Brand.muted)
+                                .multilineTextAlignment(.center).padding(.top, 8)
+                            Button { editing = EditTarget(item: nil) } label: { Label("最初の項目を追加", systemImage: "plus") }
+                                .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 260).padding(.top, 24)
+                        }
+                        .padding(.horizontal, 32)
+                        Spacer()
+                        Spacer()
                     }
-                    .padding(.bottom, 60)
                 } else {
-                    List(filtered, id: \.id) { item in
-                        Row(item: item) { editing = EditTarget(item: item) }
+                    List {
+                        Section {
+                            VStack(alignment: .leading, spacing: 14) {
+                                header
+                                searchField
+                                chips
+                            }
+                            .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 4, trailing: 20))
+                            .listRowBackground(Color.clear).listRowSeparator(.hidden)
+                        }
+                        .listSectionSeparator(.hidden)
+                        Section {
+                            ForEach(filtered, id: \.id) { item in
+                                Row(item: item) { editing = EditTarget(item: item) }
+                                    .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                                    .listRowBackground(Color.clear).listRowSeparator(.hidden)
+                            }
+                        } header: {
+                            if !filtered.isEmpty {
+                                SectionLabel(text: query.isEmpty ? "すべての項目" : "検索結果", count: filtered.count)
+                                    .padding(.leading, 4).padding(.top, 10)
+                            }
+                        }
+                        .listSectionSeparator(.hidden)
                     }
                     .listStyle(.plain)
-                    .overlay { if filtered.isEmpty { Text("一致する項目がありません").foregroundStyle(.secondary) } }
-                }
-            }
-            .navigationTitle("NoHack")
-            .searchable(text: $query, prompt: "検索")
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { model.lockNow(manual: true) } label: { Image(systemName: "lock") }.accessibilityLabel("今すぐロック")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 16) {
-                        ApprovalButton()
-                        Button { editing = EditTarget(item: nil) } label: { Image(systemName: "plus") }.accessibilityLabel("項目を追加")
+                    .environment(\.defaultMinListHeaderHeight, 1)
+                    .scrollContentBackground(.hidden)
+                    .scrollDismissesKeyboard(.immediately)
+                    .overlay {
+                        if filtered.isEmpty {
+                            VStack(spacing: 6) {
+                                Image(systemName: "magnifyingglass").font(.title2).foregroundStyle(Brand.faint)
+                                Text("一致する項目がありません").font(.subheadline.weight(.medium)).foregroundStyle(Brand.text).padding(.top, 6)
+                                Text("別の言葉で探してみてください。").font(.footnote).foregroundStyle(Brand.muted)
+                            }
+                            .accessibilityElement(children: .combine)
+                            .padding(.top, 120)
+                        }
                     }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .vaultBackground()
+            .navigationTitle("NoHack")
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(item: $editing) { target in EditView(item: target.item) }
             .refreshable { await model.reload() }
+            #if DEBUG
+            .task {
+                if Preview.name == "edit" { editing = EditTarget(item: Preview.items[0]) }
+                if Preview.name == "edit-new" || Preview.name == "scanner" { editing = EditTarget(item: nil) }
+            }
+            #endif
         }
+    }
+
+    /// 印と「NoHack」、右にロック・承認・追加のボタン。
+    private var header: some View {
+        HStack(spacing: 10) {
+            SmallMark(size: 30)
+            Text("NoHack").font(.title2.bold()).foregroundStyle(Brand.text).lineLimit(1).minimumScaleFactor(0.7)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 8)
+            Button { model.lockNow(manual: true) } label: { Image(systemName: "lock") }
+                .buttonStyle(IconButtonStyle()).accessibilityLabel("今すぐロック")
+            ApprovalButton()
+            Button { editing = EditTarget(item: nil) } label: { Image(systemName: "plus") }
+                .buttonStyle(IconButtonStyle(filled: true)).accessibilityLabel("項目を追加")
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "magnifyingglass").font(.body.weight(.medium)).foregroundStyle(Brand.faint).accessibilityHidden(true)
+            TextField("", text: $query, prompt: Text("検索").foregroundColor(Brand.faint))
+                .font(.body).foregroundStyle(Brand.text)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .submitLabel(.search)
+                .focused($searching)
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(Brand.faint).frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless).accessibilityLabel("検索語を消す")
+                .padding(.trailing, -12)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 46)
+        .background(Color(red: 0.063, green: 0.078, blue: 0.082), in: RoundedRectangle(cornerRadius: Brand.radius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Brand.radius, style: .continuous).strokeBorder(searching ? Brand.brandLine : Brand.line))
+        .contentShape(Rectangle())
+        .onTapGesture { searching = true }
+    }
+
+    /// いまの守りの状態（本当に成り立っているものだけ）。
+    private var chips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                StatusChip(systemName: "faceid", text: "Face ID で保護")
+                if approval.state == .paired { StatusChip(systemName: "laptopcomputer", text: "パソコンと接続中") }
+                if shared.stage == .ready { StatusChip(systemName: "key.horizontal", text: "鍵を分けて保管") }
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
     }
 }
 
@@ -61,33 +155,41 @@ struct Row: View {
     @EnvironmentObject var model: AppModel
     let item: Item
     let open: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    @ViewBuilder
+    private var tags: some View {
+        if item.hasPasskey { ItemTag(text: "PASSKEY").accessibilityLabel("パスキーあり") }
+        if item.hasTotp { ItemTag(text: "2FA").accessibilityLabel("確認コードあり") }
+    }
 
     var body: some View {
-        HStack(spacing: 12) {
-            LetterAvatar(title: item.title)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.title).font(.body.weight(.semibold)).lineLimit(1)
-                HStack(spacing: 4) {
-                    if item.hasPasskey {
-                        Image(systemName: "person.badge.key.fill").imageScale(.small).foregroundStyle(Brand.accent).accessibilityLabel("パスキーあり")
-                    }
-                    Text(item.username.isEmpty ? "ユーザー名なし" : item.username).lineLimit(1)
+        HStack(spacing: 13) {
+            LetterAvatar(title: item.title, size: 40)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(item.title).font(.body.weight(.semibold)).foregroundStyle(Brand.text).lineLimit(1)
+                    if !typeSize.isAccessibilitySize { tags }
                 }
-                .font(.footnote).foregroundStyle(.secondary)
+                Text(item.username.isEmpty ? "ユーザー名なし" : item.username).lineLimit(1).truncationMode(.middle)
+                    .font(.footnote).foregroundStyle(Color(red: 0.455, green: 0.514, blue: 0.541))
+                if typeSize.isAccessibilitySize, item.hasPasskey || item.hasTotp {
+                    HStack(spacing: 6) { tags }
+                }
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
             if item.hasTotp {
                 Button {
                     Task { await model.copyCode(item.id) }
-                } label: { Image(systemName: "number").font(.system(size: 16, weight: .semibold)).frame(width: 38, height: 38) }
-                    .buttonStyle(.borderless).foregroundStyle(.secondary).accessibilityLabel("確認コードをコピー")
+                } label: { Image(systemName: "number").font(.system(size: 16, weight: .semibold)).frame(width: 44, height: 44).contentShape(Rectangle()) }
+                    .buttonStyle(.borderless).foregroundStyle(Brand.muted).accessibilityLabel("確認コードをコピー")
             }
             Button {
                 Task { await model.copyPassword(item.id) }
-            } label: { Image(systemName: "key").font(.system(size: 16, weight: .semibold)).frame(width: 38, height: 38) }
-                .buttonStyle(.borderless).foregroundStyle(.secondary).accessibilityLabel("パスワードをコピー")
+            } label: { Image(systemName: "key").font(.system(size: 16, weight: .semibold)).frame(width: 44, height: 44).contentShape(Rectangle()) }
+                .buttonStyle(.borderless).foregroundStyle(Brand.muted).accessibilityLabel("パスワードをコピー")
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 7).padding(.leading, 8)
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
         .contextMenu {
@@ -116,6 +218,7 @@ struct EditView: View {
     @State private var removing: PasskeyInfo?
     @State private var showPassword = false
     @State private var confirmDelete = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     /// 読み取った（貼り付けた）秘密鍵を取り込み、空欄なら題名とユーザー名も補う。
     private func adopt(_ text: String) {
@@ -128,35 +231,51 @@ struct EditView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Group {
                 Section {
-                    TextField("題名", text: $title)
-                    TextField("ユーザー名", text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    TextField("URL", text: $url).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    field("題名") { TextField("例: GitHub", text: $title) }
+                    field("ユーザー名") {
+                        TextField("メールアドレスなど", text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                    field("URL") {
+                        TextField("https://", text: $url).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
                 }
-                Section("パスワード") {
-                    HStack {
+                Section {
+                    HStack(spacing: 4) {
                         Group {
-                            if showPassword { TextField("パスワード", text: $password) } else { SecureField("パスワード", text: $password) }
+                            if showPassword { TextField("パスワード", text: $password).font(.system(.body, design: .monospaced)) }
+                            else { SecureField("パスワード", text: $password) }
                         }
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        Button { showPassword.toggle() } label: { Image(systemName: showPassword ? "eye.slash" : "eye") }
-                            .buttonStyle(.borderless).accessibilityLabel(showPassword ? "隠す" : "表示")
+                        Button { showPassword.toggle() } label: {
+                            Image(systemName: showPassword ? "eye.slash" : "eye").frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless).foregroundStyle(Brand.muted).accessibilityLabel(showPassword ? "隠す" : "表示")
+                        .padding(.vertical, -10).padding(.trailing, -8)
                     }
-                    Button("パスワードを生成") { password = model.generate(); showPassword = true }
-                }
+                    Button { password = model.generate(); showPassword = true } label: { Label("パスワードを生成", systemImage: "wand.and.stars") }
+                        .foregroundStyle(Brand.brandText)
+                } header: { FormHeader(text: "パスワード") }
                 TotpSection(totp: $totp, scanning: $scanning, typing: $typingSecret, adopt: adopt)
                 if let item, !passkeys.isEmpty {
                     Section {
                         ForEach(passkeys, id: \.credentialId) { info in
                             HStack {
-                                Label(info.userName.isEmpty ? info.rpId : "\(info.rpId)（\(info.userName)）", systemImage: "person.badge.key.fill")
+                                Label {
+                                    Text(info.userName.isEmpty ? info.rpId : "\(info.rpId)（\(info.userName)）")
+                                } icon: { Image(systemName: "person.badge.key.fill").foregroundStyle(Brand.brandText) }
+                                    .lineLimit(1).truncationMode(.middle)
                                 Spacer()
-                                Button(role: .destructive) { removing = info } label: { Image(systemName: "trash") }
-                                    .buttonStyle(.borderless).accessibilityLabel("このパスキーを削除")
+                                Button(role: .destructive) { removing = info } label: {
+                                    Image(systemName: "trash").frame(width: 44, height: 44).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless).foregroundStyle(Brand.danger).accessibilityLabel("このパスキーを削除")
+                                .padding(.vertical, -10).padding(.trailing, -8)
                             }
                         }
-                    } header: { Text("パスキー") } footer: {
-                        Text("サイトでパスキーを削除しても、ここには残ります。不要になったものはここで削除してください。")
+                    } header: { FormHeader(text: "パスキー") } footer: {
+                        Text("サイトで削除しても、ここには残ります。不要なものはここで削除してください。").foregroundStyle(Brand.faint)
                     }
                     .confirmationDialog("このパスキーを削除しますか？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
                         Button("削除", role: .destructive) {
@@ -169,17 +288,22 @@ struct EditView: View {
                         }
                     } message: { Text("削除すると、このパスキーでのログインはできなくなります。") }
                 }
-                Section("メモ") { TextEditor(text: $notes).frame(minHeight: 80) }
+                Section { TextEditor(text: $notes).frame(minHeight: 80).scrollContentBackground(.hidden) } header: { FormHeader(text: "メモ") }
                 if item != nil {
                     Section {
-                        Button("削除", role: .destructive) { confirmDelete = true }
+                        Button("この項目を削除", role: .destructive) { confirmDelete = true }.frame(maxWidth: .infinity)
+                            .foregroundStyle(Brand.danger)
                     }
                 }
+                }
+                .vaultRows()
+                .foregroundStyle(Brand.text)
             }
+            .vaultList()
             .navigationTitle(item == nil ? "項目を追加" : "項目を編集")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() }.foregroundStyle(Brand.muted) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         Task {
@@ -187,6 +311,8 @@ struct EditView: View {
                             if await model.save(id: item?.id, form: form) { dismiss() }
                         }
                     }
+                    .fontWeight(.semibold)
+                    .foregroundStyle(title.isEmpty ? Brand.faint : Brand.brandText)
                     .disabled(model.busy || title.isEmpty)
                 }
             }
@@ -200,6 +326,15 @@ struct EditView: View {
                 }
             }
             .task {
+                #if DEBUG
+                if Preview.name == "scanner" { scanning = true; return }
+                if Preview.active, let item {
+                    title = item.title; username = item.username; url = item.url
+                    password = "sample-password"; totp = Preview.totpSecret
+                    passkeys = [PasskeyInfo(itemId: item.id, credentialId: Data([1]), rpId: "github.com", userName: "octo-dev", userHandle: Data())]
+                    return
+                }
+                #endif
                 guard let item else { return }
                 title = item.title; username = item.username; url = item.url
                 // 既存の項目は、編集画面を開いたときにだけ秘密を読み込む。
@@ -208,6 +343,24 @@ struct EditView: View {
             }
         }
         .interactiveDismissDisabled()
+    }
+
+    /// 入力欄の 1 行。左に見出しを置き、入力した後でも何の欄か分かるようにする。
+    private func field<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        Group {
+            if typeSize.isAccessibilitySize {
+                // 文字を大きくしているときは、見出しを上に置く（横に並べると見出しが縦に折れる）。
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(label).font(.subheadline).foregroundStyle(Brand.faint)
+                    content()
+                }
+            } else {
+                HStack(spacing: 12) {
+                    Text(label).font(.subheadline).foregroundStyle(Brand.faint).frame(width: 84, alignment: .leading)
+                    content()
+                }
+            }
+        }
     }
 }
 
@@ -229,16 +382,18 @@ struct TotpSection: View {
                 Button { scanning = true } label: {
                     Label("QR コードを読み取る", systemImage: "qrcode.viewfinder").font(.body.weight(.semibold))
                 }
+                .foregroundStyle(Brand.brandText)
                 HStack {
-                    Label("コピーした秘密鍵を貼り付ける", systemImage: "doc.on.clipboard")
+                    Label { Text("セットアップキーを貼り付ける") } icon: { Image(systemName: "doc.on.clipboard").foregroundStyle(Brand.brandText) }
                     Spacer()
                     PasteButton(payloadType: String.self) { strings in
                         guard let text = strings.first?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
                         accept(text)
                     }
-                    .labelStyle(.iconOnly).buttonBorderShape(.capsule)
+                    .labelStyle(.iconOnly).buttonBorderShape(.capsule).tint(Brand.brand)
                 }
-                Button { typing.toggle() } label: { Label("秘密鍵を入力する", systemImage: "keyboard") }
+                Button { typing.toggle() } label: { Label("セットアップキーを入力する", systemImage: "keyboard") }
+                    .foregroundStyle(Brand.brandText)
                 if typing {
                     TextField("例: JBSWY3DPEHPK3PXP", text: $totp)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -247,23 +402,28 @@ struct TotpSection: View {
             } else {
                 TotpCard(secret: totp)
                 Button { scanning = true } label: { Label("QR を読み取り直す", systemImage: "qrcode.viewfinder") }
+                    .foregroundStyle(Brand.brandText)
                 Button("2FA を外す", role: .destructive) { totp = ""; typing = false }
+                    .foregroundStyle(Brand.danger)
             }
-            if let problem { Text(problem).font(.footnote).foregroundStyle(.red) }
+            if let problem { Text(problem).font(.footnote).foregroundStyle(Brand.danger) }
         } header: {
-            Text("確認コード（2FA）")
+            FormHeader(text: "確認コード（2FA）")
         } footer: {
-            if totp.isEmpty {
-                Text("サイトの 2 段階認証の設定に出る QR コードを読み取ります。QR を読めないときは、「セットアップキー」をコピーして貼り付けてください。")
-            } else {
-                Text("コードをタップするとコピーします（30 秒後にクリップボードから消します）。")
+            Group {
+                if totp.isEmpty {
+                    Text("サイトの 2 段階認証の QR コードを読み取ります。読めないときは「セットアップキー」を使います。")
+                } else {
+                    Text("コードをタップするとコピーします。30 秒後に消去します。")
+                }
             }
+            .foregroundStyle(Brand.faint)
         }
     }
 
     private func accept(_ text: String) {
         if (try? totpPreview(secret: text)) != nil { problem = nil; adopt(text) }
-        else { problem = "これは 2FA の秘密鍵ではないようです。サイトの「セットアップキー」をコピーしてください。" }
+        else { problem = "2FA のセットアップキーではないようです。サイトの「セットアップキー」をコピーしてください。" }
     }
 }
 
@@ -280,16 +440,16 @@ struct TotpCard: View {
                     HStack(spacing: 14) {
                         Text(spaced(code.code))
                             .font(.system(size: 34, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(low ? Color.red : Color.primary)
+                            .foregroundStyle(low ? Brand.danger : Brand.brandText)
                             .contentTransition(.numericText())
                         Spacer(minLength: 0)
                         ZStack {
-                            Circle().stroke(.quaternary, lineWidth: 4)
+                            Circle().stroke(Brand.surface3, lineWidth: 4)
                             Circle().trim(from: 0, to: Double(code.secondsLeft) / Double(code.period))
-                                .stroke(low ? Color.red : Color.accentColor, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                                .stroke(low ? Brand.danger : Brand.brand, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                                 .rotationEffect(.degrees(-90))
                                 .animation(.linear(duration: 1), value: code.secondsLeft)
-                            Text("\(code.secondsLeft)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text("\(code.secondsLeft)").font(.caption.monospacedDigit()).foregroundStyle(Brand.muted)
                         }
                         .frame(width: 34, height: 34)
                     }
@@ -298,7 +458,7 @@ struct TotpCard: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("確認コード \(code.code)、残り \(code.secondsLeft) 秒。タップでコピー")
             } else {
-                Label("この秘密鍵ではコードを作れません", systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                Label("このキーではコードを作れません", systemImage: "exclamationmark.triangle").foregroundStyle(Brand.danger)
             }
         }
     }

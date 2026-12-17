@@ -16,15 +16,27 @@ struct NoHackApp: App {
         #endif
     }
 
+    @ViewBuilder
+    private var content: some View {
+        #if DEBUG
+        if Preview.isStandalone { Preview.standalone().tint(Brand.accent).background { VaultBackground() } } else { RootView() }
+        #else
+        RootView()
+        #endif
+    }
+
     var body: some Scene {
         WindowGroup {
-            RootView()
+            content
+                // 「暗い金庫」: OS が明るい設定でも、常に暗い表示。
+                .preferredColorScheme(.dark)
                 .environmentObject(model)
                 .environmentObject(approval)
                 .environmentObject(shared)
                 .task { approval.start(); shared.start() }
                 #if DEBUG
                 .task {
+                    Preview.apply(model: model, approval: approval, shared: shared)
                     let args = CommandLine.arguments
                     if let i = args.firstIndex(of: "-nohack-pair-file"), i + 1 < args.count,
                        let code = try? String(contentsOfFile: args[i + 1], encoding: .utf8) {
@@ -45,7 +57,7 @@ struct NoHackApp: App {
                     }
                 }
                 #endif
-                .onChange(of: scenePhase) { phase in
+                .onChange(of: scenePhase) { _, phase in
                     // バックグラウンドに回ったら、すぐ施錠する。戻ってきたら解錠を求める。
                     switch phase {
                     case .background: model.lockNow(); approval.stop(); shared.stop()
