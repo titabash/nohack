@@ -9,6 +9,9 @@
 //!   icloud_recovery_check purge <vault_id>
 //!       その Vault の断片を iCloud キーチェーンから消す（検証の後片付け）。
 
+// macOS と iOS のキーチェーンを確かめるためのもの。ほかの OS では何もしない。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple {
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -18,7 +21,7 @@ use recovery_engine::placement::{clear, collect, ShareStore};
 use vault_core::keychain_store::KeychainShareStore;
 use vault_core::Vault;
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let icloud = KeychainShareStore::icloud();
     if !icloud.is_available() {
@@ -83,4 +86,15 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn main() -> std::process::ExitCode {
+    apple::main()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn main() {
+    eprintln!("this helper needs macOS or iOS (keychain)");
 }

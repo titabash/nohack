@@ -30,6 +30,7 @@ cloud-microsoft = { path = "crates/cloud-microsoft" }
 signed-approval = { path = "crates/signed-approval" }
 approval-link = { path = "crates/approval-link" }
 agent-gateway = { path = "crates/agent-gateway" }
+local-ipc = { path = "crates/local-ipc" }
 
 curve25519-dalek = { version = "4.1", features = ["rand_core", "digest", "zeroize"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }

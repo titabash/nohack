@@ -42,7 +42,7 @@ type Platform = hardware_security::InsecureSoftwareKeys;
 #[cfg(all(not(test), target_os = "android"))]
 type Platform = android_keys::AndroidKeys;
 #[cfg(not(any(test, target_os = "android", all(target_os = "ios", target_abi = "sim"))))]
-type Platform = hardware_security::SecureEnclave;
+type Platform = hardware_security::PlatformKeys;
 
 // 鍵を守る仕組みについての、画面に出す文言。
 #[cfg(target_os = "android")]

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use hardware_security::{KeyProtection, SecureEnclave};
+use hardware_security::{KeyProtection, PlatformKeys};
 use p2p_transport::{
     addr_from_bytes, addr_to_bytes, parse_pairing_code, Connectivity, EndpointAddr, IrohNetwork, P2pNode,
 };
@@ -74,7 +74,7 @@ fn message(e: SyncError) -> String {
         SyncError::Refused { .. } => "他の端末が要求を受け付けませんでした。".into(),
         SyncError::TranscriptMismatch => "端末の間で鍵の作成結果が一致しませんでした。最初からやり直してください。".into(),
         SyncError::InvalidRoster | SyncError::NotInRoster => "端末の構成が正しくありません。".into(),
-        SyncError::Hardware => "本人確認が完了しなかったか、Secure Enclave の操作に失敗しました。".into(),
+        SyncError::Hardware => format!("本人確認が完了しなかったか、{} の操作に失敗しました。", crate::platform::KEY_STORE),
         SyncError::NotReady => "まだ準備ができていません。".into(),
         _ => "処理に失敗しました。".into(),
     }
@@ -93,10 +93,10 @@ fn default_grant() -> Grant {
 }
 
 pub struct SharedMode {
-    p2p: P2pNode<SecureEnclave>,
+    p2p: P2pNode<PlatformKeys>,
     /// 通信用のランタイム。Drop で必ず `shutdown_background` を通すため Option にしている。
     runtime: Option<tokio::runtime::Runtime>,
-    node: Arc<Mutex<Node<SecureEnclave>>>,
+    node: Arc<Mutex<Node<PlatformKeys>>>,
     db_path: PathBuf,
     addrs: Mutex<BTreeMap<DeviceId, EndpointAddr>>,
     vault: Mutex<SharedVault>,
@@ -114,7 +114,7 @@ impl SharedMode {
     /// 端末の状態を読み込み（なければ作り）、通信を始める。
     pub fn start(db_path: &Path, protection: KeyProtection, connectivity: Connectivity) -> Result<Self, String> {
         let fail = |what: &str| format!("分散モードを開始できませんでした（{what}）。");
-        let provider = || SecureEnclave::new().map_err(|_| fail("Secure Enclave が使えません"));
+        let provider = || PlatformKeys::new().map_err(|_| fail(&format!("{} が使えません", crate::platform::KEY_STORE)));
         let store = Store::open(db_path).map_err(|_| fail("データベース"))?;
         let mut node = match Node::load(provider()?, &store).map_err(|_| fail("保存された状態を読めません"))? {
             Some(node) => node,
@@ -327,7 +327,7 @@ impl SharedMode {
         // 鍵の操作に必要な値だけを取り出してから確認画面を出す。
         // 本人確認を待つ間は端末の状態を握らないので、他の端末からの要求には応じ続けられる。
         let opener = lock(&self.node).index_secret_opener().map_err(message)?;
-        let provider = SecureEnclave::new().map_err(|_| message(SyncError::Hardware))?;
+        let provider = PlatformKeys::new().map_err(|_| message(SyncError::Hardware))?;
         let secret = opener.open(&provider, UNLOCK_REASON).map_err(message)?;
         lock(&self.vault).unlock_with(secret);
         Ok(())

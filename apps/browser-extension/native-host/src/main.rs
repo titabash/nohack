@@ -8,16 +8,18 @@
 //! 呼び出し元の情報が含まれていても使わない。
 //!
 //! 使い方:
-//!   nohack-native-host install    Chrome にこのホストを登録する（マニフェストを書き込む）
+//!   nohack-native-host install    Chrome にこのホストを登録する（マニフェストを書き込む。
+//!                                 Windows ではレジストリにその場所も書く）
 //!   nohack-native-host manifest   登録内容を表示するだけ
 
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
+
+use local_ipc::Stream;
 
 use browser_protocol::{
     extension_origin, read_line_message, read_native_message, socket_path, write_line_message, write_native_message,
@@ -34,6 +36,9 @@ fn manifest(executable: &Path) -> serde_json::Value {
     })
 }
 
+/// マニフェストの置き場所。macOS と Linux では Chrome が決まった場所を探す。Windows では
+/// 置き場所をレジストリで知らせるので、アプリのデータ置き場に書く。
+#[cfg(not(windows))]
 fn chrome_manifest_path() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     #[cfg(target_os = "macos")]
@@ -42,11 +47,46 @@ fn chrome_manifest_path() -> Option<PathBuf> {
     let dir = home.join(".config/google-chrome/NativeMessagingHosts");
     Some(dir.join(format!("{HOST_NAME}.json")))
 }
+#[cfg(windows)]
+fn chrome_manifest_path() -> Option<PathBuf> {
+    Some(browser_protocol::data_dir()?.join("NativeMessagingHosts").join(format!("{HOST_NAME}.json")))
+}
+
+/// Windows のパスから、`canonicalize` が付ける `\\?\` を外す（Chrome はこの形のパスを起動できない）。
+fn plain_path(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// マニフェストの場所を Chrome に知らせる。Windows だけ必要で、この利用者のレジストリに書く。
+#[cfg(not(windows))]
+fn register(_manifest: &Path) -> io::Result<()> {
+    Ok(())
+}
+#[cfg(windows)]
+fn register(manifest: &Path) -> io::Result<()> {
+    // PATH 上の別物を拾わないよう、Windows の場所にある reg.exe を名指しする。
+    let reg = PathBuf::from(std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?).join("System32").join("reg.exe");
+    let key = format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{HOST_NAME}");
+    let status = std::process::Command::new(reg)
+        .args(["add", &key, "/ve", "/t", "REG_SZ", "/d"])
+        .arg(manifest)
+        .arg("/f")
+        .stdout(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("reg.exe failed"))
+    }
+}
 
 /// 1 つの要求をデスクトップアプリへ渡して応答を得る。失敗はすべて「使えない」として返す。
 fn forward(socket: &Path, caller: &str, request: Request) -> Response {
     let attempt = || -> Result<Response, FrameError> {
-        let stream = UnixStream::connect(socket)?;
+        let stream = Stream::connect(socket)?;
         // 認証情報の要求は、利用者がデスクトップアプリで確認するまで応答が返らない。
         stream.set_read_timeout(Some(Duration::from_secs(45)))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -77,7 +117,7 @@ fn relay(socket: &Path, caller: &str, input: &mut impl Read, output: &mut impl W
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let executable = match std::env::current_exe().and_then(|p| p.canonicalize()) {
-        Ok(path) => path,
+        Ok(path) => plain_path(path),
         Err(e) => {
             eprintln!("cannot locate this executable: {e}");
             return ExitCode::FAILURE;
@@ -90,14 +130,15 @@ fn main() -> ExitCode {
         }
         Some("install") => {
             let Some(path) = chrome_manifest_path() else {
-                eprintln!("HOME is not set");
+                eprintln!("cannot find where to put the manifest (HOME or APPDATA is not set)");
                 return ExitCode::FAILURE;
             };
             let write = || -> io::Result<()> {
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                std::fs::write(&path, format!("{:#}\n", manifest(&executable)))
+                std::fs::write(&path, format!("{:#}\n", manifest(&executable)))?;
+                register(&path)
             };
             match write() {
                 Ok(()) => {
@@ -105,7 +146,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("failed to write {}: {e}", path.display());
+                    eprintln!("failed to install {}: {e}", path.display());
                     ExitCode::FAILURE
                 }
             }
@@ -129,11 +170,11 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::io::{BufRead, Cursor};
-    use std::os::unix::net::UnixListener;
+    use local_ipc::Listener;
 
     /// デスクトップアプリの代わりに、受け取った封筒をそのまま検査して決まった応答を返す。
     fn fake_app(path: &Path, expect_caller: &'static str) {
-        let listener = UnixListener::bind(path).unwrap();
+        let listener = Listener::bind(path).unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut writer = stream.try_clone().unwrap();
@@ -148,6 +189,13 @@ mod tests {
                 write_line_message(&mut writer, &response).unwrap();
             }
         });
+    }
+
+    #[test]
+    fn the_verbatim_prefix_is_removed_from_local_paths_only() {
+        assert_eq!(plain_path(PathBuf::from(r"\\?\C:\Program Files\NoHack\host.exe")), PathBuf::from(r"C:\Program Files\NoHack\host.exe"));
+        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\server\share\host.exe")), PathBuf::from(r"\\?\UNC\server\share\host.exe"));
+        assert_eq!(plain_path(PathBuf::from("/usr/local/bin/host")), PathBuf::from("/usr/local/bin/host"));
     }
 
     fn frames(messages: &[&str]) -> Cursor<Vec<u8>> {

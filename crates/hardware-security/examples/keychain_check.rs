@@ -5,12 +5,15 @@
 //!
 //! テスト用の値を書いて、読めることを確かめたら必ず消す。
 
+// macOS と iOS のキーチェーンを確かめるためのもの。ほかの OS では何もしない。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple {
 use hardware_security::keychain::{self, KeychainError};
 
 const SERVICE: &str = "com.moontechnica.nohack.check";
 const ACCOUNT: &str = "keychain-check";
 
-fn main() -> std::process::ExitCode {
+pub fn main() -> std::process::ExitCode {
     let synchronizable = match std::env::args().nth(1).as_deref() {
         Some("local") => false,
         Some("icloud") => true,
@@ -39,4 +42,15 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn main() -> std::process::ExitCode {
+    apple::main()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn main() {
+    eprintln!("this helper needs macOS or iOS (keychain)");
 }

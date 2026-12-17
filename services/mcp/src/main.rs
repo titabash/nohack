@@ -7,9 +7,10 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
+
+use local_ipc::Stream;
 
 use browser_protocol::{
     read_line_message, socket_path, write_line_message, AgentBrowser, Envelope, ErrorCode, FrameError, Request, Response,
@@ -107,7 +108,7 @@ and the page must be the front tab; for browser=cdp check cdp_endpoint.",
 
 fn forward(socket: &Path, caller: &str, request: Request) -> Response {
     let attempt = || -> Result<Response, FrameError> {
-        let stream = UnixStream::connect(socket)?;
+        let stream = Stream::connect(socket)?;
         // 利用者の承認（最長 30 秒ほど）を待つので、長めに取る。
         stream.set_read_timeout(Some(Duration::from_secs(120)))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;

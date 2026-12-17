@@ -193,6 +193,7 @@ mod tests {
     }
 
     /// attestationObject の authData から、公開鍵（COSE）を取り出して SEC1 形式にする。
+    #[cfg(target_os = "macos")]
     fn public_key_of(attestation: &[u8]) -> Vec<u8> {
         use ciborium::Value;
         let value: Value = ciborium::from_reader(attestation).unwrap();

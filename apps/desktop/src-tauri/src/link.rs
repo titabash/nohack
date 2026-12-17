@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use approval_link::{Connectivity, Host, LinkedDevice};
-use hardware_security::SecureEnclave;
+use hardware_security::PlatformKeys;
 use rand_core::{OsRng, RngCore};
 use recovery_engine::placement::ShareStore;
 use serde::{Deserialize, Serialize};
@@ -57,8 +57,8 @@ fn from_stored(s: Stored) -> Option<LinkedDevice> {
     Some(LinkedDevice { rec: DeviceRec { id: s.id, name: s.name, public_key, enrolled_at: s.enrolled_at, revoked_at: s.revoked_at }, iroh_id })
 }
 
-fn store(dir: &Path) -> Result<DeviceShareStore<SecureEnclave>, String> {
-    let provider = SecureEnclave::new().map_err(|_| "この Mac では Secure Enclave を使えません。".to_string())?;
+fn store(dir: &Path) -> Result<DeviceShareStore<PlatformKeys>, String> {
+    let provider = PlatformKeys::new().map_err(|_| crate::platform::key_store_unavailable())?;
     Ok(DeviceShareStore::new(provider, dir))
 }
 

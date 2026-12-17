@@ -1,0 +1,70 @@
+# Windows でビルドとテストを行う。開発は macOS で行っているので、Windows で動くことはここで確かめる。
+#
+# ここで確かめられないもの: TPM と Windows Hello を使う部分（実行環境に TPM がなければ、その
+# テストは自分で飛ぶ）、画面の見た目、ブラウザ拡張との実際のやりとり。
+name: windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust と WASM ターゲット
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+          rustc --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/bin/trunk.exe
+            target
+            apps/desktop/ui/target
+          key: windows-cargo-${{ hashFiles('Cargo.lock', 'apps/desktop/ui/Cargo.lock') }}
+          restore-keys: windows-cargo-
+
+      - name: trunk（画面のビルドに使う）
+        shell: bash
+        run: command -v trunk || cargo install trunk --version "^0.21" --locked
+
+      - name: 画面をビルドする
+        working-directory: apps/desktop/ui
+        run: trunk build --release
+
+      - name: テスト
+        run: cargo test --workspace
+
+      - name: 配布する 3 つのプログラムをビルドする
+        run: cargo build --release -p desktop -p nohack-native-host -p nohack-mcp
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nohack-windows-x64
+          if-no-files-found: error
+          path: |
+            target/release/desktop.exe
+            target/release/nohack-native-host.exe
+            target/release/nohack-mcp.exe

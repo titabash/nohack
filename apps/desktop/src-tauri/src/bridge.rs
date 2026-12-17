@@ -1,6 +1,6 @@
 //! ブラウザ拡張からの要求の受け口。
 //!
-//! 仲介プログラムが Unix ソケット経由で要求を届ける。ここが判断の場所で、
+//! 仲介プログラムが端末内の通信路（Unix ソケット、Windows では名前付きパイプ）経由で要求を届ける。ここが判断の場所で、
 //! 拡張や仲介プログラムの言い分は信用しない:
 //!
 //! - 呼び出し元が許可した拡張でなければ何も返さない。
@@ -8,12 +8,10 @@
 //! - ページのオリジンと項目の URL のオリジンが完全に一致する項目だけを扱う。
 //! - 一覧にパスワードは含めない。パスワードを返すのは、利用者が拡張で項目を選んだときの 1 件だけ。
 //!
-//! ソケットは所有者だけが使える権限で作る。同じ利用者権限で動く別のプロセスは
-//! ソケットに直接つなげるので、そこからの保護はここでは提供しない（README の限界を参照）。
+//! 通信路は同じ利用者だけが使える形で作る（local-ipc）。同じ利用者権限で動く別のプロセスは
+//! 直接つなげるので、そこからの保護はここでは提供しない（README の限界を参照）。
 
 use std::io::{BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +20,7 @@ use browser_protocol::{
     read_line_message, web_origin, write_line_message, Envelope, ErrorCode, FrameError, MatchedItem, Request, Response,
 };
 use hardware_security::HardwareKeyProvider;
+use local_ipc::{Listener, Stream};
 use vault_core::{ItemSummary, Vault};
 
 /// 拡張に項目を出す元。単独の Vault と分散 Vault のどちらでもよい。
@@ -135,7 +134,7 @@ pub fn reveal_confirmed(
     }
 }
 
-fn serve_connection(stream: UnixStream, handler: &(dyn Fn(Envelope) -> Response + Send + Sync)) -> Result<(), FrameError> {
+fn serve_connection(stream: Stream, handler: &(dyn Fn(Envelope) -> Response + Send + Sync)) -> Result<(), FrameError> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut writer = stream.try_clone()?;
@@ -160,10 +159,7 @@ fn serve_connection(stream: UnixStream, handler: &(dyn Fn(Envelope) -> Response 
 
 /// ソケットを作って待ち受ける。接続ごとにスレッドを 1 つ使う。
 pub fn listen(path: &Path, handler: impl Fn(Envelope) -> Response + Send + Sync + 'static) -> std::io::Result<()> {
-    // 前回の起動が残したソケットを片付ける。
-    let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let listener = Listener::bind(path)?;
     let handler: Arc<dyn Fn(Envelope) -> Response + Send + Sync> = Arc::new(handler);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -368,9 +364,12 @@ mod tests {
         let vault = Mutex::new(vault);
         let path = dir.join("bridge.sock");
         listen(&path, move |envelope| handle(Some(&*vault.lock().unwrap()), true, &allowed(), &envelope)).unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
 
-        let stream = UnixStream::connect(&path).unwrap();
+        let stream = Stream::connect(&path).unwrap();
         let mut writer = stream.try_clone().unwrap();
         let mut reader = BufReader::new(stream);
         let mut exchange = |line: &str| -> Response {

@@ -13,6 +13,7 @@ mod approval;
 mod passkey_bridge;
 mod bridge;
 mod link;
+mod platform;
 mod shared;
 
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use hardware_security::{KeyProtection, SecureEnclave};
+use hardware_security::{KeyProtection, PlatformKeys};
 use rand_core::{OsRng, RngCore};
 use recovery_engine::placement::{self, ShareStore, Tier};
 use recovery_engine::RecoveryError;
@@ -29,6 +30,7 @@ use cloud_microsoft::{AppFolder, MicrosoftShareStore};
 use cloud_oauth::{OAuthClient, SignIn};
 use vault_core::backup;
 use vault_core::device_store::DeviceShareStore;
+#[cfg(target_os = "macos")]
 use vault_core::keychain_store::KeychainShareStore;
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
@@ -44,7 +46,7 @@ const CLIPBOARD_CLEAR: Duration = Duration::from_secs(30);
 /// ブラウザ拡張への入力の確認を待つ時間。過ぎたら拒否として扱う。
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 
-type DeviceVault = Vault<SecureEnclave>;
+type DeviceVault = Vault<PlatformKeys>;
 
 struct Inner {
     vault: Option<DeviceVault>,
@@ -130,10 +132,8 @@ impl AppState {
     }
 }
 
-fn provider() -> Result<SecureEnclave, String> {
-    SecureEnclave::new().map_err(|_| {
-        "この Mac では Secure Enclave を使えません。ソフトウェアの鍵には切り替えません。".to_string()
-    })
+fn provider() -> Result<PlatformKeys, String> {
+    PlatformKeys::new().map_err(|_| platform::key_store_unavailable())
 }
 
 /// 画面に出す文言。内部の詳細は出さない。
@@ -154,7 +154,7 @@ fn message(e: VaultError) -> String {
         VaultError::Recovery(_) => "この断片ではこの Vault を復旧できません。".into(),
         VaultError::Corrupt(what) => format!("Vault のデータを検証できません（{what}）。"),
         VaultError::Storage(_) => "データベースの読み書きに失敗しました。".into(),
-        VaultError::Hardware(_) => "Secure Enclave の操作に失敗しました。".into(),
+        VaultError::Hardware(e) => platform::key_store_failed(e == hardware_security::HardwareError::Unavailable),
         VaultError::Passkey(_) => "パスキーの処理に失敗しました。".into(),
     }
 }
@@ -266,7 +266,7 @@ fn status(state: State<'_, AppState>) -> Status {
 fn shared_start(state: State<'_, AppState>, unattended: Option<bool>) -> Result<(), String> {
     drop(state.lock());
     if DeviceVault::exists(&state.vault_path) {
-        return Err("この Mac には既に単独の Vault があります。分散モードへの移行はまだできません。".into());
+        return Err(format!("この {} には既に単独の Vault があります。分散モードへの移行はまだできません。", platform::DEVICE));
     }
     let mut slot = state.shared.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
@@ -481,7 +481,7 @@ struct RecoveryInfo {
     tier: &'static str,
 }
 
-fn device_store(state: &AppState) -> Result<DeviceShareStore<SecureEnclave>, String> {
+fn device_store(state: &AppState) -> Result<DeviceShareStore<PlatformKeys>, String> {
     let dir = state.vault_path.parent().ok_or("データ置き場が見つかりません。")?;
     Ok(DeviceShareStore::new(provider()?, dir))
 }
@@ -577,7 +577,11 @@ fn account_store(state: &AppState, account: Account) -> Box<dyn ShareStore + Sen
 /// iCloud キーチェーンは署名したアプリでだけ使え、Google と Microsoft は利用者が接続したとき
 /// だけ使える。提供元の違う 2 つがそろうと、どちらか片方を破られても開けない段階になる。
 fn cloud_stores(state: &AppState) -> Vec<Box<dyn ShareStore + Send + Sync>> {
+    // iCloud キーチェーンがあるのは macOS だけ。
+    #[cfg(target_os = "macos")]
     let mut stores: Vec<Box<dyn ShareStore + Send + Sync>> = vec![Box::new(KeychainShareStore::icloud())];
+    #[cfg(not(target_os = "macos"))]
+    let mut stores: Vec<Box<dyn ShareStore + Send + Sync>> = Vec::new();
     stores.extend(Account::ALL.into_iter().map(|account| account_store(state, account)));
     stores
 }
@@ -648,10 +652,31 @@ struct CloudStatus {
     accounts: Vec<AccountStatus>,
 }
 
+#[cfg(target_os = "macos")]
+fn icloud_keychain_available() -> bool {
+    KeychainShareStore::icloud().is_available()
+}
+#[cfg(not(target_os = "macos"))]
+fn icloud_keychain_available() -> bool {
+    false
+}
+
+/// 指定がないときのバックアップの置き場所。macOS では、署名したアプリに限って利用者の
+/// iCloud Drive を使う（署名していない開発ビルドでは使わない）。ほかの OS には、まだない。
+#[cfg(target_os = "macos")]
+fn default_backup_dir() -> Option<PathBuf> {
+    let drive = PathBuf::from(std::env::var_os("HOME")?).join("Library/Mobile Documents/com~apple~CloudDocs");
+    (hardware_security::keychain::is_entitled() && drive.is_dir()).then(|| drive.join("NoHack"))
+}
+#[cfg(not(target_os = "macos"))]
+fn default_backup_dir() -> Option<PathBuf> {
+    None
+}
+
 #[tauri::command(async)]
 fn cloud_status(state: State<'_, AppState>) -> CloudStatus {
     CloudStatus {
-        apple: KeychainShareStore::icloud().is_available(),
+        apple: icloud_keychain_available(),
         accounts: Account::ALL
             .into_iter()
             .map(|id| AccountStatus {
@@ -724,7 +749,7 @@ fn backup_now(state: &AppState) {
 #[tauri::command(async, rename_all = "snake_case")]
 fn restore_backup(state: State<'_, AppState>, shares: Vec<String>) -> Result<RecoveryInfo, String> {
     if state.shared().is_some() || DeviceVault::exists(&state.vault_path) {
-        return Err("この Mac には既に Vault があります。".into());
+        return Err(format!("この {} には既に Vault があります。", platform::DEVICE));
     }
     let found = state.backup_dir.as_deref().and_then(backup::newest_in_dir);
     let (path, vault_id) = found.ok_or("バックアップが見つかりません。")?;
@@ -1123,12 +1148,8 @@ fn main() {
                 clipboard_generation: AtomicU64::new(0),
                 approvals: Default::default(),
                 protection: KeyProtection::UserVerification,
-                // バックアップの置き場所。NOHACK_BACKUP_DIR で指定できる。指定がなければ、署名した
-                // アプリに限って利用者の iCloud Drive を使う（署名していない開発ビルドでは使わない）。
-                backup_dir: std::env::var_os("NOHACK_BACKUP_DIR").map(PathBuf::from).or_else(|| {
-                    let drive = PathBuf::from(std::env::var_os("HOME")?).join("Library/Mobile Documents/com~apple~CloudDocs");
-                    (hardware_security::keychain::is_entitled() && drive.is_dir()).then(|| drive.join("NoHack"))
-                }),
+                // バックアップの置き場所。NOHACK_BACKUP_DIR で指定できる。
+                backup_dir: std::env::var_os("NOHACK_BACKUP_DIR").map(PathBuf::from).or_else(default_backup_dir),
                 backup_state: Mutex::new("off"),
                 link: Mutex::new(None),
                 shared: Mutex::new(None),
@@ -1145,7 +1166,12 @@ fn main() {
             let quit = MenuItem::with_id(app, "quit", "終了", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &lock, &quit])?;
             TrayIconBuilder::with_id("main")
-                .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
+                // macOS は単色の型（メニューバーの色に合わせて描かれる）。ほかの OS はアプリのアイコン。
+                .icon(tauri::image::Image::from_bytes(if cfg!(target_os = "macos") {
+                    include_bytes!("../icons/tray.png").as_slice()
+                } else {
+                    include_bytes!("../icons/icon.png").as_slice()
+                })?)
                 .icon_as_template(true)
                 .tooltip("NoHack")
                 .menu(&menu)
@@ -1262,7 +1288,9 @@ fn main() {
                 eprintln!("browser bridge is disabled: {e}");
             }
 
-            if std::env::var_os("NOHACK_SHOW_ON_START").is_some() {
+            // macOS ではメニューバーのアイコンから開く。Windows の通知領域は、新しいアイコンを
+            // 折りたたんで隠すので、起動したらウィンドウを出す。
+            if cfg!(not(target_os = "macos")) || std::env::var_os("NOHACK_SHOW_ON_START").is_some() {
                 show_main(app.handle());
             }
             Ok(())
@@ -1309,8 +1337,8 @@ mod tests {
 
     #[test]
     fn the_ui_flow_works_end_to_end() {
-        if SecureEnclave::new().is_err() {
-            eprintln!("Secure Enclave is not available here; skipping");
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
             return;
         }
         let dir = std::env::temp_dir().join(format!("nohack-desktop-test-{}", std::process::id()));
@@ -1463,8 +1491,8 @@ mod tests {
 
     #[test]
     fn three_devices_pair_sync_and_read_through_the_ui_commands() {
-        if SecureEnclave::new().is_err() {
-            eprintln!("Secure Enclave is not available here; skipping");
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
             return;
         }
         let root = std::path::PathBuf::from(format!("/tmp/nh-app-{}", std::process::id()));
@@ -1564,15 +1592,15 @@ mod tests {
             if !self.allow.load(Ordering::SeqCst) {
                 return Err(sync_engine::Refusal::Denied);
             }
-            pending.share(&SecureEnclave::new().unwrap(), "test", &mut OsRng).map_err(|_| sync_engine::Refusal::Internal)
+            pending.share(&PlatformKeys::new().unwrap(), "test", &mut OsRng).map_err(|_| sync_engine::Refusal::Internal)
         }
     }
 
     #[test]
     fn an_unattended_computer_logs_an_agent_in_only_when_the_phone_confirms() {
         use agent_gateway::{Host, VaultState};
-        if SecureEnclave::new().is_err() {
-            eprintln!("Secure Enclave is not available here; skipping");
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
             return;
         }
         let root = std::path::PathBuf::from(format!("/tmp/nh-unattended-{}", std::process::id()));
@@ -1582,7 +1610,7 @@ mod tests {
 
         // スマートフォン役: 確認を求める端末。
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let mut node = sync_engine::Node::new(SecureEnclave::new().unwrap(), KeyProtection::DeviceOnly, &mut OsRng).unwrap();
+        let mut node = sync_engine::Node::new(PlatformKeys::new().unwrap(), KeyProtection::DeviceOnly, &mut OsRng).unwrap();
         node.guard(&mut OsRng).unwrap();
         let seed = *node.identity_seed();
         let screen = Arc::new(PhoneScreen { allow: true.into(), seen: Mutex::new(Vec::new()) });
@@ -1642,8 +1670,8 @@ mod tests {
 
     #[test]
     fn a_lost_device_is_replaced_from_the_backup() {
-        if SecureEnclave::new().is_err() {
-            eprintln!("Secure Enclave is not available here; skipping");
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
             return;
         }
         let root = std::path::PathBuf::from(format!("/tmp/nh-backup-{}", std::process::id()));
@@ -1736,8 +1764,8 @@ mod tests {
 
     #[test]
     fn a_registered_phone_guards_extension_requests_and_admin_changes() {
-        if SecureEnclave::new().is_err() {
-            eprintln!("Secure Enclave is not available here; skipping");
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
             return;
         }
         let dir = std::env::temp_dir().join(format!("nohack-desktop-link-{}", std::process::id()));

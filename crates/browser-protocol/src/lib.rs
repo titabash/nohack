@@ -210,11 +210,17 @@ pub fn data_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("NOHACK_DATA_DIR") {
         return Some(PathBuf::from(dir));
     }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    #[cfg(target_os = "macos")]
-    return Some(home.join("Library/Application Support").join(APP_IDENTIFIER));
-    #[cfg(not(target_os = "macos"))]
-    return Some(home.join(".local/share").join(APP_IDENTIFIER));
+    // デスクトップアプリ（Tauri）のデータ置き場と同じ場所にする。
+    #[cfg(windows)]
+    return Some(PathBuf::from(std::env::var_os("APPDATA")?).join(APP_IDENTIFIER));
+    #[cfg(not(windows))]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        #[cfg(target_os = "macos")]
+        return Some(home.join("Library/Application Support").join(APP_IDENTIFIER));
+        #[cfg(not(target_os = "macos"))]
+        return Some(home.join(".local/share").join(APP_IDENTIFIER));
+    }
 }
 
 pub fn socket_path() -> Option<PathBuf> {

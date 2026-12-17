@@ -9,7 +9,7 @@
 //! パスキーは、メモリの中にだけ作る（サイトの識別子は、ページのホスト名と同じものだけを受け付ける簡易版）。
 
 use std::io::{BufReader, Write};
-use std::os::unix::net::UnixListener;
+use local_ipc::Listener;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -135,8 +135,7 @@ fn main() {
     let extension = extension_origin(DEV_EXTENSION_ID);
     let gateway = Arc::new(Gateway::new(vec![extension.clone()]));
     let path = socket_path().expect("NOHACK_DATA_DIR or HOME");
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).expect("bind");
+    let listener = Listener::bind(&path).expect("bind");
     eprintln!("stand-in app listening on {}", path.display());
     for stream in listener.incoming().flatten() {
         let (host, gateway, extension) = (Arc::clone(&host), Arc::clone(&gateway), extension.clone());

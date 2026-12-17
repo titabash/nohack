@@ -4,7 +4,8 @@
 //! 対応しない機器でソフトウェア鍵に黙って切り替えることはしない。その場合は
 //! [`HardwareError::Unavailable`] を返し、どうするかは呼び出し側が利用者に示す。
 //!
-//! いまあるのは macOS と iOS の Secure Enclave だけ。TPM 2.0 と Android Keystore は未実装。
+//! macOS と iOS は Secure Enclave。Windows は TPM 2.0 と Windows Hello（[`wrapped`] の形。
+//! 秘密鍵は使うあいだだけメモリに載る）。Android Keystore は mobile-core の側にある。
 //!
 //! Secure Enclave が扱えるのは P-256 の署名と ECDH で、Ristretto255 上の閾値演算は
 //! 実行できない。閾値鍵の断片は Secure Enclave の鍵で包んで保存し、使うときに
@@ -17,6 +18,13 @@
 use zeroize::Zeroizing;
 
 pub mod sealing;
+
+#[cfg(any(windows, test))]
+pub mod wrapped;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use crate::windows::{TpmHello, WindowsKeys};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod keychain;
@@ -33,7 +41,7 @@ pub mod insecure_software;
 #[cfg(feature = "insecure-software-keys")]
 pub use insecure_software::InsecureSoftwareKeys;
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum HardwareError {
     #[error("no supported hardware key store on this device")]
     Unavailable,
@@ -118,8 +126,14 @@ pub trait HardwareKeyProvider {
     ) -> Result<Zeroizing<[u8; 32]>, HardwareError>;
 }
 
-/// この端末で使えるハードウェア鍵ストアを返す。なければ `Unavailable`。
+/// この OS のハードウェア鍵ストア。macOS と iOS は Secure Enclave、Windows は TPM と Windows Hello。
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn platform_provider() -> Result<SecureEnclave, HardwareError> {
-    SecureEnclave::new()
+pub type PlatformKeys = SecureEnclave;
+#[cfg(windows)]
+pub type PlatformKeys = WindowsKeys;
+
+/// この端末で使えるハードウェア鍵ストアを返す。なければ `Unavailable`。
+#[cfg(any(target_os = "macos", target_os = "ios", windows))]
+pub fn platform_provider() -> Result<PlatformKeys, HardwareError> {
+    PlatformKeys::new()
 }

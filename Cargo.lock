@@ -48,6 +48,7 @@ name = "agent-gateway"
 version = "0.0.0"
 dependencies = [
  "browser-protocol",
+ "local-ipc",
  "passkey",
  "rand_core 0.6.4",
  "serde",
@@ -1270,6 +1271,7 @@ dependencies = [
  "cloud-oauth",
  "hardware-security",
  "hex",
+ "local-ipc",
  "p256",
  "p2p-transport",
  "passkey",
@@ -2286,7 +2288,9 @@ dependencies = [
  "crypto-core",
  "p256",
  "rand_core 0.6.4",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
+ "windows",
  "zeroize",
 ]
 
@@ -3261,6 +3265,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "local-ipc"
+version = "0.0.0"
+dependencies = [
+ "hex",
+ "sha2 0.10.9",
+ "windows",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3690,6 +3703,7 @@ name = "nohack-mcp"
 version = "0.0.0"
 dependencies = [
  "browser-protocol",
+ "local-ipc",
  "serde_json",
 ]
 
@@ -3698,6 +3712,7 @@ name = "nohack-native-host"
 version = "0.0.0"
 dependencies = [
  "browser-protocol",
+ "local-ipc",
  "serde_json",
 ]
 
