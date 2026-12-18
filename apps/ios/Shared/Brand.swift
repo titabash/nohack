@@ -150,8 +150,9 @@ struct PrimaryButtonStyle: ButtonStyle {
         configuration.label
             .labelStyle(ButtonLabelStyle())
             .font(.body.weight(.bold))
-            .lineLimit(1).minimumScaleFactor(0.7)
-            .padding(.horizontal, 16)
+            // 長い文言（英語・大きな文字）は、少し縮め、それでも入らなければ 2 行にする（… で切らない）。
+            .lineLimit(2).minimumScaleFactor(0.85).multilineTextAlignment(.center)
+            .padding(.horizontal, 16).padding(.vertical, 6)
             .frame(maxWidth: .infinity, minHeight: Brand.buttonHeight)
             .foregroundStyle(Brand.onBrand)
             .background(Brand.brand, in: RoundedRectangle(cornerRadius: Brand.buttonRadius, style: .continuous))
@@ -172,8 +173,9 @@ struct SecondaryButtonStyle: ButtonStyle {
         configuration.label
             .labelStyle(ButtonLabelStyle())
             .font(.body.weight(.bold))
-            .lineLimit(1).minimumScaleFactor(0.7)
-            .padding(.horizontal, 16)
+            // 長い文言（英語・大きな文字）は、少し縮め、それでも入らなければ 2 行にする（… で切らない）。
+            .lineLimit(2).minimumScaleFactor(0.85).multilineTextAlignment(.center)
+            .padding(.horizontal, 16).padding(.vertical, 6)
             .frame(maxWidth: .infinity, minHeight: Brand.buttonHeight)
             .foregroundStyle(danger ? Brand.danger : Brand.text)
             .background(configuration.isPressed ? Brand.surface3 : Brand.surface2,
@@ -350,7 +352,7 @@ struct IconBox: View {
 
 /// 丸い札（「AI エージェントからの依頼」など）。緑の字に淡い緑の地。
 struct BrandTag: View {
-    let text: String
+    let text: LocalizedStringKey
     var systemName: String? = nil
 
     var body: some View {
@@ -383,7 +385,7 @@ struct ItemTag: View {
 /// 状態の小さな札（surface の地、緑のアイコン）。
 struct StatusChip: View {
     let systemName: String
-    let text: String
+    let text: LocalizedStringKey
 
     var body: some View {
         HStack(spacing: 6) {
@@ -399,13 +401,13 @@ struct StatusChip: View {
 
 /// 区切りの見出し（小さく、薄く、字間を空ける）。
 struct SectionLabel: View {
-    let text: String
+    let text: LocalizedStringKey
     var count: Int? = nil
 
     var body: some View {
         HStack(spacing: 8) {
             Text(text)
-            if let count { Text("\(count)").monospacedDigit() }
+            if let count { Text(count, format: .number).monospacedDigit() }
         }
         .font(.caption.weight(.semibold)).tracking(1)
         .foregroundStyle(Brand.faint)
@@ -415,7 +417,7 @@ struct SectionLabel: View {
 
 /// Form の区画の見出し（小さく、薄く、字間を空ける）。
 struct FormHeader: View {
-    let text: String
+    let text: LocalizedStringKey
     var body: some View {
         Text(text).font(.caption.weight(.semibold)).tracking(1).foregroundStyle(Brand.faint).textCase(nil)
     }
@@ -426,15 +428,27 @@ struct DomainText: View {
     let origin: String
     var font: Font = .system(.subheadline, design: .monospaced).weight(.semibold)
 
-    private var parts: (String, String) {
-        if let range = origin.range(of: "://") {
-            return (String(origin[..<range.upperBound]), String(origin[range.upperBound...]))
+    /// (https://, サブドメイン, 登録ドメイン, パス)。登録ドメイン（`example.co.jp`）だけを明るく出し、どこが本体か一目でわかるようにする。
+    private var parts: (String, String, String, String) {
+        let text = origin.trimmingCharacters(in: .whitespaces)
+        var scheme = "", rest = text
+        if let range = text.range(of: "://") {
+            scheme = String(text[..<range.upperBound]); rest = String(text[range.upperBound...])
         }
-        return ("", origin)
+        let end = rest.firstIndex(where: { "/?#".contains($0) }) ?? rest.endIndex
+        let host = String(rest[..<end]), path = String(rest[end...])
+        let site = siteName(url: text)
+        guard !site.isEmpty, host.lowercased().hasSuffix(site), host.count > site.count else { return (scheme, "", host, path) }
+        let cut = host.index(host.endIndex, offsetBy: -site.count)
+        return (scheme, String(host[..<cut]), String(host[cut...]), path)
     }
 
     var body: some View {
-        (Text(parts.0).foregroundColor(Brand.ghost) + Text(parts.1).foregroundColor(Brand.text))
+        let (scheme, sub, site, path) = parts
+        // 登録ドメインは途中で折らない（`.co` と `.jp` が別の行に分かれないように）。
+        let solid = site.replacingOccurrences(of: "-", with: "\u{2011}").replacingOccurrences(of: ".", with: "\u{2060}.\u{2060}")
+        (Text(verbatim: scheme).foregroundColor(Brand.ghost) + Text(verbatim: sub).foregroundColor(Brand.muted)
+            + Text(verbatim: sub.isEmpty ? "" : "\u{200B}") + Text(verbatim: solid).foregroundColor(Brand.text) + Text(verbatim: path).foregroundColor(Brand.ghost))
             .font(font)
             .accessibilityLabel(origin)
     }

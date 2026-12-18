@@ -29,11 +29,15 @@
 }
 
 * { box-sizing: border-box; }
+/* 日本語の画面は、和文の字形（中国語の字形でなく）で表示する。 */
+html:lang(ja) body { font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo UI", "Segoe UI", sans-serif; }
+html:lang(en) body { letter-spacing: 0; }
 html, body { margin: 0; height: 100%; }
 body {
   background: var(--bg);
   color: var(--text);
-  font: 13.5px/1.55 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI", "Segoe UI", sans-serif;
+  /* 英語は欧文の書体を先に。日本語の題名などは、末尾の和文書体で表示する。 */
+  font: 13.5px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, "Hiragino Sans", "Yu Gothic UI", sans-serif;
   letter-spacing: 0.01em;
   -webkit-user-select: none;
   user-select: none;
@@ -70,9 +74,8 @@ p { margin: 0; text-wrap: pretty; }
 .panel.center > .hint { max-width: 270px; }
 .panel.center > button.big { max-width: 270px; margin-top: 12px; }
 .stack { display: flex; flex-direction: column; gap: 10px; }
-.page-head { display: flex; align-items: center; gap: 6px; min-height: 32px; margin-left: -6px; }
+.page-head { display: flex; align-items: center; gap: 10px; min-height: 34px; }
 .page-head > h1 { font-size: 16px; }
-.page-head > h1:first-child { margin-left: 6px; }
 .page-head > .end { margin-left: auto; }
 
 /* 入力 */
@@ -218,6 +221,11 @@ kbd { font: 600 10.5px/1 var(--mono); padding: 3px 5px; border-radius: 5px; back
 .avatar.h0 { background: #1d2a4a; color: #9db9ff; } .avatar.h1 { background: #11352a; color: #5fe0b3; }
 .avatar.h2 { background: #45260f; color: #ffb27d; } .avatar.h3 { background: #2e2152; color: #c3a6ff; }
 .avatar.h4 { background: #471a2e; color: #ff9cc2; } .avatar.h5 { background: #2a2e33; color: #c3c8cf; }
+/* サービスのロゴ・サイトのアイコン（頭文字の箱と同じ大きさ） */
+svg.brand { width: 32px; height: 32px; flex: none; display: block; }
+.site-icon { width: 32px; height: 32px; border-radius: 9px; flex: none; display: flex; align-items: center; justify-content: center; background: var(--surface-3); overflow: hidden; }
+.site-icon img { width: 22px; height: 22px; display: block; border-radius: 4px; }
+svg.brand.mark-sm, .site-icon.mark-sm, .avatar.mark-sm { width: 30px; height: 30px; }
 .list li.empty {
   flex: 1; flex-direction: column; justify-content: center; text-align: center; gap: 6px; padding: 24px 16px 48px; color: var(--muted);
   background: none !important;
@@ -322,17 +330,28 @@ code.box { background: var(--bg); max-height: 96px; overflow-y: auto; display: b
 .tag.ai { background: var(--brand-soft); color: var(--brand-text); box-shadow: inset 0 0 0 1px rgba(56, 226, 165, 0.25); }
 /* だれが・どこで・何を、を 1 枚にまとめる。 */
 .request { margin: 0; border-radius: 16px; background: linear-gradient(180deg, #121719, #0e1213); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 0 0 1px var(--line); }
-.request > div { display: flex; align-items: center; gap: 10px; padding: 10px 12px; min-height: 54px; }
+/* AI が申告した作業の説明。AI の言葉なので、カードとは別の引用として見せる。 */
+.purpose { margin: 0 0 10px; padding: 11px 14px 12px; border-radius: 14px; background: rgba(47, 224, 160, 0.06); box-shadow: inset 0 0 0 1px rgba(47, 224, 160, 0.18); }
+.purpose figcaption { display: flex; align-items: center; gap: 6px; color: var(--brand); font-size: 11px; font-weight: 700; letter-spacing: 0.02em; }
+.purpose figcaption .ic { width: 13px; height: 13px; }
+.purpose figcaption em { margin-left: auto; color: var(--faint); font-style: normal; font-weight: 500; }
+.purpose blockquote { margin: 6px 0 0; color: var(--text); font-size: 14px; line-height: 1.5; font-weight: 500; overflow-wrap: anywhere; white-space: pre-wrap; }
+/* 行: 左に印、右に「見出し語（小さく）→ 値」。値に横幅をすべて使わせる。 */
+.request > div { display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 12px; row-gap: 1px; align-items: start; padding: 11px 14px; }
 .request > div + div { border-top: 1px solid var(--line); }
-.request dt { width: 44px; flex: none; white-space: nowrap; color: var(--faint); font-size: 11.5px; font-weight: 600; }
-.request dd { margin: 0; flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; }
+.request dt { grid-column: 2; grid-row: 1; color: var(--faint); font-size: 11px; font-weight: 600; line-height: 15px; }
+.request dd { display: contents; }
+.request dd > :first-child { grid-column: 1; grid-row: 1 / span 2; margin-top: 2px; }
+.request dd > .row-text { grid-column: 2; grid-row: 2; min-width: 0; }
+.request .host .sub { color: var(--muted); }
+.request .host .site { white-space: nowrap; }
 .request .avatar, .request .chip { width: 30px; height: 30px; border-radius: 9px; font-size: 13px; }
 .request .chip { background: var(--surface-2); color: var(--muted); }
 .request .chip .ic { width: 16px; height: 16px; }
 .lockmark { width: 30px; height: 30px; border-radius: 9px; flex: none; display: inline-flex; align-items: center; justify-content: center; background: var(--brand-soft); color: var(--brand-text); }
 .lockmark.plain { background: var(--warn-soft); color: var(--warn-text); }
 .lockmark .ic { width: 16px; height: 16px; }
-.origin .host { font: 600 13.5px/1.4 var(--mono); color: var(--text); white-space: normal !important; word-break: break-all; -webkit-user-select: text; user-select: text; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.origin .host { font: 600 13.5px/1.45 var(--mono); color: var(--text); white-space: normal !important; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; display: block; }
 .origin .insecure { color: var(--warn-text) !important; font-weight: 600; }
 .origin .scheme { color: var(--faint); font-weight: 500; }
 .facts { list-style: none; margin: 0; padding: 0 2px; display: flex; flex-direction: column; gap: 7px; }
@@ -355,7 +374,8 @@ footer { color: var(--faint); font-size: 11px; text-align: center; padding: 7px 
 ::-webkit-scrollbar { width: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--surface-3); border-radius: 4px; border: 2px solid transparent; background-clip: content-box; }
 
-@keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+/* 透明からは始めない（背面のウィンドウでは動きが止まり、透明のまま残るため）。 */
+@keyframes rise { from { opacity: 0.6; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @keyframes drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 @keyframes spin { to { transform: rotate(360deg); } }
 .content > .panel, .content > .list { animation: rise 0.16s ease-out; }

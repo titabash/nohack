@@ -1,5 +1,6 @@
 package com.moontechnica.nohack
 
+import androidx.compose.material.icons.outlined.Download
 import android.content.ClipboardManager
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -79,6 +80,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -140,8 +143,57 @@ private fun AutofillSetupCard() {
             Icon(Icons.Outlined.Key, null, tint = p.accent, modifier = Modifier.size(20.dp))
         }
         Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text("自動入力を有効にする", color = p.text, style = Type.sub, fontWeight = FontWeight.SemiBold)
-            Text("アプリやブラウザのログイン欄に、NoHack から入力できます。", color = p.muted, style = Type.foot)
+            Text(stringResource(R.string.autofill_setup_title), color = p.text, style = Type.sub, fontWeight = FontWeight.SemiBold)
+            Text(stringResource(R.string.autofill_setup_text), color = p.muted, style = Type.foot)
+        }
+        Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = p.muted, modifier = Modifier.size(22.dp))
+    }
+}
+
+/** 新しい版があれば、更新の案内を出す。押すと APK を取って、Android の確認画面を出す。 */
+@Composable
+private fun UpdateCard() {
+    val p = LocalPalette.current
+    val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var update by remember { mutableStateOf<AppUpdates.Update?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { update = AppUpdates.checkIfDue(context) }
+    val found = update ?: return
+    val shape = RoundedCornerShape(14.dp)
+    Row(
+        Modifier.padding(horizontal = 20.dp).padding(top = 8.dp).fillMaxWidth().clip(shape).background(p.brandSoft)
+            .clickable(enabled = !busy, role = Role.Button) {
+                AppUpdates.permissionIntent(context)?.let { open ->
+                    try { context.startActivity(open) } catch (e: Exception) { }
+                    return@clickable
+                }
+                busy = true
+                failed = false
+                scope.launch {
+                    failed = AppUpdates.install(context, found).isFailure
+                    busy = false
+                }
+            }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(p.surface), contentAlignment = Alignment.Center) {
+            Icon(Icons.Outlined.Download, null, tint = p.accent, modifier = Modifier.size(20.dp))
+        }
+        Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(stringResource(R.string.update_title, found.version), color = p.text, style = Type.sub, fontWeight = FontWeight.SemiBold)
+            Text(
+                stringResource(
+                    when {
+                        busy -> R.string.update_downloading
+                        failed -> R.string.update_failed
+                        else -> R.string.update_text
+                    },
+                ),
+                color = if (failed) p.danger else p.muted, style = Type.foot,
+            )
         }
         Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = p.muted, modifier = Modifier.size(22.dp))
     }
@@ -176,18 +228,19 @@ fun ListScreen(model: AppModel, approval: ApprovalModel) {
                 fontSize = 21.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             ApprovalButton(approval)
-            BoxIconButton(Icons.Outlined.Lock, "今すぐロック") { model.lockNow(manual = true) }
-            BoxIconButton(Icons.Outlined.Add, "項目を追加", filled = true) { editing = EditTarget(null) }
+            BoxIconButton(Icons.Outlined.Lock, stringResource(R.string.lock_now)) { model.lockNow(manual = true) }
+            BoxIconButton(Icons.Outlined.Add, stringResource(R.string.add_item), filled = true) { editing = EditTarget(null) }
         }
         AutofillSetupCard()
+        UpdateCard()
 
         if (model.items.isEmpty()) {
             StatusChips(approval, Modifier.padding(horizontal = 20.dp).padding(top = 10.dp))
             Column(Modifier.fillMaxSize().padding(bottom = 72.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                 GlowRing(96.dp) { Icon(Icons.Filled.Key, null, tint = p.accent, modifier = Modifier.size(40.dp)) }
-                Text("まだ項目がありません", Modifier.padding(top = 40.dp), color = p.text, fontSize = 20.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold)
-                Text("ログイン情報を追加すると、ここに並びます。", Modifier.padding(top = 6.dp, start = 32.dp, end = 32.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
-                PrimaryButton("最初の項目を追加", Modifier.padding(top = 28.dp).widthIn(max = 260.dp), icon = Icons.Outlined.Add) { editing = EditTarget(null) }
+                Text(stringResource(R.string.list_empty_title), Modifier.padding(top = 40.dp), color = p.text, fontSize = 20.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold)
+                Text(stringResource(R.string.list_empty_text), Modifier.padding(top = 6.dp, start = 32.dp, end = 32.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
+                PrimaryButton(stringResource(R.string.add_first_item), Modifier.padding(top = 28.dp).widthIn(max = 260.dp), icon = Icons.Outlined.Add) { editing = EditTarget(null) }
             }
         } else {
             SearchField(query, { query = it }, Modifier.padding(horizontal = 20.dp).padding(top = 6.dp))
@@ -195,7 +248,7 @@ fun ListScreen(model: AppModel, approval: ApprovalModel) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = 88.dp)) {
                 item(key = "label") {
                     SectionLabel(
-                        if (query.isBlank()) "すべての項目　${model.items.size}" else "検索結果　${filtered.size}",
+                        if (query.isBlank()) stringResource(R.string.all_items_count, model.items.size) else stringResource(R.string.search_results_count, filtered.size),
                         Modifier.padding(start = 12.dp, top = 20.dp, bottom = 8.dp),
                     )
                 }
@@ -206,8 +259,8 @@ fun ListScreen(model: AppModel, approval: ApprovalModel) {
                     item {
                         Column(Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                             Icon(Icons.Outlined.Search, null, tint = p.muted, modifier = Modifier.size(28.dp))
-                            Text("一致する項目がありません", Modifier.padding(top = 10.dp), color = p.text, style = Type.sub, fontWeight = FontWeight.SemiBold)
-                            Text("題名・ユーザー名・URL で探せます。", Modifier.padding(top = 2.dp), color = p.muted, style = Type.foot)
+                            Text(stringResource(R.string.no_matches_title), Modifier.padding(top = 10.dp), color = p.text, style = Type.sub, fontWeight = FontWeight.SemiBold)
+                            Text(stringResource(R.string.no_matches_text), Modifier.padding(top = 2.dp), color = p.muted, style = Type.foot)
                         }
                     }
                 }
@@ -221,8 +274,8 @@ fun ListScreen(model: AppModel, approval: ApprovalModel) {
 @Composable
 private fun StatusChips(approval: ApprovalModel, modifier: Modifier = Modifier) {
     FlowRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        StatusChip(Icons.Outlined.Shield, "鍵はこの端末だけ")
-        if (approval.state == PairState.Paired) StatusChip(Icons.Outlined.Laptop, "パソコンと登録済み")
+        StatusChip(Icons.Outlined.Shield, stringResource(R.string.chip_keys_on_device))
+        if (approval.state == PairState.Paired) StatusChip(Icons.Outlined.Laptop, stringResource(R.string.chip_paired))
     }
 }
 
@@ -240,27 +293,28 @@ private fun ItemRow(model: AppModel, item: Item, open: () -> Unit) {
     val p = LocalPalette.current
     var menu by remember { mutableStateOf(false) }
     val haptics = rememberHaptics()
+    val usernameLabel = stringResource(R.string.label_username)
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-            .combinedClickable(onClick = open, onLongClick = { haptics.tick(); menu = true }, onLongClickLabel = "コピーの操作を開く")
+            .combinedClickable(onClick = open, onLongClick = { haptics.tick(); menu = true }, onLongClickLabel = stringResource(R.string.open_copy_menu))
             .heightIn(min = 64.dp).padding(start = 12.dp, end = 0.dp, top = 9.dp, bottom = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LetterAvatar(item.title)
+        ItemMark(item.title, item.brand, item.icon)
         Column(Modifier.weight(1f).padding(start = 13.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(item.title, Modifier.weight(1f, fill = false), color = p.text, style = Type.body, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (item.hasPasskey) MiniTag("PASSKEY")
-                if (item.hasTotp) MiniTag("2FA")
+                if (item.hasPasskey) MiniTag(stringResource(R.string.tag_passkey))
+                if (item.hasTotp) MiniTag(stringResource(R.string.tag_2fa))
             }
-            Text(item.username.ifEmpty { "ユーザー名なし" }, color = Color(0xFF74838A), style = Type.foot, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(item.username.ifEmpty { stringResource(R.string.no_username) }, color = Color(0xFF74838A), style = Type.foot, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (item.hasTotp) BarButton(Icons.Outlined.Pin, "確認コードをコピー", p.faint) { haptics.tick(); model.copyCode(item.id) }
-        BarButton(Icons.Outlined.Key, "パスワードをコピー", p.faint) { haptics.tick(); model.copyPassword(item.id) }
+        if (item.hasTotp) BarButton(Icons.Outlined.Pin, stringResource(R.string.copy_2fa_code), p.faint) { haptics.tick(); model.copyCode(item.id) }
+        BarButton(Icons.Outlined.Key, stringResource(R.string.copy_password), p.faint) { haptics.tick(); model.copyPassword(item.id) }
         DropdownMenu(menu, { menu = false }, containerColor = p.fill, shape = RoundedCornerShape(14.dp)) {
-            DropdownMenuItem({ Text("ユーザー名をコピー") }, enabled = item.username.isNotEmpty(), onClick = { menu = false; model.copy(item.username, "ユーザー名", 60) })
-            DropdownMenuItem({ Text("パスワードをコピー") }, onClick = { menu = false; model.copyPassword(item.id) })
-            if (item.hasTotp) DropdownMenuItem({ Text("確認コードをコピー") }, onClick = { menu = false; model.copyCode(item.id) })
+            DropdownMenuItem({ Text(stringResource(R.string.copy_username)) }, enabled = item.username.isNotEmpty(), onClick = { menu = false; model.copy(item.username, usernameLabel, 60) })
+            DropdownMenuItem({ Text(stringResource(R.string.copy_password)) }, onClick = { menu = false; model.copyPassword(item.id) })
+            if (item.hasTotp) DropdownMenuItem({ Text(stringResource(R.string.copy_2fa_code)) }, onClick = { menu = false; model.copyCode(item.id) })
         }
     }
 }
@@ -311,10 +365,10 @@ private fun EditScreen(model: AppModel, item: Item?, close: () -> Unit) {
 
     Column(Modifier.fillMaxSize().topGlow(300.dp, 0.5f).safeDrawingPadding().imePadding()) {
         TopBar(
-            if (item == null) "項目を追加" else "項目を編集",
-            leading = { LinkButton("キャンセル", onClick = close) },
+            if (item == null) stringResource(R.string.add_item) else stringResource(R.string.edit_item),
+            leading = { LinkButton(stringResource(R.string.cancel), onClick = close) },
             trailing = {
-                LinkButton("保存", color = p.accent, enabled = !model.busy && title.isNotBlank()) {
+                LinkButton(stringResource(R.string.save), color = p.accent, enabled = !model.busy && title.isNotBlank()) {
                     scope.launch { if (model.save(item?.id, ItemForm(title, username, url, password, notes, totp))) close() }
                 }
             },
@@ -324,22 +378,22 @@ private fun EditScreen(model: AppModel, item: Item?, close: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(22.dp),
         ) {
             Group {
-                Field("GitHub など", title, { title = it }, label = "題名")
+                Field(stringResource(R.string.field_title_hint), title, { title = it }, label = stringResource(R.string.field_title))
                 Line()
-                Field("メールアドレスなど", username, { username = it }, plain = true, label = "ユーザー名")
+                Field(stringResource(R.string.field_username_hint), username, { username = it }, plain = true, label = stringResource(R.string.label_username))
                 Line()
-                Field("https://…", url, { url = it }, plain = true, keyboard = KeyboardType.Uri, label = "URL")
+                Field(stringResource(R.string.field_url_hint), url, { url = it }, plain = true, keyboard = KeyboardType.Uri, label = stringResource(R.string.field_url))
             }
-            Group("パスワード") {
-                Field("パスワード", password, { password = it }, plain = true, keyboard = KeyboardType.Password, hidden = !showPassword, mono = true) {
-                    BarButton(if (showPassword) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, if (showPassword) "隠す" else "表示", p.muted) { showPassword = !showPassword }
+            Group(stringResource(R.string.label_password)) {
+                Field(stringResource(R.string.label_password), password, { password = it }, plain = true, keyboard = KeyboardType.Password, hidden = !showPassword, mono = true) {
+                    BarButton(if (showPassword) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, if (showPassword) stringResource(R.string.hide) else stringResource(R.string.show), p.muted) { showPassword = !showPassword }
                 }
                 Line()
-                Action("パスワードを生成", Icons.Outlined.Key) { password = model.generate(); showPassword = true }
+                Action(stringResource(R.string.generate_password), Icons.Outlined.Key) { password = model.generate(); showPassword = true }
             }
             TotpGroup(model, totp, { totp = it }, typingSecret, { typingSecret = it }, { scanning = true }, ::adopt)
             if (item != null && passkeys.isNotEmpty()) {
-                Group("パスキー", "サイトでパスキーを削除しても、ここには残ります。不要になったものはここで削除してください。") {
+                Group(stringResource(R.string.group_passkeys), stringResource(R.string.passkeys_footer)) {
                     passkeys.forEachIndexed { i, info ->
                         if (i > 0) Line()
                         Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 2.dp).heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -348,23 +402,23 @@ private fun EditScreen(model: AppModel, item: Item?, close: () -> Unit) {
                                 Text(info.rpId, color = p.text, style = Type.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 if (info.userName.isNotEmpty()) Text(info.userName, color = p.muted, style = Type.foot, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            BarButton(Icons.Outlined.Delete, "このパスキーを削除", p.danger) { removing = info }
+                            BarButton(Icons.Outlined.Delete, stringResource(R.string.delete_this_passkey), p.danger) { removing = info }
                         }
                     }
                 }
             }
-            Group("メモ") { Field("メモ", notes, { notes = it }, lines = 4) }
-            if (item != null) SecondaryButton("この項目を削除", danger = true, icon = Icons.Outlined.Delete) { confirmDelete = true }
+            Group(stringResource(R.string.group_notes)) { Field(stringResource(R.string.group_notes), notes, { notes = it }, lines = 4) }
+            if (item != null) SecondaryButton(stringResource(R.string.delete_item), danger = true, icon = Icons.Outlined.Delete) { confirmDelete = true }
         }
     }
 
     if (confirmDelete && item != null) {
-        Confirm("この項目を削除しますか？", null, "削除", { confirmDelete = false }) {
+        Confirm(stringResource(R.string.confirm_delete_item), null, stringResource(R.string.delete), { confirmDelete = false }) {
             scope.launch { if (model.delete(item.id)) close() }
         }
     }
     removing?.let { info ->
-        Confirm("このパスキーを削除しますか？", "削除すると、このパスキーでのログインはできなくなります。", "削除", { removing = null }) {
+        Confirm(stringResource(R.string.confirm_delete_passkey), stringResource(R.string.confirm_delete_passkey_text), stringResource(R.string.delete), { removing = null }) {
             scope.launch { if (item != null && model.removePasskey(item.id, info.credentialId)) passkeys = model.passkeys(item.id) }
         }
     }
@@ -379,7 +433,7 @@ fun Confirm(title: String, text: String?, action: String, dismiss: () -> Unit, a
         title = { Text(title, style = Type.heading, color = p.text) },
         text = text?.let { { Text(it, style = Type.sub, color = p.muted) } },
         confirmButton = { TextButton({ dismiss(); act() }) { Text(action, color = p.danger, fontWeight = FontWeight.SemiBold) } },
-        dismissButton = { TextButton(dismiss) { Text("キャンセル", color = p.text) } },
+        dismissButton = { TextButton(dismiss) { Text(stringResource(R.string.cancel), color = p.text) } },
         containerColor = p.fill, shape = RoundedCornerShape(22.dp),
     )
 }
@@ -445,36 +499,34 @@ private fun TotpGroup(
     val p = LocalPalette.current
     val context = LocalContext.current
     var problem by remember { mutableStateOf<String?>(null) }
-    val footer = if (totp.isEmpty()) {
-        "サイトの 2 段階認証の QR を読み取ります。読めないときは「セットアップキー」を貼り付けます。"
-    } else {
-        "コードを押すとコピーします。30 秒後に消去します。"
-    }
-    Group("確認コード（2FA）", footer) {
+    val clipboardEmpty = stringResource(R.string.clipboard_empty)
+    val notSecret = stringResource(R.string.not_2fa_secret)
+    val footer = stringResource(if (totp.isEmpty()) R.string.totp_footer_empty else R.string.totp_footer_set)
+    Group(stringResource(R.string.group_2fa), footer) {
         if (totp.isEmpty() || typing) {
-            Action("QR コードを読み取る", Icons.Outlined.QrCodeScanner, strong = true, onClick = scan)
+            Action(stringResource(R.string.scan_qr), Icons.Outlined.QrCodeScanner, strong = true, onClick = scan)
             Line()
-            Action("コピーした秘密鍵を貼り付ける", Icons.Outlined.ContentPaste) {
+            Action(stringResource(R.string.paste_secret), Icons.Outlined.ContentPaste) {
                 val text = context.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }
                     ?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
                 when {
-                    text.isEmpty() -> problem = "クリップボードに何もありません。"
+                    text.isEmpty() -> problem = clipboardEmpty
                     runCatching { totpPreview(text) }.isSuccess -> { problem = null; setTyping(false); adopt(text) }
-                    else -> problem = "これは 2FA の秘密鍵ではないようです。サイトの「セットアップキー」をコピーしてください。"
+                    else -> problem = notSecret
                 }
             }
             Line()
-            Action("秘密鍵を入力する", Icons.Outlined.Keyboard) { setTyping(!typing) }
+            Action(stringResource(R.string.enter_secret), Icons.Outlined.Keyboard) { setTyping(!typing) }
             if (typing) {
                 Line()
-                Field("例: JBSWY3DPEHPK3PXP", totp, setTotp, plain = true, mono = true)
+                Field(stringResource(R.string.secret_example), totp, setTotp, plain = true, mono = true)
             }
         } else {
             TotpCard(model, totp)
             Line()
-            Action("QR を読み取り直す", Icons.Outlined.QrCodeScanner, onClick = scan)
+            Action(stringResource(R.string.rescan_qr), Icons.Outlined.QrCodeScanner, onClick = scan)
             Line()
-            Action("2FA を外す", Icons.Outlined.Delete, color = p.danger) { setTotp(""); setTyping(false) }
+            Action(stringResource(R.string.remove_2fa), Icons.Outlined.Delete, color = p.danger) { setTotp(""); setTyping(false) }
         }
         problem?.let { Text(it, Modifier.padding(horizontal = 14.dp, vertical = 10.dp), color = p.danger, style = Type.foot) }
     }
@@ -495,16 +547,18 @@ private fun TotpCard(model: AppModel, secret: String) {
     if (c == null) {
         Row(Modifier.padding(14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Filled.Warning, null, tint = p.danger, modifier = Modifier.size(18.dp))
-            Text("この秘密鍵ではコードを作れません", color = p.danger, style = Type.sub)
+            Text(stringResource(R.string.totp_invalid), color = p.danger, style = Type.sub)
         }
         return
     }
     val left = c.secondsLeft.toInt()
     val color = if (left <= 5) p.danger else p.text
     val half = c.code.length / 2
+    val codeLabel = stringResource(R.string.label_2fa_code)
+    val description = pluralStringResource(R.plurals.totp_a11y, left, c.code, left)
     Row(
-        Modifier.fillMaxWidth().clickable(role = Role.Button) { haptics.tick(); model.copy(c.code, "確認コード", 30) }.padding(horizontal = 14.dp, vertical = 14.dp)
-            .semantics(mergeDescendants = true) { contentDescription = "確認コード ${c.code}、残り $left 秒。押すとコピー" },
+        Modifier.fillMaxWidth().clickable(role = Role.Button) { haptics.tick(); model.copy(c.code, codeLabel, 30) }.padding(horizontal = 14.dp, vertical = 14.dp)
+            .semantics(mergeDescendants = true) { contentDescription = description },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(

@@ -47,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -90,6 +91,16 @@ class AutofillActivity : FragmentActivity() {
         val structure: AssistStructure? =
             if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(AutofillManager.EXTRA_ASSIST_STRUCTURE, AssistStructure::class.java)
             else intent.getParcelableExtra(AutofillManager.EXTRA_ASSIST_STRUCTURE)
+        syncCoreLanguage(this)
+        // 検証用: 呼び出し元のアプリがいないと出せない画面を、見本の項目で出す（確認用のビルドだけ）。
+        val preview = if (BuildConfig.DEBUG) intent.getStringExtra(PREVIEW_EXTRA) else null
+        if (preview != null) {
+            started = true
+            fields = if (preview == "autofill-app") LoginFields(null, null, "com.android.settings", null) else LoginFields(null, null, "com.android.chrome", "github.com")
+            phase = if (preview == "autofill-locked") Phase.Message(getString(R.string.locked_title), getString(R.string.autofill_need_verify), retry = true) else Phase.Pick(previewItems(this))
+            setContent { NoHackTheme { Content() } }
+            return
+        }
         fields = structure?.let { findLoginFields(it) }
         if (fields == null) return cancel()
         setContent { NoHackTheme { Content() } }
@@ -123,18 +134,18 @@ class AutofillActivity : FragmentActivity() {
                 withContext(Dispatchers.IO) {
                     val v = vault ?: MobileVault(dataDir(application).path).also { vault = it }
                     if (!v.status().exists) {
-                        Phase.Message("Vault がまだありません", "先に NoHack アプリを開いて、Vault を作ってください。", retry = false)
+                        Phase.Message(getString(R.string.no_vault_title), getString(R.string.no_vault_text), retry = false)
                     } else {
                         v.unlock()
                         Phase.Pick(v.list())
                     }
                 }
             } catch (e: MobileException.Cancelled) {
-                Phase.Message("ロックされています", "入力するには、本人確認が必要です。", retry = true)
+                Phase.Message(getString(R.string.locked_title), getString(R.string.autofill_need_verify), retry = true)
             } catch (e: MobileException.Failed) {
-                Phase.Message("開けませんでした", e.detail, retry = true)
+                Phase.Message(getString(R.string.open_failed), e.detail, retry = true)
             } catch (e: Exception) {
-                Phase.Message("開けませんでした", "もう一度お試しください。", retry = true)
+                Phase.Message(getString(R.string.open_failed), getString(R.string.try_again), retry = true)
             }
             busy = false
         }
@@ -151,7 +162,7 @@ class AutofillActivity : FragmentActivity() {
                 withContext(Dispatchers.IO) { v.reveal(item.id).password }
             } catch (e: Exception) {
                 busy = false
-                phase = Phase.Message("取り出せませんでした", "もう一度お試しください。", retry = true)
+                phase = Phase.Message(getString(R.string.fetch_failed), getString(R.string.try_again), retry = true)
                 return@launch
             }
             v.lock()
@@ -186,14 +197,14 @@ class AutofillActivity : FragmentActivity() {
         val name = remember(target) { targetName(target) }
         BackHandler { cancel() }
         BottomSheetFrame(onDismiss = { cancel() }) {
-            SheetHeader("ログイン情報を選ぶ", if (target.domain != null) "$name に入力します" else "「$name」に入力します") { cancel() }
+            SheetHeader(stringResource(R.string.choose_login), stringResource(if (target.domain != null) R.string.fill_into_site else R.string.fill_into_app, name)) { cancel() }
             when (val now = phase) {
                 Phase.Unlocking -> Row(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 28.dp, bottom = 44.dp),
                     horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CircularProgressIndicator(color = p.accent, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
-                    Text("本人確認をしています", Modifier.padding(start = 12.dp), color = p.muted, style = Type.sub)
+                    Text(stringResource(R.string.verifying), Modifier.padding(start = 12.dp), color = p.muted, style = Type.sub)
                 }
                 is Phase.Message -> Column(
                     Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 20.dp),
@@ -202,10 +213,9 @@ class AutofillActivity : FragmentActivity() {
                     IconBadge(Icons.Outlined.Lock, size = 64.dp)
                     Text(now.title, Modifier.padding(top = 14.dp), color = p.text, style = Type.heading, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                     Text(now.text, Modifier.padding(top = 4.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
+                    // 閉じるのは、上の帯の ×。
                     if (now.retry) {
-                        PrimaryButton("ロックを解除", Modifier.padding(top = 20.dp), icon = Icons.Outlined.Fingerprint) { unlock() }
-                    } else {
-                        SecondaryButton("閉じる", Modifier.padding(top = 20.dp)) { cancel() }
+                        PrimaryButton(stringResource(R.string.unlock), Modifier.padding(top = 20.dp), icon = Icons.Outlined.Fingerprint) { unlock() }
                     }
                 }
                 is Phase.Pick -> Picker(target, name, now.items)
@@ -235,25 +245,25 @@ class AutofillActivity : FragmentActivity() {
         val maxList = with(LocalDensity.current) { (LocalWindowInfo.current.containerSize.height * 0.56f).toDp() }
         LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = maxList), contentPadding = PaddingValues(bottom = 12.dp)) {
             if (domain != null) {
-                item { Header(if (matching.isEmpty()) "このサイトの項目はありません" else "このサイトの項目") }
+                item { Header(stringResource(if (matching.isEmpty()) R.string.no_site_items else R.string.site_items)) }
                 items(matching, key = { it.id }) { item -> PickRow(item) { fill(item) } }
-                if (others.isNotEmpty()) item { Header("ほかの項目") }
+                if (others.isNotEmpty()) item { Header(stringResource(R.string.other_items)) }
                 items(others, key = { it.id }) { item -> PickRow(item) { doubtful = item } }
             } else {
                 // アプリは、どのサイトのものか確かめられない。選ぶのは利用者に任せる。
-                item { Caution("入力先のアプリは確かめられません。項目をよく確かめて選んでください。") }
+                item { Caution(stringResource(R.string.app_caution)) }
                 items(others, key = { it.id }) { item -> PickRow(item) { fill(item) } }
             }
             if (shown.isEmpty()) {
-                item { Text(if (all.isEmpty()) "まだ項目がありません" else "一致する項目がありません", Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 28.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center) }
+                item { Text(stringResource(if (all.isEmpty()) R.string.list_empty_title else R.string.no_matches_title), Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 28.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center) }
             }
         }
 
         doubtful?.let { item ->
             Confirm(
-                title = "このサイトの項目ではありません",
-                text = "「${item.title}」は、$name のものとして保存されていません。偽のページでないか確かめてください。",
-                action = "入力する",
+                title = stringResource(R.string.not_for_site_title),
+                text = stringResource(R.string.not_for_site_text, item.title, name),
+                action = stringResource(R.string.fill_anyway),
                 dismiss = { doubtful = null },
             ) { fill(item) }
         }
@@ -286,10 +296,10 @@ class AutofillActivity : FragmentActivity() {
                 .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            LetterAvatar(item.title)
+            ItemMark(item.title, item.brand, item.icon)
             Column(Modifier.weight(1f).padding(start = 13.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text(item.title, color = p.text, style = Type.body, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(item.username.ifEmpty { "ユーザー名なし" }, color = p.muted, style = Type.foot, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(item.username.ifEmpty { stringResource(R.string.no_username) }, color = p.muted, style = Type.foot, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }

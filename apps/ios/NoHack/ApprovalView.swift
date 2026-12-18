@@ -19,6 +19,8 @@ final class ApprovalModel: ObservableObject {
     @Published var sheet = false
     /// 承認・拒否を済ませた依頼。問い合わせの途中結果に古い一覧が混ざっても、再び出さない。
     private var handled = Set<String>()
+    /// 問い合わせの失敗で出した知らせ。次に問い合わせが通ったら消す（言語によらず見分けるため、文言を覚えておく）。
+    private var pollMessage: String?
 
     private let device: ApprovalDevice?
     private var poller: Task<Void, Never>?
@@ -56,7 +58,7 @@ final class ApprovalModel: ObservableObject {
         switch error as? MobileError {
         case .Cancelled: return nil
         case .Failed(let message): return message
-        default: return "操作に失敗しました。"
+        default: return String(localized: "操作に失敗しました。")
         }
     }
 
@@ -71,13 +73,13 @@ final class ApprovalModel: ObservableObject {
                 switch phase {
                 case .confirmed:
                     state = .paired
-                    message = "パソコンとの登録が完了しました。"
+                    message = String(localized: "パソコンとの登録が完了しました。")
                 case .rejected:
                     state = .unpaired
-                    message = "パソコンで登録が拒否されました。"
+                    message = String(localized: "パソコンで登録が拒否されました。")
                 case .unknown:
                     state = .unpaired
-                    message = "このペアリングは期限切れです。もう一度やり直してください。"
+                    message = String(localized: "このペアリングは期限切れです。もう一度やり直してください。")
                     await forgetDetached()
                 case .waiting:
                     state = .pairing(sas: sas)
@@ -92,10 +94,11 @@ final class ApprovalModel: ObservableObject {
                 let live = list.filter { $0.expiresAtMs > now && !handled.contains($0.requestId) }
                 if live.count > pending.count { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
                 pending = live
-                if message?.hasPrefix("パソコンに接続") == true { message = nil }
+                if let shown = pollMessage, message == shown { message = nil }
+                pollMessage = nil
             } catch {
                 pending = []
-                if let t = text(error) { message = t }
+                if let t = text(error) { message = t; pollMessage = t }
             }
         }
     }
@@ -249,7 +252,7 @@ struct ApprovalSheet: View {
             .navigationTitle(hasLead ? "" : "パソコンの承認")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("閉じる") { dismiss() }.foregroundStyle(Brand.brandText) } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { CloseButton(bare: true) { dismiss() } } }
             .fullScreenCover(isPresented: $scanning) {
                 QRScannerView(
                     onScan: { approval.pair(code: $0); scanning = false },
@@ -271,7 +274,7 @@ struct ApprovalSheet: View {
     }
 
     /// 中央寄せの案内（未登録・空の状態）。光る輪の中に印かアイコン。
-    private func hero(_ icon: String?, _ title: String, _ text: String) -> some View {
+    private func hero(_ icon: String?, _ title: LocalizedStringKey, _ text: LocalizedStringKey) -> some View {
         VStack(spacing: 0) {
             VaultRing(size: 96, systemName: icon)
             Text(title).font(.title2.bold()).foregroundStyle(Brand.text).multilineTextAlignment(.center).padding(.top, 14)
@@ -320,30 +323,43 @@ struct ApprovalRequestCard: View {
     let item: PendingApproval
     var hero = false
 
-    /// AI エージェントの依頼か（パソコンが付けた説明の書き出しで見分ける。説明そのものは下に全文を出す）。
-    private var fromAgent: Bool { item.op == "agent_fill" || item.summary.hasPrefix("AI エージェント") }
-    private var site: String { URL(string: item.origin)?.host ?? item.origin }
+    /// AI エージェントの依頼か（エージェントが名乗った名前があるか、AI の入力の依頼か）。
+    private var fromAgent: Bool { item.op == "agent_fill" || !item.agent.isEmpty }
+    /// 見出しは登録ドメインだけ（全体はカードの「サイト」に出す）。
+    private var site: String { siteName(url: item.origin) }
 
-    private var action: String {
+    /// 見出し（「github.com に / ログインしようとしています」）。サイトが分からなければ、操作の種類だけ。
+    private var headline: String {
+        guard !site.isEmpty else {
+            return item.kind == "admin" ? String(localized: "設定の変更") : String(localized: "操作の承認")
+        }
         switch item.op {
-        case "fill": return "入力しようとしています"
-        case "agent_fill": return "ログインしようとしています"
-        case "passkey_create": return "パスキーを作ろうとしています"
-        case "passkey_get": return "パスキーでログインしようとしています"
-        default: return "操作しようとしています"
+        case "fill": return String(localized: "\(site) に\n入力しようとしています")
+        case "agent_fill": return String(localized: "\(site) に\nログインしようとしています")
+        case "passkey_create": return String(localized: "\(site) に\nパスキーを作ろうとしています")
+        case "passkey_get": return String(localized: "\(site) に\nパスキーでログインしようとしています")
+        default: return String(localized: "\(site) に\n操作しようとしています")
         }
     }
 
     var body: some View {
         RequestCard(
-            hero: hero, fromAgent: fromAgent, site: site, action: action,
-            fallback: item.kind == "admin" ? "設定の変更" : "操作の承認",
+            hero: hero, fromAgent: fromAgent, headline: headline,
+            purpose: fromAgent ? item.purpose : "",
             secondsLeft: nil, busy: approval.busy,
             deny: { approval.deny(item) }, approve: { approval.approve(item) }
         ) {
             if !item.origin.isEmpty { SiteRow(origin: item.origin) }
             RequestRow(label: "内容", icon: IconBox(systemName: "text.alignleft", tint: Brand.muted, background: Brand.surface3)) {
                 Text(item.summary).font(.subheadline).foregroundStyle(Brand.text).fixedSize(horizontal: false, vertical: true)
+            }
+            if !item.agent.isEmpty {
+                RequestRow(label: "依頼元", icon: IconBox(systemName: "sparkles", tint: Brand.muted, background: Brand.surface3)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: item.agent).font(.subheadline.weight(.semibold)).foregroundStyle(Brand.text).lineLimit(2)
+                        Text("AI が名乗った名前").font(.footnote).foregroundStyle(Brand.muted)
+                    }
+                }
             }
         }
     }
@@ -354,9 +370,9 @@ struct ApprovalRequestCard: View {
 struct RequestCard<Rows: View, Extra: View>: View {
     var hero: Bool
     let fromAgent: Bool
-    let site: String
-    let action: String
-    let fallback: String
+    let headline: String
+    /// AI エージェントが申告した作業の説明。空なら出さない。
+    let purpose: String
     let secondsLeft: UInt64?
     let busy: Bool
     let deny: () -> Void
@@ -364,12 +380,17 @@ struct RequestCard<Rows: View, Extra: View>: View {
     @ViewBuilder var rows: Rows
     @ViewBuilder var extra: Extra
 
-    private var headline: String { site.isEmpty ? fallback : "\(site) に\n\(action)" }
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var tag: some View {
         BrandTag(text: fromAgent ? "AI エージェントからの依頼" : "パソコンからの依頼",
                  systemName: fromAgent ? "sparkles" : "laptopcomputer")
+    }
+
+    /// AI の説明（引用の箱）。カードの上に置く。
+    @ViewBuilder
+    private var note: some View {
+        if !purpose.isEmpty { PurposeNote(text: purpose) }
     }
 
     private var card: some View {
@@ -390,7 +411,8 @@ struct RequestCard<Rows: View, Extra: View>: View {
                     .accessibilityAddTraits(.isHeader)
                 Text("頼んだ覚えがなければ、拒否してください。").font(.subheadline).foregroundStyle(Brand.muted)
                     .multilineTextAlignment(.center).padding(.top, 8)
-                card.padding(.top, 22)
+                note.padding(.top, 22)
+                card.padding(.top, purpose.isEmpty ? 22 : 12)
                 VStack(alignment: .leading, spacing: 10) { extra }
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)
             }
@@ -398,6 +420,7 @@ struct RequestCard<Rows: View, Extra: View>: View {
             VStack(alignment: .leading, spacing: 14) {
                 tag
                 Text(headline).font(.title3.bold()).foregroundStyle(Brand.text).fixedSize(horizontal: false, vertical: true)
+                note
                 card
                 extra
                 RequestActions(secondsLeft: secondsLeft, busy: busy, deny: deny, approve: approve, inline: true)
@@ -408,10 +431,55 @@ struct RequestCard<Rows: View, Extra: View>: View {
 }
 
 extension RequestCard where Extra == EmptyView {
-    init(hero: Bool, fromAgent: Bool, site: String, action: String, fallback: String, secondsLeft: UInt64?, busy: Bool,
+    init(hero: Bool, fromAgent: Bool, headline: String, purpose: String, secondsLeft: UInt64?, busy: Bool,
          deny: @escaping () -> Void, approve: @escaping () -> Void, @ViewBuilder rows: () -> Rows) {
-        self.init(hero: hero, fromAgent: fromAgent, site: site, action: action, fallback: fallback, secondsLeft: secondsLeft,
+        self.init(hero: hero, fromAgent: fromAgent, headline: headline, purpose: purpose, secondsLeft: secondsLeft,
                   busy: busy, deny: deny, approve: approve, rows: rows, extra: { EmptyView() })
+    }
+}
+
+/// AI エージェントが申告した作業の説明。引用の箱で出し、AI の申告であることを右上に添える。
+/// 文はパソコンの申告で、確かめる手段はない（コアで制御文字などを除き、長さを詰めてある）。
+struct PurposeNote: View {
+    let text: String
+
+    private var caption: some View {
+        Label("AI の説明", systemImage: "sparkles")
+            .labelStyle(NoteLabelStyle())
+            .font(.caption.weight(.semibold)).foregroundStyle(Brand.brandText)
+    }
+
+    private var reported: some View {
+        Text("AI の申告です").font(.caption).foregroundStyle(Brand.faint)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            // 横に並ばないとき（文字を大きくしているときなど）は、「AI の申告です」を下に回す。
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    caption.fixedSize()
+                    Spacer(minLength: 8)
+                    reported.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 2) { caption; reported }
+            }
+            Text(verbatim: text).font(.subheadline).foregroundStyle(Brand.text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Brand.brand.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Brand.brand.opacity(0.18), lineWidth: 1))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// 小さな見出しの、アイコンと文字の間を詰めた並べ方。
+private struct NoteLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 5) { configuration.icon.accessibilityHidden(true); configuration.title }
     }
 }
 
@@ -468,27 +536,17 @@ struct RequestActions: View {
 
 /// 依頼のカードの中の 1 行（ラベル｜アイコンの箱｜値）。
 struct RequestRow<Icon: View, Content: View>: View {
-    let label: String
+    let label: LocalizedStringKey
     let icon: Icon
     @ViewBuilder var content: Content
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        Group {
-            if typeSize.isAccessibilitySize {
-                // 文字を大きくしているときは、ラベルを上に置く（横に並べるとラベルが折れる）。
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(label).font(.footnote.weight(.semibold)).foregroundStyle(Brand.faint)
-                    content.frame(maxWidth: .infinity, alignment: .leading)
-                }
-            } else {
-                HStack(spacing: 12) {
-                    Text(label).font(.footnote.weight(.semibold)).foregroundStyle(Brand.faint)
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                        .frame(width: 48, alignment: .leading)
-                    icon
-                    content.frame(maxWidth: .infinity, alignment: .leading)
-                }
+        // 見出し語は値の上に小さく置く。値（長いドメインなど）に横幅をすべて使わせるため。
+        HStack(alignment: .top, spacing: 12) {
+            icon.padding(.top, 2)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(label).font(.caption.weight(.semibold)).foregroundStyle(Brand.faint)
+                content.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 13)
@@ -520,8 +578,8 @@ struct SiteRow: View {
 
 /// 「暗い金庫」の区画（小さな見出し + カード + 補足）。
 struct VaultSection<Content: View>: View {
-    var header: String? = nil
-    var footer: String? = nil
+    var header: LocalizedStringKey? = nil
+    var footer: LocalizedStringKey? = nil
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -556,11 +614,11 @@ struct CodeDisplay: View {
 /// 手順の 1 行（番号つき）。
 struct StepRow: View {
     let number: Int
-    let text: String
+    let text: LocalizedStringKey
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text("\(number)").font(.caption.bold().monospacedDigit())
+            Text(number, format: .number).font(.caption.bold().monospacedDigit())
                 .foregroundStyle(Brand.brandText)
                 .frame(width: 22, height: 22)
                 .background(Brand.brandSoft, in: Circle())
@@ -572,7 +630,7 @@ struct StepRow: View {
 
 /// 「待っています」の 1 行。
 struct WaitingRow: View {
-    let text: String
+    let text: LocalizedStringKey
 
     var body: some View {
         HStack(spacing: 8) {
@@ -617,7 +675,7 @@ struct ApprovalButton: View {
         .buttonStyle(IconButtonStyle())
         .overlay(alignment: .topTrailing) {
             if count > 0 {
-                Text("\(count)").font(.caption2.bold().monospacedDigit()).foregroundStyle(.white)
+                Text(count, format: .number).font(.caption2.bold().monospacedDigit()).foregroundStyle(.white)
                     .frame(minWidth: 18, minHeight: 18)
                     .background(Color(red: 0.86, green: 0.27, blue: 0.22), in: Capsule())
                     .offset(x: 5, y: -5)

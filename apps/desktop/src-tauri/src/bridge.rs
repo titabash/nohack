@@ -99,7 +99,13 @@ pub fn plan(
     let Some(id) = id else {
         let items = matching
             .into_iter()
-            .map(|i| MatchedItem { id: i.id, title: i.title, username: i.username })
+            .map(|i| MatchedItem {
+                brand: crate::site_icons::brand(&i.url).map(|b| browser_protocol::BrandMark { path: b.path, fg: b.fg, bg: b.bg }),
+                icon: crate::site_icons::data_url(&i.icon),
+                id: i.id.clone(),
+                title: i.title.clone(),
+                username: i.username.clone(),
+            })
             .collect();
         return Plan::Respond(Response::Items { items });
     };

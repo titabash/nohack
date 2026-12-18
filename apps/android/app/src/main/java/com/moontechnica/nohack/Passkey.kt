@@ -81,7 +81,7 @@ private fun withTestbed(allowlist: String, info: CallingAppInfo): String {
  */
 fun verifyCaller(context: Context, info: CallingAppInfo, rpId: String, type: String, challenge: String, providedHash: ByteArray?): Caller {
     if (!Regex("^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$").matches(rpId) || !rpId.contains('.')) {
-        throw PasskeyRefused("サイトを確かめられません", "サイトの名前（$rpId）が正しくありません。")
+        throw PasskeyRefused(context.getString(R.string.site_unverified), context.getString(R.string.bad_rp, rpId))
     }
     val origin: String
     if (info.isOriginPopulated()) {
@@ -89,26 +89,26 @@ fun verifyCaller(context: Context, info: CallingAppInfo, rpId: String, type: Str
         val allowlist = try {
             context.assets.open("passkey_privileged_apps.json").bufferedReader().use { it.readText() }
         } catch (e: Exception) {
-            throw PasskeyRefused("このブラウザには未対応です", "ブラウザからのパスキーには、まだ対応していません。")
+            throw PasskeyRefused(context.getString(R.string.browser_unsupported), context.getString(R.string.browser_passkeys_unsupported))
         }
         origin = try {
             info.getOrigin(withTestbed(allowlist, info))
         } catch (e: Exception) {
             null
-        } ?: throw PasskeyRefused("このブラウザには未対応です", "「${info.packageName}」は、確認済みのブラウザの一覧にありません。")
+        } ?: throw PasskeyRefused(context.getString(R.string.browser_unsupported), context.getString(R.string.browser_not_listed, info.packageName))
         val host = try { URL(origin).host.lowercase() } catch (e: Exception) { "" }
         if (host != rpId && !host.endsWith(".$rpId")) {
-            throw PasskeyRefused("サイトが一致しません", "開いているページ（$host）は、$rpId のものではありません。")
+            throw PasskeyRefused(context.getString(R.string.site_mismatch), context.getString(R.string.site_mismatch_text, host, rpId))
         }
         if (providedHash != null) return Caller(providedHash, null)
     } else {
         // ふつうのアプリ。サイトが「このアプリは自分のもの」と公開しているかを確かめる。
         val signers = info.signingInfoCompat.apkContentsSigners
-        if (signers.size != 1) throw PasskeyRefused("アプリを確かめられません", "アプリの署名を確かめられませんでした。")
+        if (signers.size != 1) throw PasskeyRefused(context.getString(R.string.app_unverified), context.getString(R.string.app_signature))
         val fingerprint = sha256(signers[0].toByteArray())
         val trustedForTesting = BuildConfig.DEBUG && info.packageName == TESTBED
         if (!trustedForTesting && !siteVouchesFor(rpId, info.packageName, fingerprint)) {
-            throw PasskeyRefused("アプリを確かめられません", "$rpId は、このアプリ（${info.packageName}）を自分のアプリとして公開していません。")
+            throw PasskeyRefused(context.getString(R.string.app_unverified), context.getString(R.string.app_not_vouched, rpId, info.packageName))
         }
         origin = "android:apk-key-hash:" + b64(fingerprint)
     }

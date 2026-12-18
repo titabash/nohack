@@ -26,6 +26,7 @@ import androidx.autofill.inline.v1.InlineSuggestionUi
  */
 class NoHackAutofillService : AutofillService() {
     override fun onFillRequest(request: FillRequest, cancel: CancellationSignal, callback: FillCallback) {
+        syncCoreLanguage(this)
         val structure = request.fillContexts.lastOrNull()?.structure
         val fields = structure?.let { findLoginFields(it) }
         // 自分の画面と、ログインの欄がない画面には何も出さない。
@@ -39,7 +40,7 @@ class NoHackAutofillService : AutofillService() {
         val inline = request.inlineSuggestionsRequest?.inlinePresentationSpecs?.firstOrNull()?.let { inlineRow(this, it, open) }
         // 候補は 1 件だけ出す。中身は空で、押すと AutofillActivity が開き、そこで選んだ項目がそのまま入力される
         // （応答全体に本人確認を付ける形だと、選んだ項目がすぐには入力されない）。
-        val label = row(this, LABEL)
+        val label = row(this, getString(R.string.autofill_label))
         @Suppress("DEPRECATION")
         val dataset = Dataset.Builder().apply {
             for (id in fields.ids) {
@@ -55,8 +56,6 @@ class NoHackAutofillService : AutofillService() {
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) = callback.onSuccess()
 
     companion object {
-        const val LABEL = "NoHack で入力"
-
         fun row(context: Context, title: String) =
             RemoteViews(context.packageName, R.layout.autofill_row).apply { setTextViewText(R.id.autofill_title, title) }
 
@@ -67,7 +66,7 @@ class NoHackAutofillService : AutofillService() {
         fun inlineRow(context: Context, spec: InlinePresentationSpec, open: PendingIntent): InlinePresentation? {
             if (!UiVersions.getVersions(spec.style).contains(UiVersions.INLINE_UI_VERSION_1)) return null
             val slice: Slice = InlineSuggestionUi.newContentBuilder(open)
-                .setTitle(LABEL)
+                .setTitle(context.getString(R.string.autofill_label))
                 .setStartIcon(Icon.createWithResource(context, R.drawable.mark))
                 .build().slice
             return InlinePresentation(slice, spec, false)

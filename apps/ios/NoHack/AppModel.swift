@@ -35,7 +35,7 @@ final class AppModel: ObservableObject {
             let status = vault!.status()
             screen = status.exists ? .locked : .setup
         } catch {
-            self.error = "データ置き場を開けません。"
+            self.error = String(localized: "データ置き場を開けません。")
         }
     }
 
@@ -83,7 +83,7 @@ final class AppModel: ObservableObject {
             case .Failed(let message): error = message
             }
         } catch {
-            self.error = "操作に失敗しました。"
+            self.error = String(localized: "操作に失敗しました。")
         }
         return nil
     }
@@ -97,6 +97,7 @@ final class AppModel: ObservableObject {
         guard await run({ try $0.unlock() }) != nil else { return }
         screen = .list
         await reload()
+        fetchIcons()
     }
 
     func reload() async {
@@ -113,6 +114,32 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// ロゴもアイコンもない項目について、サイトからアイコンを取ってくる（画面は止めない）。
+    /// 保存できたら一覧を読み直す。取りに行く条件と守りは `SiteIconFetcher` に書いてある。
+    func fetchIcons() {
+        #if DEBUG
+        if Preview.active { return }
+        #endif
+        guard let vault, screen == .list else { return }
+        let targets = items.filter { $0.brand == nil && $0.icon.isEmpty }
+        guard !targets.isEmpty else { return }
+        Task { [weak self] in
+            let stored = await SiteIconFetcher.shared.fetch(targets) { id, bytes in
+                // ロックされていたら（Locked）保存しない。画像として使えなければ false。
+                await Task.detached { (try? vault.setIcon(id: id, bytes: bytes)) ?? false }.value
+            }
+            if stored { await self?.refreshIcons() }
+        }
+    }
+
+    /// アイコンを付けたあとに、一覧だけを読み直す（作業中の表示や他の操作は止めない）。
+    private func refreshIcons() async {
+        guard let vault, screen == .list else { return }
+        if let list = try? await Task.detached(operation: { try vault.list() }).value, screen == .list {
+            items = list
+        }
+    }
+
     func recover(_ shares: [String]) async {
         guard let info = await run({ try $0.recover(shares: shares) }) else { return }
         showRecovery(info)
@@ -123,7 +150,7 @@ final class AppModel: ObservableObject {
             if let id { try vault.update(id: id, form: form) } else { _ = try vault.add(form: form) }
             return true
         }
-        if ok == true { await reload() }
+        if ok == true { await reload(); fetchIcons() }
         return ok == true
     }
 
@@ -140,7 +167,7 @@ final class AppModel: ObservableObject {
     func copyCode(_ id: String) async {
         guard let code = await totpCode(id) else { return }
         // 残りわずかのコードは、貼る前に切れやすい。次のコードまで待たずに、残り時間を知らせる。
-        copy(code.code, label: code.secondsLeft <= 5 ? "確認コード（あと \(code.secondsLeft) 秒）" : "確認コード", clearAfter: 30)
+        copy(code.code, label: code.secondsLeft <= 5 ? String(localized: "確認コード（あと \(code.secondsLeft) 秒）") : String(localized: "確認コード"), clearAfter: 30)
     }
 
     func passkeys(of itemId: String) async -> [PasskeyInfo] {
@@ -164,7 +191,7 @@ final class AppModel: ObservableObject {
             screen = .list
             var places: [String] = []
             for name in info.storedIn where !places.contains(name) { places.append(name) }
-            flash("復旧の準備ができました（保存先: \(places.joined(separator: "、"))）。控えるものはありません。")
+            flash(String(localized: "復旧の準備ができました（保存先: \(places.formatted(.list(type: .and)))）。控えるものはありません。"))
             Task { await reload() }
         } else {
             screen = .shares(info)
@@ -173,18 +200,19 @@ final class AppModel: ObservableObject {
 
     // MARK: コピー
 
+    /// `label` は「パスワード」など、いまの言語の文（`String(localized:)`）。
     func copy(_ text: String, label: String, clearAfter: TimeInterval = 30) {
         // 他の端末へ共有されず、一定時間で消えるようにして、クリップボードに置く。
         UIPasteboard.general.setItems(
             [[UTType.plainText.identifier: text]],
             options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(clearAfter)]
         )
-        flash("\(label)をコピーしました。\(Int(clearAfter)) 秒後に消去します。")
+        flash(String(localized: "\(label)をコピーしました。\(Int(clearAfter)) 秒後に消去します。"))
     }
 
     func copyPassword(_ id: String) async {
         guard let secret = await secret(id) else { return }
-        copy(secret.password, label: "パスワード")
+        copy(secret.password, label: String(localized: "パスワード"))
     }
 
     func flash(_ message: String) {

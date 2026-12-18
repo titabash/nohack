@@ -54,6 +54,9 @@ internal fun dataDir(app: Application) = File(app.noBackupFilesDir, "vault")
 /** ClipDescription.EXTRA_IS_SENSITIVE（Android 13 で名前が付いた）。12 では無視されるだけ。 */
 private const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
 
+/** アプリの表示言語での文言。 */
+internal fun AndroidViewModel.str(id: Int, vararg args: Any): String = getApplication<Application>().getString(id, *args)
+
 class AppModel(app: Application) : AndroidViewModel(app) {
     var screen by mutableStateOf<Screen>(Screen.Loading)
         private set
@@ -76,7 +79,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             vault = v
             screen = if (v.status().exists) Screen.Locked else Screen.Setup
         } catch (e: Exception) {
-            error = "データ置き場を開けません。"
+            error = app.getString(R.string.error_storage)
         }
     }
 
@@ -97,6 +100,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     /** 施錠する。`manual` は利用者が押したとき。その場で本人確認を始めたりはしない（前面に戻ったときだけ始める）。 */
     fun lockNow(manual: Boolean = false) {
+        iconJob?.cancel()
+        iconJob = null
         vault?.lock()
         items = emptyList()
         if (screen == Screen.List) screen = Screen.Locked
@@ -129,7 +134,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         } catch (e: MobileException.Failed) {
             error = e.detail
         } catch (e: Exception) {
-            error = "操作に失敗しました。"
+            error = str(R.string.error_failed)
         } finally {
             busy = false
         }
@@ -145,6 +150,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         core { it.unlock() } ?: return@launch
         screen = Screen.List
         reload()
+        fetchIcons()
     }
 
     suspend fun reload() {
@@ -160,8 +166,36 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun save(id: String?, form: ItemForm): Boolean {
         val ok = core { v -> if (id != null) v.update(id, form) else v.add(form).let { } } != null
-        if (ok) reload()
+        if (ok) {
+            reload()
+            fetchIcons()
+        }
         return ok
+    }
+
+    private var iconJob: Job? = null
+
+    /**
+     * ロゴもアイコンも無い項目のサイトから、アイコンを取りに行く（画面は止めない）。
+     * 付けられたサイトがあるたびに、一覧を静かに読み直す。
+     */
+    private fun fetchIcons() {
+        val v = vault ?: return
+        val snapshot = items
+        // 走っている途中なら、終わってから見る（同じサイトは二度取りに行かない）。
+        val previous = iconJob
+        iconJob = viewModelScope.launch {
+            previous?.join()
+            SiteIcons.fill(v, snapshot) { withContext(Dispatchers.Main) { quietReload() } }
+        }
+    }
+
+    /** 画面の「処理中」を立てずに一覧だけ読み直す。施錠などで読めなければ何もしない。 */
+    private suspend fun quietReload() {
+        val v = vault ?: return
+        if (screen != Screen.List) return
+        val list = try { withContext(Dispatchers.IO) { v.list() } } catch (e: Exception) { return }
+        if (screen == Screen.List) items = list
     }
 
     suspend fun delete(id: String): Boolean {
@@ -187,7 +221,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     private fun showRecovery(info: RecoveryInfo) {
         if (info.manual.isEmpty()) {
             screen = Screen.List
-            flash("復旧の準備ができました（保存先: ${info.storedIn.distinct().joinToString("、")}）。控えるものはありません。")
+            flash(str(R.string.recovery_ready, info.storedIn.distinct().joinToString(str(R.string.list_separator))))
             refresh()
         } else {
             screen = Screen.Shares(info)
@@ -212,19 +246,19 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
         clearClipboard = clear
         main.postDelayed(clear, clearAfter * 1000L)
-        flash("${label}をコピーしました。$clearAfter 秒後に消去します。")
+        flash(getApplication<Application>().resources.getQuantityString(R.plurals.copied_clears, clearAfter, label, clearAfter))
     }
 
     fun copyPassword(id: String) = viewModelScope.launch {
         val secret = secret(id) ?: return@launch
-        copy(secret.password, "パスワード")
+        copy(secret.password, str(R.string.label_password))
     }
 
     fun copyCode(id: String) = viewModelScope.launch {
         val code = totpCode(id) ?: return@launch
         // 残りわずかのコードは、貼る前に切れやすい。次のコードまで待たずに、残り時間を知らせる。
         val left = code.secondsLeft.toInt()
-        copy(code.code, if (left <= 5) "確認コード（あと $left 秒）" else "確認コード", 30)
+        copy(code.code, if (left <= 5) str(R.string.label_2fa_code_left, left) else str(R.string.label_2fa_code), 30)
     }
 
     fun flash(message: String) {
@@ -269,6 +303,8 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
     private val device: ApprovalDevice? = try { ApprovalDevice(File(dataDir(app), "approval").path) } catch (e: Exception) { null }
     private var poller: Job? = null
     private var previewing = false
+    /** 最後に出した、問い合わせの失敗の知らせ。 */
+    private var pollError: String? = null
 
     /** 検証用: 見本の状態を出す。パソコンには問い合わせない（確認用のビルドだけ）。 */
     fun preview(next: PairState, items: List<PendingApproval> = emptyList(), note: String? = null, working: Boolean = false) {
@@ -308,7 +344,7 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
     private fun text(e: Exception): String? = when (e) {
         is MobileException.Cancelled -> null
         is MobileException.Failed -> e.detail
-        else -> "操作に失敗しました。"
+        else -> str(R.string.error_failed)
     }
 
     private suspend fun <T> io(work: (ApprovalDevice) -> T): T = withContext(Dispatchers.IO) { work(device!!) }
@@ -321,15 +357,15 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
                 when (io { it.pairingPhase() }) {
                     PairingPhase.CONFIRMED -> {
                         state = PairState.Paired
-                        message = "パソコンとの登録が完了しました。"
+                        message = str(R.string.pair_done)
                     }
                     PairingPhase.REJECTED -> {
                         state = PairState.Unpaired
-                        message = "パソコンで登録が拒否されました。"
+                        message = str(R.string.pair_rejected)
                     }
                     PairingPhase.UNKNOWN -> {
                         state = PairState.Unpaired
-                        message = "このペアリングは期限切れです。もう一度やり直してください。"
+                        message = str(R.string.pair_expired)
                         io { it.forget() }
                     }
                     PairingPhase.WAITING -> state = PairState.Pairing(s.sas)
@@ -340,10 +376,12 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
             PairState.Paired -> try {
                 val now = System.currentTimeMillis().toULong()
                 pending = io { it.pending() }.filter { it.expiresAtMs > now && it.requestId !in handled }
-                if (message?.startsWith("パソコンに接続") == true) message = null
+                // 問い合わせの失敗（つながらないなど）の知らせは、つながったら消す。
+                if (message != null && message == pollError) message = null
+                pollError = null
             } catch (e: Exception) {
                 pending = emptyList()
-                text(e)?.let { message = it }
+                text(e)?.let { message = it; pollError = it }
             }
         }
     }

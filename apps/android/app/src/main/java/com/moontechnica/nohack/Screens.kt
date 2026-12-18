@@ -62,6 +62,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -131,19 +132,19 @@ fun SetupScreen(model: AppModel) {
     FillColumn(Modifier.topGlow(520.dp).safeDrawingPadding().padding(horizontal = 24.dp)) {
         Spacer(Modifier.weight(1f).heightIn(min = 96.dp))
         GlowRing(112.dp) { MarkImage(50.dp) }
-        Text("鍵は、あなたの端末だけに。", Modifier.padding(top = 48.dp), color = p.text, style = Type.title, textAlign = TextAlign.Center)
+        Text(stringResource(R.string.setup_title), Modifier.padding(top = 48.dp), color = p.text, style = Type.title, textAlign = TextAlign.Center)
         Text(
-            "パスワードもパスキーも、指紋や顔で守ります。\n運営元にも、AI にも預けません。",
+            stringResource(R.string.setup_text),
             Modifier.padding(top = 10.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center,
         )
         Spacer(Modifier.weight(1f).heightIn(min = 28.dp))
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-            Feature(Icons.Outlined.Fingerprint, "専用のパスワードはありません", "指紋や顔、または端末の画面ロックで解除します。")
-            Feature(Icons.Outlined.Memory, "鍵はこの端末の中だけ", "端末の鍵ストアで守り、外には出しません。")
-            Feature(Icons.Outlined.SwapHoriz, "機種変更にも備える", "復旧断片を控えて、別々の場所に保管します。")
+            Feature(Icons.Outlined.Fingerprint, stringResource(R.string.feature_no_master_title), stringResource(R.string.unlock_methods))
+            Feature(Icons.Outlined.Memory, stringResource(R.string.feature_device_title), stringResource(R.string.feature_device_text))
+            Feature(Icons.Outlined.SwapHoriz, stringResource(R.string.feature_recovery_title), stringResource(R.string.feature_recovery_text))
         }
         Spacer(Modifier.weight(1f).heightIn(min = 28.dp))
-        PrimaryButton(if (model.busy) "準備しています…" else "始める", enabled = !model.busy, loading = model.busy) { model.create() }
+        PrimaryButton(if (model.busy) stringResource(R.string.preparing) else stringResource(R.string.get_started), enabled = !model.busy, loading = model.busy) { model.create() }
         Spacer(Modifier.height(16.dp))
     }
 }
@@ -183,21 +184,21 @@ fun SharesScreen(model: AppModel, info: RecoveryInfo) {
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 20.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Text("復旧断片を控えてください", color = p.text, style = Type.title)
-            Text("端末を失ったときに、この断片で復旧します。紙に書くなどして、別々の場所に保管してください。", color = p.muted, style = Type.sub)
+            Text(stringResource(R.string.shares_title), color = p.text, style = Type.title)
+            Text(stringResource(R.string.shares_text), color = p.muted, style = Type.sub)
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.warn.copy(alpha = 0.12f)).border(1.dp, p.warn.copy(alpha = 0.25f), RoundedCornerShape(14.dp)).padding(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Icon(Icons.Filled.Warning, null, tint = p.warn, modifier = Modifier.padding(top = 1.dp).size(18.dp))
-                Text("この画面を閉じると、二度と表示できません。", Modifier.weight(1f), color = p.warn, style = Type.foot, fontWeight = FontWeight.Medium)
+                Text(stringResource(R.string.shares_warning), Modifier.weight(1f), color = p.warn, style = Type.foot, fontWeight = FontWeight.Medium)
             }
             info.manual.forEachIndexed { index, share ->
                 Column(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.surface).border(1.dp, p.line, RoundedCornerShape(14.dp)).padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("断片 ${index + 1} / ${info.manual.size}", color = p.faint, style = Type.label)
+                    Text(stringResource(R.string.share_n_of, index + 1, info.manual.size), color = p.faint, style = Type.label)
                     SelectionContainer { Text(share, color = p.text, style = Type.sub, fontFamily = FontFamily.Monospace) }
                 }
             }
@@ -208,10 +209,10 @@ fun SharesScreen(model: AppModel, info: RecoveryInfo) {
                     .toggleable(confirmed, role = Role.Switch) { haptics.tick(); confirmed = it }.padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("すべて控えて、別々の場所に保管します", Modifier.weight(1f).padding(end = 12.dp), color = p.text, style = Type.sub)
+                Text(stringResource(R.string.shares_confirm), Modifier.weight(1f).padding(end = 12.dp), color = p.text, style = Type.sub)
                 Switch(confirmed, null, colors = SwitchDefaults.colors(checkedTrackColor = p.accent, checkedThumbColor = p.onBrand, checkedBorderColor = p.brand, uncheckedTrackColor = p.fill, uncheckedThumbColor = p.muted, uncheckedBorderColor = p.line))
             }
-            PrimaryButton("続ける", enabled = confirmed) {
+            PrimaryButton(stringResource(R.string.continue_), enabled = confirmed) {
                 model.go(Screen.List)
                 model.refresh()
             }
@@ -229,12 +230,12 @@ fun LockedScreen(model: AppModel, approval: ApprovalModel) {
         FillColumn(Modifier.padding(horizontal = 24.dp)) {
             Spacer(Modifier.weight(1f).heightIn(min = 104.dp))
             GlowRing(112.dp) { MarkImage(50.dp) }
-            Text("ロックされています", Modifier.padding(top = 46.dp), color = p.text, style = Type.title, textAlign = TextAlign.Center)
-            Text("指紋や顔、または端末の画面ロックで解除します。", Modifier.padding(top = 8.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
+            Text(stringResource(R.string.locked_title), Modifier.padding(top = 46.dp), color = p.text, style = Type.title, textAlign = TextAlign.Center)
+            Text(stringResource(R.string.unlock_methods), Modifier.padding(top = 8.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
             Spacer(Modifier.weight(1f).heightIn(min = 28.dp))
-            PrimaryButton(if (model.busy) "本人確認を待っています…" else "ロックを解除", icon = Icons.Outlined.Fingerprint, enabled = !model.busy, loading = model.busy) { model.unlock() }
+            PrimaryButton(if (model.busy) stringResource(R.string.waiting_verification) else stringResource(R.string.unlock), icon = Icons.Outlined.Fingerprint, enabled = !model.busy, loading = model.busy) { model.unlock() }
             Spacer(Modifier.height(6.dp))
-            LinkButton("解除できないときは、復旧断片で復旧") { model.go(Screen.Recover) }
+            LinkButton(stringResource(R.string.recover_link)) { model.go(Screen.Recover) }
             Spacer(Modifier.height(10.dp))
         }
     }
@@ -247,21 +248,21 @@ fun RecoverScreen(model: AppModel) {
     var second by remember { mutableStateOf("") }
     BackHandler { model.go(Screen.Locked) }
     Column(Modifier.fillMaxSize().topGlow(300.dp, 0.5f).safeDrawingPadding()) {
-        TopBar("復旧", leading = { BarButton(Icons.AutoMirrored.Outlined.ArrowBack, "戻る") { model.go(Screen.Locked) } })
+        TopBar(stringResource(R.string.recover_title), leading = { BarButton(Icons.AutoMirrored.Outlined.ArrowBack, stringResource(R.string.back)) { model.go(Screen.Locked) } })
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 8.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Text("控えておいた復旧断片で、この端末の Vault を開き直します。", color = p.text, style = Type.sub)
+            Text(stringResource(R.string.recover_text), color = p.text, style = Type.sub)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Bullet("復旧すると、古い断片は使えなくなります。")
-                Bullet("代わりに、新しい断片が発行されます。")
+                Bullet(stringResource(R.string.recover_bullet_old))
+                Bullet(stringResource(R.string.recover_bullet_new))
             }
-            ShareField("1 個目の断片", "nhr1-…", first) { first = it }
-            ShareField("2 個目の断片", "この端末に残っていれば不要", second) { second = it }
+            ShareField(stringResource(R.string.share_first), stringResource(R.string.share_hint), first) { first = it }
+            ShareField(stringResource(R.string.share_second), stringResource(R.string.share_second_hint), second) { second = it }
         }
         Box(Modifier.padding(horizontal = 20.dp).padding(top = 8.dp, bottom = 16.dp)) {
-            PrimaryButton(if (model.busy) "復旧しています…" else "復旧する", enabled = !model.busy && first.isNotBlank(), loading = model.busy) { model.recover(listOf(first, second)) }
+            PrimaryButton(if (model.busy) stringResource(R.string.recovering) else stringResource(R.string.recover_action), enabled = !model.busy && first.isNotBlank(), loading = model.busy) { model.recover(listOf(first, second)) }
         }
     }
 }

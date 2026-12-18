@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use hardware_security::{KeyProtection, PlatformKeys};
+use i18n::tr;
 use p2p_transport::{
     addr_from_bytes, addr_to_bytes, parse_pairing_code, Connectivity, EndpointAddr, IrohNetwork, P2pNode,
 };
@@ -37,7 +38,9 @@ pub struct Opened {
     /// 確認コード（TOTP）の設定。なければ空。
     pub totp: Zeroizing<String>,
 }
-const UNLOCK_REASON: &str = "Vault のロックを解除";
+fn unlock_reason() -> &'static str {
+    tr!("Vault のロックを解除", "unlock your vault")
+}
 
 /// 画面に出す構成の提案。
 #[derive(Clone, Serialize)]
@@ -62,21 +65,41 @@ fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 fn message(e: SyncError) -> String {
     match e {
         SyncError::Locked => "locked".into(),
-        SyncError::NotFound => "項目が見つかりません。".into(),
+        SyncError::NotFound => tr!("項目が見つかりません。", "Item not found.").into(),
         SyncError::NoPeerAgreed => {
-            "他の端末の協力を得られませんでした。もう 1 台の端末で NoHack が起動しているか確かめてください。".into()
+            tr!(
+                "他の端末の協力を得られませんでした。もう 1 台の端末で NoHack が起動しているか確かめてください。",
+                "Couldn't get help from your other devices. Make sure NoHack is running on at least one other device."
+            )
+            .into()
         }
-        SyncError::Unreachable(_) => "他の端末に接続できませんでした。相手の端末で NoHack が起動しているか確かめてください。".into(),
+        SyncError::Unreachable(_) => tr!(
+            "他の端末に接続できませんでした。相手の端末で NoHack が起動しているか確かめてください。",
+            "Couldn't reach your other device. Make sure NoHack is running on it."
+        )
+        .into(),
         SyncError::Refused { refusal: Refusal::RosterNotApproved, .. } => {
-            "他の端末がまだこの構成を承認していません。各端末で確認コードを確かめて「承認」を押してください。".into()
+            tr!(
+                "他の端末がまだこの構成を承認していません。各端末で確認コードを確かめて「承認」を押してください。",
+                "Your other devices haven't approved this setup yet. Check the code on each device and click Approve."
+            )
+            .into()
         }
-        SyncError::Refused { refusal: Refusal::Denied, .. } => "他の端末が要求を拒否しました。".into(),
-        SyncError::Refused { .. } => "他の端末が要求を受け付けませんでした。".into(),
-        SyncError::TranscriptMismatch => "端末の間で鍵の作成結果が一致しませんでした。最初からやり直してください。".into(),
-        SyncError::InvalidRoster | SyncError::NotInRoster => "端末の構成が正しくありません。".into(),
-        SyncError::Hardware => format!("本人確認が完了しなかったか、{} の操作に失敗しました。", crate::platform::KEY_STORE),
-        SyncError::NotReady => "まだ準備ができていません。".into(),
-        _ => "処理に失敗しました。".into(),
+        SyncError::Refused { refusal: Refusal::Denied, .. } => tr!("他の端末が要求を拒否しました。", "Your other device denied the request.").into(),
+        SyncError::Refused { .. } => tr!("他の端末が要求を受け付けませんでした。", "Your other device didn't accept the request.").into(),
+        SyncError::TranscriptMismatch => tr!(
+            "端末の間で鍵の作成結果が一致しませんでした。最初からやり直してください。",
+            "Your devices didn't end up with matching keys. Please start over."
+        )
+        .into(),
+        SyncError::InvalidRoster | SyncError::NotInRoster => tr!("端末の構成が正しくありません。", "The device setup isn't valid.").into(),
+        SyncError::Hardware => tr!(
+            "本人確認が完了しなかったか、{store} の操作に失敗しました。",
+            "Verification wasn't completed, or the {store} failed.",
+            store = crate::platform::KEY_STORE
+        ),
+        SyncError::NotReady => tr!("まだ準備ができていません。", "Not ready yet.").into(),
+        _ => tr!("処理に失敗しました。", "Something went wrong.").into(),
     }
 }
 
@@ -113,18 +136,23 @@ impl SharedMode {
 
     /// 端末の状態を読み込み（なければ作り）、通信を始める。
     pub fn start(db_path: &Path, protection: KeyProtection, connectivity: Connectivity) -> Result<Self, String> {
-        let fail = |what: &str| format!("分散モードを開始できませんでした（{what}）。");
-        let provider = || PlatformKeys::new().map_err(|_| fail(&format!("{} が使えません", crate::platform::KEY_STORE)));
-        let store = Store::open(db_path).map_err(|_| fail("データベース"))?;
-        let mut node = match Node::load(provider()?, &store).map_err(|_| fail("保存された状態を読めません"))? {
+        let fail = |what: &str| tr!("分散モードを開始できませんでした（{what}）。", "Couldn't start multi-device mode ({what}).", what = what);
+        let provider = || {
+            PlatformKeys::new().map_err(|_| {
+                fail(&tr!("{store} が使えません", "{store} unavailable", store = crate::platform::KEY_STORE))
+            })
+        };
+        let database = || fail(tr!("データベース", "database"));
+        let store = Store::open(db_path).map_err(|_| database())?;
+        let mut node = match Node::load(provider()?, &store).map_err(|_| fail(tr!("保存された状態を読めません", "can't read saved state")))? {
             Some(node) => node,
             None => {
-                let node = Node::new(provider()?, protection, &mut OsRng).map_err(|_| fail("鍵の作成"))?;
-                node.save(&store, &mut OsRng).map_err(|_| fail("状態の保存"))?;
+                let node = Node::new(provider()?, protection, &mut OsRng).map_err(|_| fail(tr!("鍵の作成", "creating keys")))?;
+                node.save(&store, &mut OsRng).map_err(|_| fail(tr!("状態の保存", "saving state")))?;
                 node
             }
         };
-        node.attach_store(Store::open(db_path).map_err(|_| fail("データベース"))?);
+        node.attach_store(Store::open(db_path).map_err(|_| database())?);
         let seed = *node.identity_seed();
         let revision = node.revision();
 
@@ -142,12 +170,12 @@ impl SharedMode {
             .worker_threads(2)
             .enable_all()
             .build()
-            .map_err(|_| fail("通信の準備"))?;
+            .map_err(|_| fail(tr!("通信の準備", "preparing the network")))?;
         let p2p = match off_runtime(|| runtime.block_on(P2pNode::spawn(node, &seed, connectivity))) {
             Ok(p2p) => p2p,
             Err(_) => {
                 runtime.shutdown_background();
-                return Err(fail("通信の開始"));
+                return Err(fail(tr!("通信の開始", "starting the network")));
             }
         };
         Ok(Self {
@@ -221,14 +249,23 @@ impl SharedMode {
     pub fn propose(&self, codes: &[String]) -> Result<String, String> {
         let others: Vec<_> = codes
             .iter()
-            .map(|c| parse_pairing_code(c).ok_or("端末コードの形式が正しくありません。コピーし直してください。".to_string()))
+            .map(|c| {
+                parse_pairing_code(c).ok_or(
+                    tr!("端末コードの形式が正しくありません。コピーし直してください。", "That device code isn't valid. Copy it again.")
+                        .to_string(),
+                )
+            })
             .collect::<Result<_, _>>()?;
         if others.is_empty() || others.len() > 4 {
-            return Err("他の端末のコードを 1〜4 個入力してください。".into());
+            return Err(tr!("他の端末のコードを 1〜4 個入力してください。", "Enter 1 to 4 codes from your other devices.").into());
         }
         let me = self.p2p.device_id();
         if others.iter().any(|o| o.device == me) {
-            return Err("この端末自身のコードが含まれています。他の端末のコードを入力してください。".into());
+            return Err(tr!(
+                "この端末自身のコードが含まれています。他の端末のコードを入力してください。",
+                "That's this device's own code. Enter codes from your other devices."
+            )
+            .into());
         }
         let mut vault_id = [0u8; 16];
         OsRng.fill_bytes(&mut vault_id);
@@ -251,7 +288,7 @@ impl SharedMode {
                     Response::Accepted => {}
                     // 既に同じ提案を受け取っている端末は「拒否」を返すが、やり直しとしては問題ない。
                     Response::Refused(Refusal::Denied) => {}
-                    _ => return Err("他の端末が提案を受け取れませんでした。".to_string()),
+                    _ => return Err(tr!("他の端末が提案を受け取れませんでした。", "Your other device couldn't receive the setup.").to_string()),
                 }
             }
             Ok(())
@@ -293,8 +330,9 @@ impl SharedMode {
 
     /// この端末を、人がいない状態で動かす端末にする（鍵を作る前に、端末の鍵を本人確認なしで作ったときだけ呼ぶ）。
     pub fn mark_unattended(&self) -> Result<(), String> {
-        let store = Store::open(&self.db_path).map_err(|_| "設定を保存できませんでした。".to_string())?;
-        store.set_header(UNATTENDED_KEY, &[1]).map_err(|_| "設定を保存できませんでした。".to_string())
+        let failed = |_| tr!("設定を保存できませんでした。", "Couldn't save the setting.").to_string();
+        let store = Store::open(&self.db_path).map_err(failed)?;
+        store.set_header(UNATTENDED_KEY, &[1]).map_err(failed)
     }
 
     /// 人がいない状態で動かす端末か。
@@ -305,7 +343,13 @@ impl SharedMode {
     /// 無人の端末なら、一覧を開いておく（本人確認は出ない）。秘密を開くには、他の端末の協力が要るまま。
     pub fn ensure_open(&self) {
         if self.is_ready() && !self.is_unlocked() && self.is_unattended() {
-            let _ = self.unlock();
+            // 失敗は 1 度だけ記録する（2 秒ごとに呼ばれるため）。
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if let Err(e) = self.unlock() {
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    eprintln!("couldn't open the unattended vault: {e}");
+                }
+            }
         }
     }
 
@@ -328,7 +372,7 @@ impl SharedMode {
         // 本人確認を待つ間は端末の状態を握らないので、他の端末からの要求には応じ続けられる。
         let opener = lock(&self.node).index_secret_opener().map_err(message)?;
         let provider = PlatformKeys::new().map_err(|_| message(SyncError::Hardware))?;
-        let secret = opener.open(&provider, UNLOCK_REASON).map_err(message)?;
+        let secret = opener.open(&provider, unlock_reason()).map_err(message)?;
         lock(&self.vault).unlock_with(secret);
         Ok(())
     }

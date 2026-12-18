@@ -107,6 +107,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "brand-icons"
+version = "0.0.0"
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -264,12 +268,16 @@ dependencies = [
 name = "desktop-ui"
 version = "0.0.0"
 dependencies = [
+ "brand-icons",
  "console_error_panic_hook",
+ "i18n",
+ "js-sys",
  "leptos",
  "serde",
  "serde-wasm-bindgen",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -541,6 +549,10 @@ dependencies = [
  "serde",
  "throw_error",
 ]
+
+[[package]]
+name = "i18n"
+version = "0.1.0"
 
 [[package]]
 name = "icu_collections"

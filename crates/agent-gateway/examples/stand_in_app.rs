@@ -99,8 +99,8 @@ impl Host for StandIn {
     fn items(&self) -> Option<Vec<Item>> {
         Some(self.items.iter().map(|(i, _)| i.clone()).collect())
     }
-    fn approve(&self, agent: &str, origin: &str, item: &Item) -> bool {
-        eprintln!("approval asked: agent={agent} origin={origin} item={} -> {}", item.title, if self.allow { "allow" } else { "deny" });
+    fn approve(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> bool {
+        eprintln!("approval asked: agent={agent} purpose={purpose:?} origin={origin} item={} -> {}", item.title, if self.allow { "allow" } else { "deny" });
         self.allow
     }
     fn password(&self, item: &Item) -> Option<String> {
@@ -110,7 +110,7 @@ impl Host for StandIn {
         let totp = totp::Totp::parse(self.find(item)?.totp.as_deref()?).ok()?;
         Some(totp.at(now()).code)
     }
-    fn passkey(&self, agent: &str, request: &Request) -> Response {
+    fn passkey(&self, agent: &str, _purpose: &str, request: &Request) -> Response {
         self.passkey_inner(agent, request).unwrap_or_else(Response::error)
     }
     fn record(&self, record: &Record) {
@@ -153,7 +153,7 @@ fn main() {
                         Request::Status if envelope.caller == extension => Response::Status { exists: true, unlocked: true },
                         // 拡張が中継した、ページのパスキーの依頼。
                         Request::PasskeyCreate { .. } | Request::PasskeyGet { .. } if envelope.caller == extension => {
-                            host.passkey("(extension)", &envelope.request)
+                            host.passkey("(extension)", "", &envelope.request)
                         }
                         _ => Response::error(ErrorCode::BadRequest),
                     }),

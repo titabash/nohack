@@ -1,0 +1,171 @@
+# Simple Icons のスラッグと、そのロゴを出すサイト（ホスト名。サブドメインにも当たる）。
+# 変えたら scripts/update-brand-icons.sh を実行して src/data.rs を作り直す。
+github github.com
+gitlab gitlab.com
+bitbucket bitbucket.org
+google google.com accounts.google.com
+gmail mail.google.com gmail.com
+youtube youtube.com
+googledrive drive.google.com
+googlecloud cloud.google.com console.cloud.google.com
+firebase firebase.google.com console.firebase.google.com
+apple apple.com appleid.apple.com icloud.com
+icloud icloud.com
+discord discord.com
+x x.com twitter.com
+facebook facebook.com
+instagram instagram.com
+threads threads.net
+line line.me
+telegram telegram.org web.telegram.org
+whatsapp whatsapp.com web.whatsapp.com
+reddit reddit.com
+tiktok tiktok.com
+pinterest pinterest.com
+tumblr tumblr.com
+mastodon mastodon.social
+bluesky bsky.app
+notion notion.so notion.com
+figma figma.com
+dropbox dropbox.com
+box box.com
+evernote evernote.com
+trello trello.com
+asana asana.com
+atlassian atlassian.com id.atlassian.com
+jira atlassian.net
+confluence confluence.atlassian.com
+linear linear.app
+clickup clickup.com
+miro miro.com
+zoom zoom.us
+googlemeet meet.google.com
+spotify spotify.com
+netflix netflix.com
+twitch twitch.tv
+steam steampowered.com steamcommunity.com
+epicgames epicgames.com
+playstation playstation.com
+paypal paypal.com
+stripe stripe.com dashboard.stripe.com
+wise wise.com
+revolut revolut.com
+coinbase coinbase.com
+binance binance.com
+shopify shopify.com
+ebay ebay.com
+etsy etsy.com
+airbnb airbnb.com airbnb.jp
+uber uber.com
+ubereats ubereats.com
+rakuten rakuten.co.jp rakuten.com
+docker docker.com hub.docker.com
+npm npmjs.com
+pypi pypi.org
+vercel vercel.com
+netlify netlify.com
+cloudflare cloudflare.com dash.cloudflare.com
+digitalocean digitalocean.com
+supabase supabase.com
+anthropic anthropic.com console.anthropic.com
+claude claude.ai
+huggingface huggingface.co
+stackoverflow stackoverflow.com
+medium medium.com
+substack substack.com
+wordpress wordpress.com
+ghost ghost.org
+1password 1password.com
+bitwarden bitwarden.com
+protonmail proton.me mail.proton.me
+proton proton.me account.proton.me
+duckduckgo duckduckgo.com
+mozilla mozilla.org accounts.firefox.com
+hubspot hubspot.com
+zendesk zendesk.com
+intercom intercom.com
+mailchimp mailchimp.com
+sentry sentry.io
+datadog datadoghq.com
+grafana grafana.com
+postman postman.com
+jetbrains jetbrains.com account.jetbrains.com
+unity unity.com
+godotengine godotengine.org
+okta okta.com
+auth0 auth0.com
+qiita qiita.com
+zenn zenn.dev
+note note.com
+hatenabookmark b.hatena.ne.jp
+pixiv pixiv.net
+niconico nicovideo.jp
+duolingo duolingo.com
+strava strava.com
+fitbit fitbit.com
+garmin garmin.com connect.garmin.com
+tesla tesla.com
+patreon patreon.com
+kofi ko-fi.com
+buymeacoffee buymeacoffee.com
+wikipedia wikipedia.org
+archiveofourown archiveofourown.org
+crunchyroll crunchyroll.com
+soundcloud soundcloud.com
+bandcamp bandcamp.com
+deezer deezer.com
+tidal tidal.com
+applemusic music.apple.com
+googleplay play.google.com
+appstore apps.apple.com
+expo expo.dev
+replit replit.com
+kaggle kaggle.com
+coursera coursera.org
+udemy udemy.com
+khanacademy khanacademy.org
+airtable airtable.com
+zapier zapier.com
+ifttt ifttt.com
+todoist todoist.com
+obsidian obsidian.md
+googlecalendar calendar.google.com
+googledocs docs.google.com
+mega mega.nz
+backblaze backblaze.com
+namecheap namecheap.com
+godaddy godaddy.com
+squarespace squarespace.com
+wix wix.com
+webflow webflow.com
+tailscale tailscale.com login.tailscale.com
+zerotier zerotier.com
+nordvpn nordvpn.com
+expressvpn expressvpn.com
+mullvad mullvad.net
+signal signal.org
+wechat wechat.com
+kakaotalk kakao.com
+naver naver.com
+samsung samsung.com account.samsung.com
+xiaomi mi.com account.xiaomi.com
+sony sony.com
+nvidia nvidia.com
+amd amd.com
+intel intel.com
+ikea ikea.com
+uniqlo uniqlo.com
+zara zara.com
+nike nike.com
+adidas adidas.com
+starbucks starbucks.com starbucks.co.jp
+mcdonalds mcdonalds.com mcdonalds.co.jp
+doordash doordash.com
+lyft lyft.com
+expedia expedia.com expedia.co.jp
+tripadvisor tripadvisor.com
+ana ana.co.jp
+googlemaps maps.google.com
+openstreetmap openstreetmap.org
+bookingdotcom booking.com
+japanairlines jal.co.jp

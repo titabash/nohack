@@ -7,10 +7,10 @@ struct QRScannerView: View {
     let cancel: () -> Void
     /// 読み取った文字列を受け付けるか。既定は 2FA の秘密鍵（otpauth など）。
     var accepts: (String) -> Bool = { (try? totpPreview(secret: $0)) != nil }
-    var title = "QR コードを読み取る"
-    var hint = "サイトの 2 段階認証の QR コードを枠に入れてください"
-    var wrongHint = "これは 2FA 用の QR コードではありません"
-    var deniedHint = "設定アプリの NoHack でカメラを許可するか、セットアップキーを入力してください。"
+    var title: LocalizedStringKey = "QR コードを読み取る"
+    var hint: LocalizedStringKey = "サイトの 2 段階認証の QR コードを枠に入れてください"
+    var wrongHint: LocalizedStringKey = "これは 2FA 用の QR コードではありません"
+    var deniedHint: LocalizedStringKey = "設定アプリの NoHack でカメラを許可するか、セットアップキーを入力してください。"
     @State private var denied = false
     @State private var wrong = false
     @State private var accepted = false

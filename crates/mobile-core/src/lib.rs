@@ -46,19 +46,27 @@ type Platform = hardware_security::PlatformKeys;
 
 // 鍵を守る仕組みについての、画面に出す文言。
 #[cfg(target_os = "android")]
-pub(crate) const KEY_STORE_FAILED: &str = "端末の鍵ストアの操作に失敗しました。";
+pub(crate) fn key_store_failed() -> &'static str {
+    i18n::tr!("端末の鍵ストアの操作に失敗しました。", "The device key store operation failed.")
+}
 #[cfg(not(target_os = "android"))]
-pub(crate) const KEY_STORE_FAILED: &str = "Secure Enclave の操作に失敗しました。";
+pub(crate) fn key_store_failed() -> &'static str {
+    i18n::tr!("Secure Enclave の操作に失敗しました。", "The Secure Enclave operation failed.")
+}
 #[cfg(all(not(test), target_os = "android"))]
-const KEY_STORE_UNAVAILABLE: &str = "端末の鍵ストアを使えません。画面ロックが設定されているか確かめてください。ソフトウェアの鍵には切り替えません。";
+fn key_store_unavailable() -> &'static str {
+    i18n::tr!("端末の鍵ストアを使えません。画面ロックが設定されているか確かめてください。ソフトウェアの鍵には切り替えません。", "The device key store is unavailable. Check that a screen lock is set. NoHack does not fall back to software keys.")
+}
 #[cfg(not(any(test, target_os = "android", all(target_os = "ios", target_abi = "sim"))))]
-const KEY_STORE_UNAVAILABLE: &str = "この端末では Secure Enclave を使えません。ソフトウェアの鍵には切り替えません。";
+fn key_store_unavailable() -> &'static str {
+    i18n::tr!("この端末では Secure Enclave を使えません。ソフトウェアの鍵には切り替えません。", "The Secure Enclave is unavailable on this device. NoHack does not fall back to software keys.")
+}
 
 fn platform() -> Result<Platform, MobileError> {
     #[cfg(any(test, all(target_os = "ios", target_abi = "sim")))]
     return Ok(Platform::default());
     #[cfg(not(any(test, all(target_os = "ios", target_abi = "sim"))))]
-    Platform::new().map_err(|_| MobileError::failed(KEY_STORE_UNAVAILABLE))
+    Platform::new().map_err(|_| MobileError::failed(key_store_unavailable()))
 }
 
 /// 端末の外の置き場所（復旧断片を預ける先）。iOS は iCloud キーチェーン。Android には、まだない。
@@ -78,7 +86,9 @@ fn everywhere<'a>(device: &'a dyn ShareStore, clouds: &'a [Box<dyn ShareStore>])
 
 /// 人が使う端末なので、使うたびに本人確認を求める（Face ID / Touch ID、使えなければパスコード）。
 const PROTECTION: KeyProtection = KeyProtection::UserVerification;
-const UNLOCK_REASON: &str = "Vault のロックを解除";
+fn unlock_reason() -> &'static str {
+    i18n::tr!("Vault のロックを解除", "Unlock your vault")
+}
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum MobileError {
@@ -105,19 +115,20 @@ impl From<VaultError> for MobileError {
         let message = match e {
             VaultError::Locked => return Self::Locked,
             VaultError::UserVerification => return Self::Cancelled,
-            VaultError::AlreadyExists => "Vault は既に作成されています。",
-            VaultError::NoVault => "Vault がまだありません。",
-            VaultError::Unlock => "この端末の鍵ではこの Vault を開けません。復旧断片で復旧してください。",
-            VaultError::NotFound => "項目が見つかりません。",
+            VaultError::AlreadyExists => i18n::tr!("Vault は既に作成されています。", "A vault already exists."),
+            VaultError::NoVault => i18n::tr!("Vault がまだありません。", "There is no vault yet."),
+            VaultError::Unlock => i18n::tr!("この端末の鍵ではこの Vault を開けません。復旧断片で復旧してください。", "This device's key cannot open this vault. Restore it with your recovery shares."),
+            VaultError::NotFound => i18n::tr!("項目が見つかりません。", "Item not found."),
+            VaultError::InvalidIcon => i18n::tr!("サイトのアイコンを読み込めませんでした。", "Could not load the site icon."),
             VaultError::Recovery(RecoveryError::MalformedShare) => {
-                "復旧断片の形式が正しくありません。書き写しの誤りがないか確かめてください。"
+                i18n::tr!("復旧断片の形式が正しくありません。書き写しの誤りがないか確かめてください。", "The recovery share is not valid. Check it for copying mistakes.")
             }
-            VaultError::Recovery(RecoveryError::NotEnoughShares { .. }) => "復旧断片が足りません。異なる断片が 2 個必要です。",
-            VaultError::Recovery(_) => "この断片ではこの Vault を復旧できません。",
-            VaultError::Corrupt(_) => "Vault のデータを検証できません。",
-            VaultError::Storage(_) => "データベースの読み書きに失敗しました。",
-            VaultError::Hardware(_) => KEY_STORE_FAILED,
-            VaultError::Passkey(_) => "パスキーの処理に失敗しました。",
+            VaultError::Recovery(RecoveryError::NotEnoughShares { .. }) => i18n::tr!("復旧断片が足りません。異なる断片が 2 個必要です。", "Not enough recovery shares. Two different shares are needed."),
+            VaultError::Recovery(_) => i18n::tr!("この断片ではこの Vault を復旧できません。", "These shares cannot restore this vault."),
+            VaultError::Corrupt(_) => i18n::tr!("Vault のデータを検証できません。", "The vault data could not be verified."),
+            VaultError::Storage(_) => i18n::tr!("データベースの読み書きに失敗しました。", "Reading or writing the database failed."),
+            VaultError::Hardware(_) => key_store_failed(),
+            VaultError::Passkey(_) => i18n::tr!("パスキーの処理に失敗しました。", "The passkey operation failed."),
         };
         Self::failed(message)
     }
@@ -138,6 +149,65 @@ pub struct Item {
     pub url: String,
     pub has_totp: bool,
     pub has_passkey: bool,
+    /// 同梱しているサービスのロゴ。あればこれを出す。
+    pub brand: Option<BrandIcon>,
+    /// サイトから取ったアイコン（64×64 の PNG）。ロゴがないときに出す。空なら頭文字の箱。
+    pub icon: Vec<u8>,
+}
+
+/// サービスのロゴ（24×24 の SVG の path と、暗い画面向けに整えた色）。
+#[derive(uniffi::Record, Clone)]
+pub struct BrandIcon {
+    pub title: String,
+    pub path: String,
+    /// ロゴの色（#RRGGBB）。
+    pub fg: String,
+    /// ロゴを置く箱の色（#RRGGBB）。
+    pub bg: String,
+}
+
+impl From<brand_icons::BrandIcon> for BrandIcon {
+    fn from(b: brand_icons::BrandIcon) -> Self {
+        Self { title: b.title, path: b.path, fg: b.fg, bg: b.bg }
+    }
+}
+
+/// URL から、同梱しているサービスのロゴを引く。通信はしない。
+#[uniffi::export]
+pub fn brand_icon(url: String) -> Option<BrandIcon> {
+    brand_icons::lookup(&url).map(Into::into)
+}
+
+/// アイコンを探しに行くページ（そのサイトの最上位、https）。社内の名前などには None。
+#[uniffi::export]
+pub fn icon_home_page(url: String) -> Option<String> {
+    site_icon::home_page(&url)
+}
+
+/// ページの HTML から、アイコンの候補の URL を、よさそうな順に返す（https だけ）。
+/// `page_url` は、転送されたあとの最終的なページの URL。
+#[uniffi::export]
+pub fn icon_candidates(page_url: String, html: String) -> Vec<String> {
+    site_icon::candidates(&page_url, &html)
+}
+
+/// 表示言語を決める（端末の言語タグ。"ja-JP"、"en-US" など）。日本語以外は英語になる。
+/// アプリが起動時に 1 回呼ぶ。呼ばなければ英語。
+#[uniffi::export]
+pub fn set_language(tag: String) {
+    i18n::set_language(&tag);
+}
+
+/// 見出しに出すサイト名（登録ドメイン。`accounts.google.com` → `google.com`）。
+#[uniffi::export]
+pub fn site_name(url: String) -> String {
+    site_icon::site_name(&url)
+}
+
+/// 取ってきてよい大きさの上限（バイト）。これを超えたら読むのをやめる。
+#[uniffi::export]
+pub fn icon_max_bytes() -> u32 {
+    site_icon::MAX_BYTES as u32
 }
 
 /// OS に登録するパスキーの情報。秘密鍵は含まない。
@@ -187,7 +257,7 @@ pub struct ItemSecret {
 /// まだ保存していない秘密鍵（QR から読んだ直後など）のコードを出して、正しいか確かめる。
 #[uniffi::export]
 pub fn totp_preview(secret: String) -> Result<TotpCode, MobileError> {
-    let t = totp::Totp::parse(secret.trim()).map_err(|_| MobileError::failed("2FA の秘密鍵の形式が正しくありません。"))?;
+    let t = totp::Totp::parse(secret.trim()).map_err(|_| MobileError::failed(i18n::tr!("2FA の秘密鍵の形式が正しくありません。", "The 2FA setup key is not valid.")))?;
     let c = t.at(now());
     Ok(TotpCode { code: c.code, seconds_left: c.seconds_left, period: c.period })
 }
@@ -255,7 +325,7 @@ impl MobileVault {
 fn input(form: ItemForm) -> Result<ItemInput, MobileError> {
     let totp = form.totp.trim().to_owned();
     if !totp.is_empty() && totp::Totp::parse(&totp).is_err() {
-        return Err(MobileError::failed("2FA の秘密鍵の形式が正しくありません。英数字の秘密鍵か、otpauth:// で始まる文字列を入れてください。"));
+        return Err(MobileError::failed(i18n::tr!("2FA の秘密鍵の形式が正しくありません。英数字の秘密鍵か、otpauth:// で始まる文字列を入れてください。", "The 2FA setup key is not valid. Enter the letters-and-digits key, or a link that starts with otpauth://.")));
     }
     Ok(ItemInput { title: form.title, username: form.username, url: form.url, password: form.password, notes: form.notes, totp })
 }
@@ -270,7 +340,7 @@ impl MobileVault {
     #[uniffi::constructor]
     pub fn new(data_dir: String) -> Result<Arc<Self>, MobileError> {
         let dir = Path::new(&data_dir).to_owned();
-        std::fs::create_dir_all(&dir).map_err(|_| MobileError::failed("データ置き場を作れません。"))?;
+        std::fs::create_dir_all(&dir).map_err(|_| MobileError::failed(i18n::tr!("データ置き場を作れません。", "Could not create the data folder.")))?;
         Ok(Arc::new(Self { dir, vault: Mutex::new(None) }))
     }
 
@@ -289,7 +359,7 @@ impl MobileVault {
     /// 本人確認（Face ID など）をして解錠する。確認の画面が出ている間は状態の鍵を握らない。
     pub fn unlock(&self) -> Result<(), MobileError> {
         let mut vault = Vault::open(&self.path(), platform()?)?;
-        vault.unlock(UNLOCK_REASON)?;
+        vault.unlock(unlock_reason())?;
         *self.lock_state() = Some(vault);
         Ok(())
     }
@@ -302,9 +372,26 @@ impl MobileVault {
         self.with_vault(|v| {
             Ok(v.list()?
                 .into_iter()
-                .map(|i| Item { id: i.id, title: i.title, username: i.username, url: i.url, has_totp: i.has_totp, has_passkey: i.has_passkey })
+                .map(|i| Item {
+                    brand: brand_icons::lookup(&i.url).map(Into::into),
+                    id: i.id,
+                    title: i.title,
+                    username: i.username,
+                    url: i.url,
+                    has_totp: i.has_totp,
+                    has_passkey: i.has_passkey,
+                    icon: i.icon,
+                })
                 .collect())
         })
+    }
+
+    /// 取ってきたサイトのアイコンを、確かめて作り直してから項目に付ける。
+    /// 画像として読めなければ false を返し、何も変えない。
+    pub fn set_icon(&self, id: String, bytes: Vec<u8>) -> Result<bool, MobileError> {
+        let Some(png) = site_icon::sanitize(&bytes) else { return Ok(false) };
+        self.with_vault(|v| v.set_icon(&id, &png, &mut OsRng))?;
+        Ok(true)
     }
 
     pub fn add(&self, form: ItemForm) -> Result<String, MobileError> {
@@ -381,7 +468,7 @@ impl MobileVault {
         })
         .and_then(|code| match code {
             Some(c) => Ok(TotpCode { code: c.code, seconds_left: c.seconds_left, period: c.period }),
-            None => Err(MobileError::failed("この項目には 2FA が設定されていません。")),
+            None => Err(MobileError::failed(i18n::tr!("この項目には 2FA が設定されていません。", "This item has no 2FA set up."))),
         })
     }
 
@@ -393,7 +480,7 @@ impl MobileVault {
             placement::clear(&vault_id, &everywhere(&device, &clouds()));
         }
         *self.lock_state() = None;
-        std::fs::remove_dir_all(&self.dir).map_err(|_| MobileError::failed("データを消せません。"))
+        std::fs::remove_dir_all(&self.dir).map_err(|_| MobileError::failed(i18n::tr!("データを消せません。", "Could not delete the data.")))
     }
 
     /// 復旧断片で Vault を開き直し、この端末の新しい鍵に結び付ける。

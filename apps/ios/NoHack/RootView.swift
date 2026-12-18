@@ -148,7 +148,7 @@ struct SetupView: View {
 
     private var divider: some View { Rectangle().fill(Color.white.opacity(0.06)).frame(height: 1).padding(.leading, 66) }
 
-    private func feature(_ icon: String, _ title: String, _ text: String) -> some View {
+    private func feature(_ icon: String, _ title: LocalizedStringKey, _ text: LocalizedStringKey) -> some View {
         HStack(alignment: .top, spacing: 14) {
             IconBox(systemName: icon, size: 36)
             VStack(alignment: .leading, spacing: 3) {
@@ -281,7 +281,7 @@ struct RecoverView: View {
         }
     }
 
-    private func point(_ icon: String, _ text: String) -> some View {
+    private func point(_ icon: String, _ text: LocalizedStringKey) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: icon).font(.footnote.weight(.semibold)).foregroundStyle(Brand.brandText).frame(width: 20)
                 .accessibilityHidden(true)

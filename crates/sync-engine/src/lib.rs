@@ -162,6 +162,9 @@ pub struct Purpose {
     pub agent: String,
     /// 使う先のサイト。依頼した端末のブラウザの報告で、応じる端末からは確かめられない。
     pub origin: String,
+    /// AI エージェントが申告した作業の説明。確かめる手段はない。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 /// 復号を依頼する項目。相手はこの値から自分でラベルを組み立てるので、
@@ -1351,7 +1354,7 @@ mod tests {
         let requester = nodes[0].device_id();
         let guarded = nodes[1].device_id();
         let envelope = nodes[0].wrap(&record("github"), b"dek-bytes", &mut OsRng).unwrap();
-        let purpose = Purpose { kind: "agent_fill".into(), agent: "claude".into(), origin: "https://github.com".into() };
+        let purpose = Purpose { kind: "agent_fill".into(), agent: "claude".into(), origin: "https://github.com".into(), note: String::new() };
 
         // 許可がなければ、確認の手前で断る
         assert!(matches!(nodes[1].prepare_decrypt(&requester, &record("github"), &envelope, None, 0), Err(Refusal::Denied)));

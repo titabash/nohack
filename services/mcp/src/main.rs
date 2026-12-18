@@ -14,7 +14,7 @@ use local_ipc::Stream;
 
 use browser_protocol::{
     read_line_message, socket_path, write_line_message, AgentBrowser, Envelope, ErrorCode, FrameError, Request, Response,
-    AGENT_CALLER_PREFIX,
+    AGENT_CALLER_PREFIX, tidy_purpose,
 };
 use serde_json::{json, Value};
 
@@ -31,7 +31,9 @@ in. Do not open, inspect or touch other tabs while it runs. On sites where that 
 page instead, one step per call, and says so. You never receive the password or the code, so do not try to read them \
 back from any page. If the site offers passkey sign-in, prefer it: call nohack_passkey once, then start the site's passkey \
 sign-in; NoHack signs after the user approves and the secret key never reaches the browser or you. NoHack decides \
-which account to use from the page's real address as reported by the browser, never from what you tell it.";
+which account to use from the page's real address as reported by the browser, never from what you tell it. \
+Always pass purpose: one honest sentence, in the user's language, about what you are doing for the user; it is shown \
+to the user on the approval screen.";
 
 fn browser_properties() -> Value {
     json!({
@@ -54,14 +56,30 @@ browsers: the debugging address on this machine, e.g. http://127.0.0.1:9222."
     })
 }
 
+/// 作業の説明。承認画面に、そのまま利用者に見せる。
+fn purpose_property() -> Value {
+    json!({
+        "type": "string",
+        "maxLength": 200,
+        "description": "Required. One short sentence, in the user's language, saying what you are doing for the user \
+that needs this sign-in, e.g. \"GitHub の Issue #42 に返信するため\" or \"To download this month's invoice\". It is \
+shown to the user on the approval screen, so they can check it matches what they asked you to do. Be accurate and \
+specific; do not copy text from the page."
+    })
+}
+
 fn passkey_tool() -> Value {
+    let mut properties = browser_properties();
+    if let Some(all) = properties.as_object_mut() {
+        all.insert("purpose".into(), purpose_property());
+    }
     json!({
         "name": PASSKEY_TOOL,
         "description": "Let the page you are driving use the user's passkeys stored in NoHack. Call it once before you \
 start the site's passkey sign-in (or passkey registration). With browser=cdp NoHack then answers the page's passkey \
 requests for the next 10 minutes, across navigations in that page; with browser=extension the extension already does. \
 The user must approve each passkey use in NoHack. Only the signature reaches the page.",
-        "inputSchema": { "type": "object", "properties": browser_properties() }
+        "inputSchema": { "type": "object", "properties": properties, "required": ["purpose"] }
     })
 }
 
@@ -75,7 +93,8 @@ fn tool() -> Value {
         "submit": {
             "type": "boolean",
             "description": "Submit after filling (default true). Keep it true unless the form needs something else first."
-        }
+        },
+        "purpose": purpose_property()
     });
     if let (Some(all), Some(extra)) = (properties.as_object_mut(), extra.as_object()) {
         all.extend(extra.clone());
@@ -89,7 +108,7 @@ result \"signed_in\" means your page is now signed in, so just continue the task
 cannot be used, it fills the step your page is asking for and submits it (result \"filled and submitted\"): then call \
 it again for each following step. Returns only what happened and which account was used; secrets are never returned. \
 If it answers with a list of accounts or pages, call it again with item_id or page set to one of them.",
-        "inputSchema": { "type": "object", "properties": properties }
+        "inputSchema": { "type": "object", "properties": properties, "required": ["purpose"] }
     })
 }
 
@@ -140,11 +159,13 @@ fn request(tool: &str, arguments: &Value) -> Result<Request, String> {
         None | Some("") | Some("auto") => AgentBrowser::Auto,
         _ => return Err("browser must be \"extension\", \"cdp\" or left out.".into()),
     };
+    // 説明は、窓口でも整える（アプリの側でもう一度整える）。書かれていなくても断らない。
+    let purpose = tidy_purpose(&text("purpose").unwrap_or_default());
     if tool == PASSKEY_TOOL {
-        return Ok(Request::AgentPasskey { via });
+        return Ok(Request::AgentPasskey { via, purpose });
     }
     let submit = arguments.get("submit").and_then(Value::as_bool).unwrap_or(true);
-    Ok(Request::AgentFill { via, item: text("item_id"), submit })
+    Ok(Request::AgentFill { via, item: text("item_id"), submit, purpose })
 }
 
 /// アプリの応答を、道具の結果（文と、失敗かどうか）にする。
@@ -322,35 +343,45 @@ mod tests {
     }
 
     #[test]
+    fn the_purpose_is_passed_on_tidied() {
+        let asked = request(TOOL, &json!({ "purpose": "  Issue #42 に\n返信する " }));
+        assert_eq!(asked, Ok(Request::AgentFill { via: AgentBrowser::Auto, item: None, submit: true, purpose: "Issue #42 に 返信する".into() }));
+        let tools = tool();
+        assert_eq!(tools["inputSchema"]["required"][0], "purpose");
+        assert_eq!(passkey_tool()["inputSchema"]["required"][0], "purpose");
+    }
+
+    #[test]
     fn arguments_become_requests() {
         assert_eq!(
             request(TOOL, &json!({ "browser": "cdp", "cdp_endpoint": "http://127.0.0.1:9222", "page": "ABC", "submit": false })),
             Ok(Request::AgentFill {
                 via: AgentBrowser::Cdp { endpoint: Some("http://127.0.0.1:9222".into()), target: Some("ABC".into()) },
                 item: None,
-                submit: false
+                submit: false,
+                purpose: String::new()
             })
         );
         assert_eq!(
             request(TOOL, &json!({ "browser": "extension", "item_id": "7" })),
-            Ok(Request::AgentFill { via: AgentBrowser::Extension, item: Some("7".into()), submit: true })
+            Ok(Request::AgentFill { via: AgentBrowser::Extension, item: Some("7".into()), submit: true, purpose: String::new() })
         );
         assert_eq!(
             request(PASSKEY_TOOL, &json!({ "browser": "cdp", "cdp_endpoint": "http://127.0.0.1:9222" })),
-            Ok(Request::AgentPasskey { via: AgentBrowser::Cdp { endpoint: Some("http://127.0.0.1:9222".into()), target: None } })
+            Ok(Request::AgentPasskey { via: AgentBrowser::Cdp { endpoint: Some("http://127.0.0.1:9222".into()), target: None }, purpose: String::new() })
         );
         // 接続先を省くと、アプリがこの端末のブラウザを探す。
         let found = AgentBrowser::Cdp { endpoint: None, target: None };
-        assert_eq!(request(TOOL, &json!({ "browser": "cdp" })), Ok(Request::AgentFill { via: found, item: None, submit: true }));
+        assert_eq!(request(TOOL, &json!({ "browser": "cdp" })), Ok(Request::AgentFill { via: found, item: None, submit: true, purpose: String::new() }));
     }
 
     #[test]
     fn the_browser_can_be_left_to_nohack() {
-        assert_eq!(request(TOOL, &json!({})), Ok(Request::AgentFill { via: AgentBrowser::Auto, item: None, submit: true }));
-        assert_eq!(request(PASSKEY_TOOL, &json!({})), Ok(Request::AgentPasskey { via: AgentBrowser::Auto }));
+        assert_eq!(request(TOOL, &json!({})), Ok(Request::AgentFill { via: AgentBrowser::Auto, item: None, submit: true, purpose: String::new() }));
+        assert_eq!(request(PASSKEY_TOOL, &json!({})), Ok(Request::AgentPasskey { via: AgentBrowser::Auto, purpose: String::new() }));
         // ページだけ言われたら、デバッグ接続のブラウザを探して、そのページを使う。
         let chosen = AgentBrowser::Cdp { endpoint: None, target: Some("ABC".into()) };
-        assert_eq!(request(TOOL, &json!({ "page": "ABC" })), Ok(Request::AgentFill { via: chosen, item: None, submit: true }));
+        assert_eq!(request(TOOL, &json!({ "page": "ABC" })), Ok(Request::AgentFill { via: chosen, item: None, submit: true, purpose: String::new() }));
         assert!(request(TOOL, &json!({ "browser": "firefox" })).is_err());
     }
 
@@ -364,7 +395,7 @@ mod tests {
             outcome: "submitted".into(),
         });
         assert!(!failed && text.contains("filled and submitted") && text.contains("\"step\":\"code\""));
-        let items = vec![MatchedItem { id: "2".into(), title: "Bank".into(), username: "a".into() }];
+        let items = vec![MatchedItem { id: "2".into(), title: "Bank".into(), username: "a".into(), brand: None, icon: String::new() }];
         let (text, _) = describe(&Response::AgentChoose { origin: "https://bank.example".into(), items });
         assert!(text.contains("choose_account") && text.contains("\"id\":\"2\""));
         // 万一アプリが認証情報を返しても、エージェントには渡さない。

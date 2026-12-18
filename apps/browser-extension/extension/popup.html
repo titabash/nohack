@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ja">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <title>NoHack</title>
@@ -21,15 +21,15 @@
         <div id="state-icon" class="state-icon"></div>
         <strong id="state-title"></strong>
         <p id="state-body"></p>
-        <button id="retry" class="action" type="button" hidden>もう一度試す</button>
+        <button id="retry" class="action" type="button" hidden data-i18n="retry"></button>
       </section>
       <div id="list" hidden>
-        <p class="label"><span>このサイトの項目</span><span id="count"></span></p>
+        <p class="label"><span data-i18n="list_label"></span><span id="count"></span></p>
         <ul id="items"></ul>
-        <p class="keys"><kbd>↑</kbd><kbd>↓</kbd><span>で選択</span><kbd>↵</kbd><span>で入力</span></p>
+        <p class="keys"><kbd>↑</kbd><kbd>↓</kbd><span data-i18n="keys_select"></span><kbd>↵</kbd><span data-i18n="keys_fill"></span></p>
       </div>
     </main>
-    <footer>開発版・未監査</footer>
+    <footer data-i18n="footer"></footer>
     <script src="popup.js"></script>
   </body>
 </html>

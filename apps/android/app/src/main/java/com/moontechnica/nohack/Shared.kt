@@ -33,6 +33,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -49,9 +51,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.mobile_core.siteName
 import uniffi.mobile_core.DecryptRequest
 import uniffi.mobile_core.MobileException
 import uniffi.mobile_core.SharedDevice
+import uniffi.mobile_core.brandIcon
 import java.io.File
 
 sealed interface SharedStage {
@@ -105,9 +109,9 @@ class SharedModel(app: Application) : AndroidViewModel(app) {
 
     private fun text(e: Exception): String? = when (e) {
         is MobileException.Cancelled -> null
-        is MobileException.Locked -> "ロックを解除してください。"
+        is MobileException.Locked -> getApplication<Application>().getString(R.string.error_unlock_first)
         is MobileException.Failed -> e.detail
-        else -> "操作に失敗しました。"
+        else -> getApplication<Application>().getString(R.string.error_failed)
     }
 
     private fun run(work: (SharedDevice) -> Unit) {
@@ -204,13 +208,13 @@ fun SharedProposal(shared: SharedModel) {
     (shared.stage as? SharedStage.Proposal)?.let { stage ->
         CardBox {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Tag(Icons.Outlined.Laptop, "パソコンからの提案", p.accent)
-                Text("鍵を分けて持つ構成の確認", color = p.text, fontSize = 19.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold)
+                Tag(Icons.Outlined.Laptop, stringResource(R.string.proposal_tag), p.accent)
+                Text(stringResource(R.string.proposal_title), color = p.text, fontSize = 19.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold)
             }
-            Text("パソコンの確認コードと見比べてください。", color = p.muted, style = Type.sub)
+            Text(stringResource(R.string.proposal_text), color = p.muted, style = Type.sub)
             CodeBox(stage.fingerprint, 24.dp)
-            Text("${stage.devices} 台の端末で鍵を分けます。コードが同じときだけ承認してください。", color = p.muted, style = Type.foot)
-            DecisionButtons("承認", enabled = !shared.busy, biometric = false, onDeny = { shared.reject() }) { shared.accept() }
+            Text(pluralStringResource(R.plurals.proposal_devices, stage.devices.toInt(), stage.devices.toInt()), color = p.muted, style = Type.foot)
+            DecisionButtons(stringResource(R.string.approve), enabled = !shared.busy, biometric = false, onDeny = { shared.reject() }) { shared.accept() }
         }
     }
 }
@@ -219,16 +223,14 @@ fun SharedProposal(shared: SharedModel) {
 @Composable
 fun sharedRequestUi(shared: SharedModel, request: DecryptRequest): RequestUi {
     val p = LocalPalette.current
-    val site = displayHost(request.origin)
-    val (particle, action) = when (request.kind) {
-        "agent_fill" -> "に" to "ログインしようとしています"
-        "passkey_get" -> "に" to "パスキーでログインしようとしています"
-        "passkey_create" -> "で" to "パスキーを作ろうとしています"
-        else -> "" to "この項目をパソコンで\n開こうとしています"
-    }
+    // 見出しは登録ドメインだけ（全体はカードの「サイト」に出す）。
+    val site = remember(request.origin) { siteName(request.origin) }
+    val agent = request.kind in agentKinds || request.agent.isNotEmpty()
     val known = request.kind in agentKinds && site.isNotEmpty()
     return RequestUi(
-        key = request.id, agent = request.kind in agentKinds, site = site.takeIf { known }, particle = particle, action = action,
+        key = request.id, agent = agent,
+        headline = requestHeadline(if (request.kind in agentKinds) request.kind else "open", site.takeIf { known }),
+        purpose = if (agent) request.purpose.trim() else "",
         secondsLeft = request.secondsLeft.toInt(), enabled = !shared.busy,
         deny = { shared.deny(request) }, approve = { shared.approve(request) },
         rows = {
@@ -237,25 +239,24 @@ fun sharedRequestUi(shared: SharedModel, request: DecryptRequest): RequestUi {
                 CardLine()
             }
             // どの項目か。
-            FactRow("項目", icon = { LetterAvatar(request.title.ifEmpty { "?" }, 30.dp) }) {
+            FactRow(stringResource(R.string.fact_item), icon = { ItemMark(request.title.ifEmpty { "?" }, remember(request.origin) { brandIcon(request.origin) }, size = 30.dp) }) {
                 Text(
-                    request.title.ifEmpty { "ロック解除後に表示" }, color = if (request.title.isEmpty()) p.muted else p.text,
+                    request.title.ifEmpty { stringResource(R.string.shown_after_unlock) }, color = if (request.title.isEmpty()) p.muted else p.text,
                     fontSize = 15.5.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
-                if (request.username.isNotEmpty()) Text(request.username, color = p.muted, style = Type.foot, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (request.username.isNotEmpty()) Text(request.username, color = p.muted, style = Type.foot, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (request.agent.isNotEmpty()) {
                 CardLine()
-                SourceFact(true, request.agent, "AI が名乗った名前")
+                SourceFact(true, request.agent, stringResource(R.string.agent_name_note))
             }
         },
         extra = {
             if (request.title.isEmpty() && !shared.unlocked) {
-                SecondaryButton("ロックを解除して項目名を見る", Modifier.fillMaxWidth(), icon = Icons.Outlined.Fingerprint, enabled = !shared.busy) { shared.unlock() }
+                SecondaryButton(stringResource(R.string.unlock_to_see_item), Modifier.fillMaxWidth(), icon = Icons.Outlined.Fingerprint, enabled = !shared.busy) { shared.unlock() }
             }
             Text(
-                if (request.agent.isNotEmpty() || request.origin.isNotEmpty()) "サイトと依頼元はパソコンの申告です。承認すると、この項目だけがパソコンで開きます。"
-                else "承認すると、この項目だけがパソコンで開きます。",
+                stringResource(if (request.agent.isNotEmpty() || request.origin.isNotEmpty()) R.string.shared_note_reported else R.string.shared_note),
                 Modifier.fillMaxWidth().padding(horizontal = 4.dp), color = p.faint, style = Type.foot, textAlign = TextAlign.Center,
             )
         },
@@ -272,45 +273,45 @@ fun SharedStatus(shared: SharedModel) {
 
     when (val stage = shared.stage) {
         SharedStage.Off -> CardBox {
-            Text("パソコンと鍵を分けて持つ", color = p.text, style = Type.heading)
+            Text(stringResource(R.string.split_title), color = p.text, style = Type.heading)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Bullet("パスワードは、パソコンとこの端末がそろったときだけ開きます。")
-                Bullet("パソコンの前にいなくても、AI エージェントのログインをこの端末で許可できます。")
+                Bullet(stringResource(R.string.split_bullet1))
+                Bullet(stringResource(R.string.split_bullet2))
             }
-            SecondaryButton("この端末のコードを作る", Modifier.fillMaxWidth(), enabled = !shared.busy && shared.available) { shared.begin() }
+            SecondaryButton(stringResource(R.string.make_code), Modifier.fillMaxWidth(), enabled = !shared.busy && shared.available) { shared.begin() }
         }
         is SharedStage.Code -> CardBox(align = Alignment.CenterHorizontally) {
-            Text("パソコンと鍵を分けて持つ", Modifier.fillMaxWidth(), color = p.text, style = Type.heading)
+            Text(stringResource(R.string.split_title), Modifier.fillMaxWidth(), color = p.text, style = Type.heading)
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Bullet("パソコンの NoHack で「スマートフォンの確認で使う」を選ぶ", "1")
-                Bullet("この端末のコードを入力する", "2")
+                Bullet(stringResource(R.string.split_step1), "1")
+                Bullet(stringResource(R.string.split_step2), "2")
             }
             val bitmap = remember(stage.code) { qrBitmap(stage.code) }
             if (bitmap != null) {
                 Image(
-                    bitmap.asImageBitmap(), "この端末のコードの QR",
+                    bitmap.asImageBitmap(), stringResource(R.string.code_qr_desc),
                     Modifier.size(200.dp).clip(RoundedCornerShape(14.dp)).background(Color.White).padding(8.dp),
                     filterQuality = FilterQuality.None,
                 )
             }
-            SecondaryButton(if (copied) "コピーしました" else "コードをコピー", Modifier.fillMaxWidth(), icon = if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy) {
+            SecondaryButton(stringResource(if (copied) R.string.copied else R.string.copy_code), Modifier.fillMaxWidth(), icon = if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy) {
                 context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("NoHack", stage.code))
                 haptics.confirm()
                 copied = true
             }
-            WaitingRow("パソコンからの提案を待っています")
-            Text("コードに秘密は含まれません。", color = p.muted, style = Type.foot)
+            WaitingRow(stringResource(R.string.waiting_proposal))
+            Text(stringResource(R.string.code_no_secret), color = p.muted, style = Type.foot)
         }
         // 提案は、返事を待つものとして上に出す（SharedRequests）。
         is SharedStage.Proposal -> Unit
         SharedStage.WaitingKeys -> CardBox(align = Alignment.CenterHorizontally) {
-            Text("この端末での承認は済みました", color = p.text, style = Type.heading, textAlign = TextAlign.Center)
-            WaitingRow("パソコンで鍵の作成を進めてください")
+            Text(stringResource(R.string.approved_here), color = p.text, style = Type.heading, textAlign = TextAlign.Center)
+            WaitingRow(stringResource(R.string.continue_on_pc))
         }
         SharedStage.Ready -> StatusRow(
-            Icons.Outlined.Key, "パソコンと鍵を分けて持つ端末",
-            if (shared.unlocked) "共有している項目: ${shared.itemCount} 件" else "依頼が届くと、上に表示されます。",
-            footer = "依頼を受け取れるのは、このアプリを開いている間だけです。",
+            Icons.Outlined.Key, stringResource(R.string.split_ready_title),
+            if (shared.unlocked) pluralStringResource(R.plurals.shared_items, shared.itemCount, shared.itemCount) else stringResource(R.string.requests_show_above),
+            footer = stringResource(R.string.only_while_open),
         )
     }
     shared.message?.let { Notice(it) }

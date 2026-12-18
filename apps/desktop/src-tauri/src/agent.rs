@@ -96,10 +96,10 @@ impl<R: Runtime> Host for AppHost<R> {
         })
     }
 
-    fn approve(&self, agent: &str, origin: &str, item: &Item) -> bool {
+    fn approve(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> bool {
         if let Some(shared) = self.confirming() {
             // 端末に、どの AI がどのサイトで使うかを伝えて頼む。端末の利用者が本人確認を通したときだけ開く。
-            let purpose = sync_engine::Purpose { kind: "agent_fill".into(), agent: agent.into(), origin: origin.into() };
+            let purpose = sync_engine::Purpose { kind: "agent_fill".into(), agent: agent.into(), origin: origin.into(), note: purpose.into() };
             let opened = shared.open(&item.id, Some(&purpose), true).ok();
             let approved = opened.is_some();
             *self.held.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -109,10 +109,10 @@ impl<R: Runtime> Host for AppHost<R> {
         let state = self.app.state::<AppState>();
         match state.device_guard() {
             // 端末が登録されていれば、画面の確認では許可しない。端末の署名だけが許可になる。
-            Some(link) => link.approve(link::agent_operation("agent_fill", agent, origin, Some(&item.id), &item.title, &item.username)),
+            Some(link) => link.approve(link::agent_operation("agent_fill", agent, purpose, origin, Some(&item.id), &item.title, &item.username)),
             None => {
                 let app = self.app.clone();
-                state.approvals.request_from("agent_fill", agent, origin, &item.title, &item.username, APPROVAL_TIMEOUT, move || {
+                state.approvals.request_from("agent_fill", agent, purpose, origin, &item.title, &item.username, APPROVAL_TIMEOUT, move || {
                     show_main(&app)
                 })
             }
@@ -153,8 +153,8 @@ impl<R: Runtime> Host for AppHost<R> {
         Some(code.code)
     }
 
-    fn passkey(&self, agent: &str, request: &Request) -> Response {
-        passkey_request(&self.app, &self.app.state::<AppState>(), request, Some(agent))
+    fn passkey(&self, agent: &str, purpose: &str, request: &Request) -> Response {
+        passkey_request(&self.app, &self.app.state::<AppState>(), request, Some((agent, purpose)))
     }
 
     fn record(&self, record: &Record) {

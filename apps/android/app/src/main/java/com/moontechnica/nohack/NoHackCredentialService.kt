@@ -34,11 +34,12 @@ class NoHackCredentialService : CredentialProviderService() {
         cancellationSignal: CancellationSignal,
         callback: OutcomeReceiver<BeginCreateCredentialResponse, CreateCredentialException>,
     ) {
+        syncCoreLanguage(this)
         val response = BeginCreateCredentialResponse.Builder()
         if (request is BeginCreatePublicKeyCredentialRequest) {
             response.addCreateEntry(
                 CreateEntry.Builder("NoHack", passkeyIntent(this, PasskeyActivity.CREATE, 1))
-                    .setDescription("この端末の NoHack に保存します。")
+                    .setDescription(getString(R.string.save_on_device))
                     .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
                     .build()
             )

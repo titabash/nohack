@@ -103,7 +103,7 @@ fn main() {
         let _ = std::fs::remove_file(&ask);
         n += 1;
         let origin = if origin.trim().is_empty() { "https://github.com".to_owned() } else { origin.trim().to_owned() };
-        let purpose = Purpose { kind: "agent_fill".into(), agent: "claude-code".into(), origin };
+        let purpose = Purpose { kind: "agent_fill".into(), agent: "claude-code".into(), origin, note: String::new() };
         println!("request #{n}: asking the phone ({})", purpose.origin);
         let unwrap = |record: &RecordRef, envelope: &[u8], share: Vec<u8>| node.lock().unwrap().unwrap(record, envelope, &[share], &mut OsRng);
         let result = vault.lock().unwrap().reveal_from(&ctx, &mut network, &unwrap, &id, &ctx.guarded_peers, Some(&purpose));

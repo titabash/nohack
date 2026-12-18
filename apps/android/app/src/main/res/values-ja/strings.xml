@@ -1,0 +1,270 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 画面の文言（日本語）。既定（英語）は values/strings.xml。 -->
+<resources>
+    <!-- 共通 -->
+    <string name="close">閉じる</string>
+    <string name="back">戻る</string>
+    <string name="cancel">キャンセル</string>
+    <string name="save">保存</string>
+    <string name="delete">削除</string>
+    <string name="search">検索</string>
+    <string name="clear_search">検索を消す</string>
+    <string name="unlock">ロックを解除</string>
+    <string name="locked_title">ロックされています</string>
+    <string name="unlock_methods">指紋や顔、または端末の画面ロックで解除します。</string>
+    <string name="try_again">もう一度お試しください。</string>
+    <string name="error_failed">操作に失敗しました。</string>
+    <string name="error_storage">データ置き場を開けません。</string>
+    <string name="error_unlock_first">ロックを解除してください。</string>
+    <string name="list_separator">、</string>
+    <string name="no_username">ユーザー名なし</string>
+    <string name="label_username">ユーザー名</string>
+    <string name="label_password">パスワード</string>
+    <string name="label_2fa_code">確認コード</string>
+    <string name="label_2fa_code_left">確認コード（あと %1$d 秒）</string>
+    <plurals name="copied_clears">
+        <item quantity="other">%1$sをコピーしました。%2$d 秒後に消去します。</item>
+    </plurals>
+
+    <!-- 初回 -->
+    <string name="setup_title">鍵は、あなたの端末だけに。</string>
+    <string name="setup_text">パスワードもパスキーも、指紋や顔で守ります。\n運営元にも、AI にも預けません。</string>
+    <string name="feature_no_master_title">専用のパスワードはありません</string>
+    <string name="feature_device_title">鍵はこの端末の中だけ</string>
+    <string name="feature_device_text">端末の鍵ストアで守り、外には出しません。</string>
+    <string name="feature_recovery_title">機種変更にも備える</string>
+    <string name="feature_recovery_text">復旧断片を控えて、別々の場所に保管します。</string>
+    <string name="preparing">準備しています…</string>
+    <string name="get_started">始める</string>
+
+    <!-- 復旧断片 -->
+    <string name="shares_title">復旧断片を控えてください</string>
+    <string name="shares_text">端末を失ったときに、この断片で復旧します。紙に書くなどして、別々の場所に保管してください。</string>
+    <string name="shares_warning">この画面を閉じると、二度と表示できません。</string>
+    <string name="share_n_of">断片 %1$d / %2$d</string>
+    <string name="shares_confirm">すべて控えて、別々の場所に保管します</string>
+    <string name="continue_">続ける</string>
+
+    <!-- ロック・復旧 -->
+    <string name="waiting_verification">本人確認を待っています…</string>
+    <string name="recover_link">解除できないときは、復旧断片で復旧</string>
+    <string name="recover_title">復旧</string>
+    <string name="recover_text">控えておいた復旧断片で、この端末の Vault を開き直します。</string>
+    <string name="recover_bullet_old">復旧すると、古い断片は使えなくなります。</string>
+    <string name="recover_bullet_new">代わりに、新しい断片が発行されます。</string>
+    <string name="share_first">1 個目の断片</string>
+    <string name="share_second">2 個目の断片</string>
+    <string name="share_second_hint">この端末に残っていれば不要</string>
+    <string name="recovering">復旧しています…</string>
+    <string name="recover_action">復旧する</string>
+    <string name="recovery_ready">復旧の準備ができました（保存先: %1$s）。控えるものはありません。</string>
+
+    <!-- 一覧 -->
+    <string name="autofill_setup_title">自動入力を有効にする</string>
+    <string name="autofill_setup_text">アプリやブラウザのログイン欄に、NoHack から入力できます。</string>
+    <string name="lock_now">今すぐロック</string>
+    <string name="add_item">項目を追加</string>
+    <string name="edit_item">項目を編集</string>
+    <string name="list_empty_title">まだ項目がありません</string>
+    <string name="list_empty_text">ログイン情報を追加すると、ここに並びます。</string>
+    <string name="add_first_item">最初の項目を追加</string>
+    <string name="all_items_count">すべての項目　%1$d</string>
+    <string name="search_results_count">検索結果　%1$d</string>
+    <string name="no_matches_title">一致する項目がありません</string>
+    <string name="no_matches_text">題名・ユーザー名・URL で探せます。</string>
+    <string name="chip_keys_on_device">鍵はこの端末だけ</string>
+    <string name="chip_paired">パソコンと登録済み</string>
+    <string name="open_copy_menu">コピーの操作を開く</string>
+    <string name="copy_username">ユーザー名をコピー</string>
+    <string name="copy_password">パスワードをコピー</string>
+    <string name="copy_2fa_code">確認コードをコピー</string>
+
+    <!-- 編集 -->
+    <string name="field_title">題名</string>
+    <string name="field_title_hint">GitHub など</string>
+    <string name="field_username_hint">メールアドレスなど</string>
+    <string name="show">表示</string>
+    <string name="hide">隠す</string>
+    <string name="generate_password">パスワードを生成</string>
+    <string name="group_passkeys">パスキー</string>
+    <string name="passkeys_footer">サイトでパスキーを削除しても、ここには残ります。不要になったものはここで削除してください。</string>
+    <string name="delete_this_passkey">このパスキーを削除</string>
+    <string name="group_notes">メモ</string>
+    <string name="delete_item">この項目を削除</string>
+    <string name="confirm_delete_item">この項目を削除しますか？</string>
+    <string name="confirm_delete_passkey">このパスキーを削除しますか？</string>
+    <string name="confirm_delete_passkey_text">削除すると、このパスキーでのログインはできなくなります。</string>
+    <string name="group_2fa">確認コード（2FA）</string>
+    <string name="totp_footer_empty">サイトの 2 段階認証の QR を読み取ります。読めないときは「セットアップキー」を貼り付けます。</string>
+    <string name="totp_footer_set">コードを押すとコピーします。30 秒後に消去します。</string>
+    <string name="scan_qr">QR コードを読み取る</string>
+    <string name="paste_secret">コピーした秘密鍵を貼り付ける</string>
+    <string name="clipboard_empty">クリップボードに何もありません。</string>
+    <string name="not_2fa_secret">これは 2FA の秘密鍵ではないようです。サイトの「セットアップキー」をコピーしてください。</string>
+    <string name="enter_secret">秘密鍵を入力する</string>
+    <string name="secret_example">例: JBSWY3DPEHPK3PXP</string>
+    <string name="rescan_qr">QR を読み取り直す</string>
+    <string name="remove_2fa">2FA を外す</string>
+    <string name="totp_invalid">この秘密鍵ではコードを作れません</string>
+    <plurals name="totp_a11y">
+        <item quantity="other">確認コード %1$s、残り %2$d 秒。押すとコピー</item>
+    </plurals>
+
+    <!-- QR の読み取り -->
+    <string name="qr_hint_2fa">サイトの 2 段階認証の QR コードを枠に入れてください</string>
+    <string name="qr_wrong_2fa">これは 2FA 用の QR コードではありません</string>
+    <string name="camera_unavailable">カメラを使えません</string>
+    <string name="camera_allow">設定で、NoHack にカメラを許可してください。</string>
+    <string name="open_settings">設定を開く</string>
+
+    <!-- パソコンの承認 -->
+    <string name="approvals_title">パソコンの承認</string>
+    <string name="scan_pc_qr">パソコンの QR を読み取る</string>
+    <string name="scan_pc_qr_hint">パソコンの NoHack「設定 → スマートフォンによる承認」の QR を枠に入れてください</string>
+    <string name="wrong_pair_qr">これは NoHack のペアリングの QR ではありません</string>
+    <string name="pending_count">承認待ち　%1$d</string>
+    <string name="unpaired_title">パソコンの操作を\nこの端末で承認</string>
+    <string name="unpaired_text">ログインなどを、指紋や顔で承認できます。</string>
+    <string name="pair_step1">パソコンの NoHack で「設定 → スマートフォンによる承認」を開く</string>
+    <string name="pair_step2">表示された QR を、この端末で読み取る</string>
+    <string name="pair_step3">両方の画面で、同じ 6 桁の番号を確かめる</string>
+    <string name="connecting_pc">パソコンに接続しています…</string>
+    <string name="check_number">番号を確かめてください</string>
+    <string name="check_number_text">パソコンと同じ番号なら、パソコンで「登録する」を押します。</string>
+    <string name="waiting_pc_confirm">パソコンでの確認を待っています</string>
+    <string name="pairing_cancel">やめる</string>
+    <string name="no_pending_title">承認待ちはありません</string>
+    <string name="no_pending_text">パソコンで操作すると、ここに届きます。</string>
+    <string name="device_roles">この端末の役割</string>
+    <string name="role_approve_title">パソコンの操作を承認</string>
+    <string name="role_approve_text">パソコンに登録されています。</string>
+    <string name="unpair">解除</string>
+    <string name="confirm_unpair">この端末のペアリングを解除しますか？</string>
+    <string name="confirm_unpair_text">パソコン側の登録は、パソコンの設定で失効してください。</string>
+    <string name="pair_done">パソコンとの登録が完了しました。</string>
+    <string name="pair_rejected">パソコンで登録が拒否されました。</string>
+    <string name="pair_expired">このペアリングは期限切れです。もう一度やり直してください。</string>
+
+    <!-- 承認の依頼 -->
+    <string name="request_hint">頼んだ覚えがなければ、拒否してください。</string>
+    <plurals name="auto_deny_in">
+        <item quantity="other">あと %d 秒で自動的に拒否</item>
+    </plurals>
+    <string name="from_agent">AI エージェントからの依頼</string>
+    <string name="from_pc">パソコンからの依頼</string>
+    <string name="fact_site">サイト</string>
+    <string name="fact_item">項目</string>
+    <string name="fact_details">内容</string>
+    <string name="fact_requested_by">依頼元</string>
+    <string name="fact_account">アカウント</string>
+    <string name="not_encrypted">通信が暗号化されていません</string>
+    <string name="deny">拒否</string>
+    <string name="approve">承認</string>
+    <string name="agent_default_name">AI エージェント</string>
+    <string name="computer">パソコン</string>
+    <string name="from_pc_nohack">パソコンの NoHack から</string>
+    <string name="agent_name_note">AI が名乗った名前</string>
+    <string name="purpose_caption">AI の説明</string>
+    <string name="purpose_reported">AI の申告です</string>
+    <string name="headline_admin">設定を変更しようとしています</string>
+    <string name="headline_sign_in">ログインしようとしています</string>
+    <string name="headline_sign_in_site">%1$s に\nログインしようとしています</string>
+    <string name="headline_passkey_get">パスキーでログインしようとしています</string>
+    <string name="headline_passkey_get_site">%1$s に\nパスキーでログインしようとしています</string>
+    <string name="headline_passkey_create">パスキーを作ろうとしています</string>
+    <string name="headline_passkey_create_site">%1$s で\nパスキーを作ろうとしています</string>
+    <string name="headline_other">操作の承認を求めています</string>
+    <string name="headline_open_item">この項目をパソコンで\n開こうとしています</string>
+
+    <!-- 鍵を分けて持つ -->
+    <string name="proposal_tag">パソコンからの提案</string>
+    <string name="proposal_title">鍵を分けて持つ構成の確認</string>
+    <string name="proposal_text">パソコンの確認コードと見比べてください。</string>
+    <plurals name="proposal_devices">
+        <item quantity="other">%d 台の端末で鍵を分けます。コードが同じときだけ承認してください。</item>
+    </plurals>
+    <string name="shown_after_unlock">ロック解除後に表示</string>
+    <string name="unlock_to_see_item">ロックを解除して項目名を見る</string>
+    <string name="shared_note_reported">サイトと依頼元はパソコンの申告です。承認すると、この項目だけがパソコンで開きます。</string>
+    <string name="shared_note">承認すると、この項目だけがパソコンで開きます。</string>
+    <string name="split_title">パソコンと鍵を分けて持つ</string>
+    <string name="split_bullet1">パスワードは、パソコンとこの端末がそろったときだけ開きます。</string>
+    <string name="split_bullet2">パソコンの前にいなくても、AI エージェントのログインをこの端末で許可できます。</string>
+    <string name="make_code">この端末のコードを作る</string>
+    <string name="split_step1">パソコンの NoHack で「スマートフォンの確認で使う」を選ぶ</string>
+    <string name="split_step2">この端末のコードを入力する</string>
+    <string name="code_qr_desc">この端末のコードの QR</string>
+    <string name="copied">コピーしました</string>
+    <string name="copy_code">コードをコピー</string>
+    <string name="waiting_proposal">パソコンからの提案を待っています</string>
+    <string name="code_no_secret">コードに秘密は含まれません。</string>
+    <string name="approved_here">この端末での承認は済みました</string>
+    <string name="continue_on_pc">パソコンで鍵の作成を進めてください</string>
+    <string name="split_ready_title">パソコンと鍵を分けて持つ端末</string>
+    <plurals name="shared_items">
+        <item quantity="other">共有している項目: %d 件</item>
+    </plurals>
+    <string name="requests_show_above">依頼が届くと、上に表示されます。</string>
+    <string name="only_while_open">依頼を受け取れるのは、このアプリを開いている間だけです。</string>
+
+    <!-- 自動入力 -->
+    <string name="autofill_label">NoHack で入力</string>
+    <string name="no_vault_title">Vault がまだありません</string>
+    <string name="no_vault_text">先に NoHack アプリを開いて、Vault を作ってください。</string>
+    <string name="autofill_need_verify">入力するには、本人確認が必要です。</string>
+    <string name="open_failed">開けませんでした</string>
+    <string name="fetch_failed">取り出せませんでした</string>
+    <string name="choose_login">ログイン情報を選ぶ</string>
+    <string name="fill_into_site">%1$s に入力します</string>
+    <string name="fill_into_app">「%1$s」に入力します</string>
+    <string name="verifying">本人確認をしています</string>
+    <string name="site_items">このサイトの項目</string>
+    <string name="no_site_items">このサイトの項目はありません</string>
+    <string name="other_items">ほかの項目</string>
+    <string name="app_caution">入力先のアプリは確かめられません。項目をよく確かめて選んでください。</string>
+    <string name="not_for_site_title">このサイトの項目ではありません</string>
+    <string name="not_for_site_text">「%1$s」は、%2$s のものとして保存されていません。偽のページでないか確かめてください。</string>
+    <string name="fill_anyway">入力する</string>
+
+    <!-- パスキー -->
+    <string name="checking">確認しています</string>
+    <string name="cannot_create">作成できません</string>
+    <string name="create_unreadable">サイトからの依頼を読み取れませんでした。</string>
+    <string name="passkey_need_verify">続けるには、本人確認が必要です。</string>
+    <string name="failed_title">できませんでした</string>
+    <string name="es256_unsupported">このサイトは、NoHack が作れる種類の鍵（ES256）を受け付けていません。</string>
+    <string name="no_passkey_title">パスキーがありません</string>
+    <string name="no_passkey_text">このサイトのパスキーは、NoHack に保存されていません。</string>
+    <string name="create_passkey">パスキーを作成</string>
+    <string name="passkey_sign_in">パスキーでログイン</string>
+    <string name="passkey_bullet1">このサイトのパスキーを、この端末の NoHack に保存します。</string>
+    <string name="passkey_bullet2">次からは、本人確認だけでログインできます。</string>
+    <string name="save_on_device">この端末の NoHack に保存します。</string>
+    <string name="site_unverified">サイトを確かめられません</string>
+    <string name="bad_rp">サイトの名前（%1$s）が正しくありません。</string>
+    <string name="browser_unsupported">このブラウザには未対応です</string>
+    <string name="browser_passkeys_unsupported">ブラウザからのパスキーには、まだ対応していません。</string>
+    <string name="browser_not_listed">「%1$s」は、確認済みのブラウザの一覧にありません。</string>
+    <string name="site_mismatch">サイトが一致しません</string>
+    <string name="site_mismatch_text">開いているページ（%1$s）は、%2$s のものではありません。</string>
+    <string name="app_unverified">アプリを確かめられません</string>
+    <string name="app_signature">アプリの署名を確かめられませんでした。</string>
+    <string name="app_not_vouched">%1$s は、このアプリ（%2$s）を自分のアプリとして公開していません。</string>
+
+    <!-- 検証用の見本（確認用のビルドだけで出る） -->
+    <string name="preview_fill_summary">https://github.com に GitHub（octo-dev）を入力</string>
+    <string name="preview_agent_summary">AI エージェント（claude-code）の依頼: https://github.com に GitHub（octo-dev）でログイン（ユーザー名・パスワード・確認コードを入力）</string>
+    <string name="preview_admin_summary">新しい端末「Pixel 9」を承認する端末として登録</string>
+    <string name="preview_long_summary">https://accounts.very-long-subdomain.example-company.co.jp に Example Company 社内ポータル（taro.yamada+engineering@example-company.co.jp）をパスキーでのログイン</string>
+    <string name="preview_purpose">GitHub の Issue #42 にあなたの代わりに返信するため、ログインが必要です</string>
+    <string name="preview_purpose_long">社内ポータルの経費精算ページで先月分の交通費の申請状況を確認し、まだ出していないものがあれば一覧にまとめてお知らせするために、ポータルへのログインが必要です。</string>
+    <string name="preview_item_library">町の図書館</string>
+    <string name="preview_item_portal">Example Company 社内ポータル</string>
+    <string name="preview_item_portal_prod">Example Company 社内ポータル（本番環境）</string>
+    <string name="preview_item_portal_long">Example Company 社内ポータル（本番環境・東京リージョン）</string>
+    <string name="preview_item_bank">銀行</string>
+    <string name="update_title">新しい版 %1$s に更新</string>
+    <string name="update_text">NoHack の新しい版があります。押すと入れます。</string>
+    <string name="update_downloading">新しい版を取ってきています…</string>
+    <string name="update_failed">更新を入れられませんでした。押すともう一度試します。</string>
+</resources>

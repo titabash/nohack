@@ -1,0 +1,26 @@
+{
+  "identifier": "com.moontechnica.nohack",
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "publisher": "NoHack",
+    "copyright": "NoHack contributors. AGPL-3.0-only.",
+    "category": "Utility",
+    "shortDescription": "P2P password manager for people and AI agents",
+    "licenseFile": "../../../LICENSE",
+    "externalBin": [
+      "binaries/nohack-mcp",
+      "binaries/nohack-native-host"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "English",
+          "Japanese"
+        ],
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

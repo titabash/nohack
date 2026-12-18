@@ -10,6 +10,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use i18n::tr;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -19,11 +20,11 @@ extern "C" {
 }
 
 async fn invoke<T: DeserializeOwned>(cmd: &str, args: &impl Serialize) -> Result<T, String> {
-    const FALLBACK: &str = "操作に失敗しました。";
-    let args = serde_wasm_bindgen::to_value(args).map_err(|_| FALLBACK.to_string())?;
+    let fallback = || tr!("操作に失敗しました。", "Something went wrong.").to_string();
+    let args = serde_wasm_bindgen::to_value(args).map_err(|_| fallback())?;
     match tauri_invoke(cmd, args).await {
-        Ok(value) => serde_wasm_bindgen::from_value(value).map_err(|_| FALLBACK.to_string()),
-        Err(e) => Err(e.as_string().unwrap_or_else(|| FALLBACK.to_string())),
+        Ok(value) => serde_wasm_bindgen::from_value(value).map_err(|_| fallback()),
+        Err(e) => Err(e.as_string().unwrap_or_else(fallback)),
     }
 }
 
@@ -37,6 +38,41 @@ const MARK: &str = include_str!("../mark.svg");
 extern "C" {
     #[wasm_bindgen(thread_local_v2, js_namespace = navigator, js_name = userAgent)]
     static USER_AGENT: String;
+    #[wasm_bindgen(thread_local_v2, js_namespace = navigator, js_name = language)]
+    static NAVIGATOR_LANGUAGE: String;
+    #[wasm_bindgen(thread_local_v2, js_namespace = location, js_name = search)]
+    static LOCATION_SEARCH: String;
+    #[wasm_bindgen(js_namespace = localStorage, js_name = getItem, catch)]
+    fn local_storage_get(key: &str) -> Result<Option<String>, JsValue>;
+}
+
+/// 表示言語のタグ。検証やプレビューのために URL の `?lang=` と localStorage の `nohack_lang` で
+/// 上書きでき、なければ OS（WebView）の言語に従う。日本語以外は英語で表示する。
+fn chosen_language() -> String {
+    let from_url = LOCATION_SEARCH.with(|search| {
+        search.trim_start_matches('?').split('&').find_map(|pair| pair.strip_prefix("lang=").map(str::to_owned))
+    });
+    let stored = || local_storage_get("nohack_lang").ok().flatten();
+    from_url
+        .or_else(stored)
+        .filter(|tag| !tag.trim().is_empty())
+        .unwrap_or_else(|| NAVIGATOR_LANGUAGE.with(String::clone))
+}
+
+/// 表示言語を決め、`<html lang>` と Rust 側（エラー、メニュー、端末に出す説明）にも伝える。
+fn apply_language() {
+    i18n::set_language(&chosen_language());
+    if let Some(root) = document().document_element() {
+        let _ = root.set_attribute("lang", i18n::tag());
+    }
+    #[derive(Serialize)]
+    struct Args {
+        tag: &'static str,
+    }
+    // 画面を組む前（Leptos の実行器の準備前）に呼ぶので、wasm-bindgen の側で走らせる。
+    wasm_bindgen_futures::spawn_local(async {
+        let _ = invoke::<()>("set_language", &Args { tag: i18n::tag() }).await;
+    });
 }
 
 /// この端末の呼び名と、本人確認の呼び名。Mac 以外でも文言が合うようにする。
@@ -47,13 +83,18 @@ fn platform() -> (&'static str, &'static str) {
     } else if ua.contains("Windows") {
         ("PC", "Windows Hello")
     } else {
-        ("PC", "生体認証")
+        ("PC", tr!("生体認証", "biometrics"))
     }
 }
 
-/// 文の途中に入れる語。英数字の語だけ、前後に空白を入れる。
+/// 文の途中に入れる語。日本語の文では、英数字の語だけ前後に空白を入れる（英語の文は文言の側で空ける）。
 fn pad(word: &str) -> String {
-    if word.is_ascii() { format!(" {word} ") } else { word.to_string() }
+    if i18n::is_ja() && word.is_ascii() { format!(" {word} ") } else { word.to_string() }
+}
+
+/// 語の並びの区切り。
+fn list_sep() -> &'static str {
+    tr!("、", ", ")
 }
 
 /// 線画のアイコン。色は文字色に従う。
@@ -73,6 +114,7 @@ fn icon(name: &'static str) -> impl IntoView {
         "chev-left" => r#"<path d="m15 6-6 6 6 6"/>"#,
         "eye" => r#"<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/>"#,
         "eye-off" => r#"<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/><path d="m4 4 16 16"/>"#,
+        "download" => r#"<path d="M12 4v11M7 10.500l5 5 5-5M5 20h14"/>"#,
         "refresh" => r#"<path d="M20 11a8 8 0 0 0-14.5-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.5 4.5L20 16M20 20v-4h-4"/>"#,
         "shield" => r#"<path d="M12 3 5 6v5.5c0 4.400 2.900 8 7 9.500 4.100-1.500 7-5.100 7-9.500V6l-7-3Z"/><path d="m9 12 2.200 2.200L15 10.400"/>"#,
         "phone" => r#"<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/>"#,
@@ -140,6 +182,9 @@ struct RecoveryInfo {
 struct Approval {
     id: u64,
     origin: String,
+    /// 見出しに出すサイト名（登録ドメイン）。ホスト名の全体はカードに出す。
+    #[serde(default)]
+    site: String,
     title: String,
     username: String,
     /// "fill" | "passkey_create" | "passkey_get" | "agent_fill"
@@ -148,6 +193,9 @@ struct Approval {
     /// AI エージェントの依頼のとき、エージェントが名乗った名前。
     #[serde(default)]
     agent: String,
+    /// AI エージェントが申告した作業の説明。確かめる手段はない。
+    #[serde(default)]
+    purpose: String,
 }
 
 #[derive(Clone, PartialEq, Deserialize)]
@@ -156,6 +204,20 @@ struct Item {
     title: String,
     username: String,
     url: String,
+    /// 同梱しているサービスのロゴ。
+    #[serde(default)]
+    brand: Option<Brand>,
+    /// サイトから取ったアイコン（data: の URL）。
+    #[serde(default)]
+    icon: String,
+}
+
+/// サービスのロゴ（24×24 の SVG の path と、暗い画面向けの色）。
+#[derive(Deserialize, Clone, PartialEq)]
+struct Brand {
+    path: String,
+    fg: String,
+    bg: String,
 }
 
 #[derive(Clone, PartialEq)]
@@ -217,9 +279,11 @@ impl Ctx {
                     unique.push(name);
                 }
             }
-            let places = unique.join("、");
-            self.notice.set(Some(format!(
-                "復旧の準備ができました（保存先: {places}）。控えるものはありません。iCloud キーチェーンを使っている場合は、システム設定で有効になっていることを確かめてください。"
+            let places = unique.join(list_sep());
+            self.notice.set(Some(tr!(
+                "復旧の準備ができました（保存先: {places}）。控えるものはありません。iCloud キーチェーンを使っている場合は、システム設定で有効になっていることを確かめてください。",
+                "Recovery is set up (saved to {places}). Nothing to write down. If you use iCloud Keychain, make sure it's turned on in System Settings.",
+                places = places
             )));
         } else {
             self.go(Screen::Shares(info));
@@ -307,7 +371,7 @@ fn PageHead(title: &'static str, back: Screen) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     view! {
         <div class="page-head">
-            <button class="ghost" type="button" aria-label="戻る" title="戻る" on:click=move |_| ctx.go(back.clone())>
+            <button class="ghost" type="button" aria-label=tr!("戻る", "Back") title=tr!("戻る", "Back") on:click=move |_| ctx.go(back.clone())>
                 {icon("chev-left")}
             </button>
             <h1>{title}</h1>
@@ -332,16 +396,26 @@ fn Setup() -> impl IntoView {
         <div class="panel">
             <div class="hero">
                 <span class="mark lg" inner_html=MARK></span>
-                <h1>"鍵は、あなたの端末だけに。"</h1>
-                <p class="lead">{format!("パスワードもパスキーも{}で守ります。", pad(platform().1))}<br />"運営元にも、AI にも預けません。"</p>
+                <h1>{tr!("鍵は、あなたの端末だけに。", "Your keys stay on your devices.")}</h1>
+                <p class="lead">
+                    {tr!("パスワードもパスキーも{auth}で守ります。", "Passwords and passkeys, protected by {auth}.", auth = pad(platform().1))}
+                    <br />
+                    {tr!("運営元にも、AI にも預けません。", "Never handed to us, or to AI.")}
+                </p>
             </div>
             <div class="stack">
                 <Show when=move || ctx.backup_found.get()>
                     <div class="callout">
                         {icon("archive")}
-                        <span>{format!("以前の端末のバックアップが見つかりました。項目をこの{}に戻せます。", pad(platform().0))}</span>
+                        <span>
+                            {tr!(
+                                "以前の端末のバックアップが見つかりました。項目をこの{device}に戻せます。",
+                                "We found a backup from your previous device. You can restore your items to this {device}.",
+                                device = pad(platform().0)
+                            )}
+                        </span>
                     </div>
-                    <button class="big primary" on:click=move |_| ctx.go(Screen::Restore)>"バックアップから復元"</button>
+                    <button class="big primary" on:click=move |_| ctx.go(Screen::Restore)>{tr!("バックアップから復元", "Restore from backup")}</button>
                 </Show>
                 <button
                     class="big"
@@ -349,21 +423,27 @@ fn Setup() -> impl IntoView {
                     disabled=move || ctx.busy.get()
                     on:click=create
                 >
-                    {move || if ctx.backup_found.get() { "新しく始める".to_string() } else { format!("この{}で始める", pad(platform().0)) }}
+                    {move || {
+                        if ctx.backup_found.get() {
+                            tr!("新しく始める", "Start fresh").to_string()
+                        } else {
+                            tr!("この{device}で始める", "Get started on this {device}", device = pad(platform().0))
+                        }
+                    }}
                 </button>
                 <button class="option" disabled=move || ctx.busy.get() on:click=share>
                     {icon("devices")}
                     <span class="option-text">
-                        <strong>"複数の端末で始める"</strong>
-                        <span>"鍵を分けて持ちます。1 台を失っても開けません。"</span>
+                        <strong>{tr!("複数の端末で始める", "Use multiple devices")}</strong>
+                        <span>{tr!("鍵を分けて持ちます。1 台を失っても開けません。", "Your key is split across devices, so one lost device can't open it.")}</span>
                     </span>
                     {icon("chev-right")}
                 </button>
                 <button class="option" disabled=move || ctx.busy.get() on:click=remote>
                     {icon("phone")}
                     <span class="option-text">
-                        <strong>"スマートフォンの確認で使う"</strong>
-                        <span>"離れていても、AI のログインを手元で許可できます。"</span>
+                        <strong>{tr!("スマートフォンの確認で使う", "Approve from your phone")}</strong>
+                        <span>{tr!("離れていても、AI のログインを手元で許可できます。", "Allow AI sign-ins from your phone, even when you're away.")}</span>
                     </span>
                     {icon("chev-right")}
                 </button>
@@ -385,7 +465,13 @@ fn PairingScreen() -> impl IntoView {
         }
         let Some(p) = ctx.pairing.get_untracked() else { return };
         ctx.run("copy_text", Args { text: p.code }, move |_: ()| {
-            ctx.notice.set(Some("この端末のコードをコピーしました。他の端末の NoHack に貼り付けてください。".into()))
+            ctx.notice.set(Some(
+                tr!(
+                    "この端末のコードをコピーしました。他の端末の NoHack に貼り付けてください。",
+                    "Copied this device's code. Paste it into NoHack on your other device."
+                )
+                .into(),
+            ))
         });
     };
     let propose = move |_| {
@@ -396,7 +482,13 @@ fn PairingScreen() -> impl IntoView {
         let list: Vec<String> =
             codes.get_untracked().split_whitespace().map(str::to_owned).filter(|c| !c.is_empty()).collect();
         ctx.run("shared_propose", Args { codes: list }, move |_: String| {
-            ctx.notice.set(Some("他の端末に構成を送りました。各端末で確認コードを確かめて「承認」を押してください。".into()))
+            ctx.notice.set(Some(
+                tr!(
+                    "他の端末に構成を送りました。各端末で確認コードを確かめて「承認」を押してください。",
+                    "Sent the setup to your other devices. Check the code on each one and click Approve."
+                )
+                .into(),
+            ))
         });
     };
     let accept = move |_| ctx.run("shared_accept", NoArgs {}, move |_: ()| ctx.notice.set(None));
@@ -408,26 +500,36 @@ fn PairingScreen() -> impl IntoView {
             <div class="share">
                 <span>{title}</span>
                 <code class="fingerprint">{r.fingerprint}</code>
-                <span>{format!("端末 {} 台 / パスワードを開くのに必要な端末 {} 台", r.devices, r.threshold)}</span>
+                <span>
+                    {tr!(
+                        "端末 {devices} 台 / パスワードを開くのに必要な端末 {threshold} 台",
+                        "{devices} devices · {threshold} needed to open a password",
+                        devices = r.devices,
+                        threshold = r.threshold
+                    )}
+                </span>
             </div>
         }
     };
 
     view! {
         <div class="panel">
-            <PageHeadAction title="端末をつなぐ" label="取りやめる" />
+            <PageHeadAction title=tr!("端末をつなぐ", "Connect devices") label=tr!("取りやめる", "Cancel") />
             {move || match pairing() {
                 None => view! { <div class="spinner"></div> }.into_any(),
                 // 他の端末から構成が届いている: 確認コードを確かめて承認する
                 Some(Pairing { proposal: Some(r), .. }) => view! {
                     <p class="hint">
-                        "他の端末から構成が届きました。下の確認コードが、全員の端末で同じであることを確かめてください。違っていたら拒否してください。"
+                        {tr!(
+                            "他の端末から構成が届きました。下の確認コードが、全員の端末で同じであることを確かめてください。違っていたら拒否してください。",
+                            "A setup arrived from another device. Make sure the code below is the same on every device. If it isn't, deny it."
+                        )}
                     </p>
-                    {roster("確認コード", r)}
+                    {roster(tr!("確認コード", "Verification code"), r)}
                     <div class="grow"></div>
                     <div class="inline">
-                        <button class="big" disabled=move || ctx.busy.get() on:click=reject>"拒否"</button>
-                        <button class="big primary" disabled=move || ctx.busy.get() on:click=accept>"承認"</button>
+                        <button class="big" disabled=move || ctx.busy.get() on:click=reject>{tr!("拒否", "Deny")}</button>
+                        <button class="big primary" disabled=move || ctx.busy.get() on:click=accept>{tr!("承認", "Approve")}</button>
                     </div>
                 }
                 .into_any(),
@@ -436,16 +538,19 @@ fn PairingScreen() -> impl IntoView {
                     let r_can_create = r.can_create;
                     view! {
                     <p class="hint">
-                        "この端末は承認済みです。全員の端末で同じ確認コードが表示され、承認されたことを確かめてください。"
+                        {tr!(
+                            "この端末は承認済みです。全員の端末で同じ確認コードが表示され、承認されたことを確かめてください。",
+                            "This device has approved. Make sure every device shows the same code and has approved it."
+                        )}
                     </p>
-                    {roster("確認コード", r)}
+                    {roster(tr!("確認コード", "Verification code"), r)}
                     <Show
                         when=move || r_can_create
-                        fallback=|| view! { <div class="callout">{icon("check")}<span>"構成を作った端末で鍵が作成されるのを待っています…"</span></div> }
+                        fallback=|| view! { <div class="callout">{icon("check")}<span>{tr!("構成を作った端末で鍵が作成されるのを待っています…", "Waiting for the device that made the setup to create the keys…")}</span></div> }
                     >
                         <div class="grow"></div>
                         <button class="big primary" disabled=move || ctx.busy.get() on:click=create>
-                            {move || if ctx.busy.get() { "鍵を作成しています…" } else { "鍵を作成" }}
+                            {move || if ctx.busy.get() { tr!("鍵を作成しています…", "Creating keys…") } else { tr!("鍵を作成", "Create keys") }}
                         </button>
                     </Show>
                 }
@@ -454,15 +559,20 @@ fn PairingScreen() -> impl IntoView {
                 // まだ何も決まっていない: コードを交換する
                 Some(p) => view! {
                     <section class="card">
-                        <h2><span class="num">"1"</span>"この端末のコードを渡す"</h2>
-                        <p class="hint small">"各端末でこの画面を開き、それぞれのコードをコピーして、構成を作る 1 台に送ります。"</p>
+                        <h2><span class="num">"1"</span>{tr!("この端末のコードを渡す", "Share this device's code")}</h2>
+                        <p class="hint small">
+                            {tr!(
+                                "各端末でこの画面を開き、それぞれのコードをコピーして、構成を作る 1 台に送ります。",
+                                "Open this screen on each device, copy its code, and send it to the one device that will make the setup."
+                            )}
+                        </p>
                         <code class="box">{p.code}</code>
-                        <button disabled=move || ctx.busy.get() on:click=copy>"この端末のコードをコピー"</button>
+                        <button disabled=move || ctx.busy.get() on:click=copy>{tr!("この端末のコードをコピー", "Copy this device's code")}</button>
                     </section>
                     <section class="card">
-                    <h2><span class="num">"2"</span>"構成を作る（1 台だけで行う）"</h2>
+                    <h2><span class="num">"2"</span>{tr!("構成を作る（1 台だけで行う）", "Make the setup (on one device only)")}</h2>
                     <label class="field">
-                        <span>"他の端末のコード（1 行に 1 つ）"</span>
+                        <span>{tr!("他の端末のコード（1 行に 1 つ）", "Codes from your other devices (one per line)")}</span>
                         <textarea
                             rows="3"
                             placeholder="nhp1-…"
@@ -471,7 +581,7 @@ fn PairingScreen() -> impl IntoView {
                             on:input:target=move |ev| codes.set(ev.target().value())
                         ></textarea>
                     </label>
-                    <button class="primary" disabled=move || ctx.busy.get() on:click=propose>"この構成を他の端末に送る"</button>
+                    <button class="primary" disabled=move || ctx.busy.get() on:click=propose>{tr!("この構成を他の端末に送る", "Send the setup to other devices")}</button>
                     </section>
                 }
                 .into_any(),
@@ -485,19 +595,27 @@ fn Shares(info: RecoveryInfo) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let confirmed = RwSignal::new(false);
     let count = info.manual.len();
-    let stored = info.stored_in.join("、");
+    let stored = info.stored_in.join(list_sep());
     view! {
         <div class="panel">
-            <div class="page-head"><h1>"復旧断片を控えてください"</h1></div>
+            <div class="page-head"><h1>{tr!("復旧断片を控えてください", "Write down your recovery shares")}</h1></div>
             <p class="hint">
                 {if stored.is_empty() {
-                    format!("下の {count} 個を控えてください。")
+                    tr!("下の {count} 個を控えてください。", "Write down the {count} shares below. ", count = count)
                 } else {
-                    format!("復旧断片の 1 個は「{stored}」に保存しました。残りの {count} 個を控えてください。")
+                    tr!(
+                        "復旧断片の 1 個は「{stored}」に保存しました。残りの {count} 個を控えてください。",
+                        "One recovery share is saved in {stored}. Write down the other {count}. ",
+                        stored = stored,
+                        count = count
+                    )
                 }}
-                "端末を失ったときは、この断片で復旧します。別々の場所に保管してください。"
+                {tr!(
+                    "端末を失ったときは、この断片で復旧します。別々の場所に保管してください。",
+                    "If you lose this device, you'll use them to recover. Keep them in separate places."
+                )}
             </p>
-            <div class="callout warn">{icon("alert")}<span>"この画面を閉じると、二度と表示できません。"</span></div>
+            <div class="callout warn">{icon("alert")}<span>{tr!("この画面を閉じると、二度と表示できません。", "Once you close this screen, you can't see them again.")}</span></div>
             {info
                 .manual
                 .into_iter()
@@ -505,7 +623,7 @@ fn Shares(info: RecoveryInfo) -> impl IntoView {
                 .map(|(i, share)| {
                     view! {
                         <div class="share">
-                            <span>{format!("断片 {} / {}", i + 1, count)}</span>
+                            <span>{tr!("断片 {n} / {count}", "Share {n} of {count}", n = i + 1, count = count)}</span>
                             <code>{share}</code>
                         </div>
                     }
@@ -513,11 +631,11 @@ fn Shares(info: RecoveryInfo) -> impl IntoView {
                 .collect_view()}
             <label class="check">
                 <input type="checkbox" on:change:target=move |ev| confirmed.set(ev.target().checked()) />
-                <span>"全て控えて、別々の場所に保管します"</span>
+                <span>{tr!("全て控えて、別々の場所に保管します", "I've written them all down and will keep them in separate places")}</span>
             </label>
             <div class="actions">
                 <button class="big primary" disabled=move || !confirmed.get() on:click=move |_| ctx.go(Screen::List)>
-                    "続ける"
+                    {tr!("続ける", "Continue")}
                 </button>
             </div>
         </div>
@@ -535,15 +653,15 @@ fn Locked() -> impl IntoView {
     view! {
         <div class="panel center">
             <div class="badge">{icon("lock")}</div>
-            <h1>"ロックされています"</h1>
-            <p class="hint">{format!("{}で解除します。", pad(platform().1).trim_start())}</p>
+            <h1>{tr!("ロックされています", "Locked")}</h1>
+            <p class="hint">{tr!("{auth}で解除します。", "Unlock with {auth}.", auth = pad(platform().1).trim_start())}</p>
             <button node_ref=button class="primary big" disabled=move || ctx.busy.get() on:click=unlock>
                 {icon("touch")}
-                <span>{move || if ctx.busy.get() { "本人確認を待っています…" } else { "ロックを解除" }}</span>
+                <span>{move || if ctx.busy.get() { tr!("本人確認を待っています…", "Waiting for verification…") } else { tr!("ロックを解除", "Unlock") }}</span>
             </button>
             <Show when=move || !ctx.shared.get()>
                 <button class="link" type="button" on:click=move |_| ctx.go(Screen::Recover)>
-                    "解除できないときは復旧断片で復旧"
+                    {tr!("解除できないときは復旧断片で復旧", "Can't unlock? Recover with recovery shares")}
                 </button>
             </Show>
         </div>
@@ -566,13 +684,21 @@ fn Recover() -> impl IntoView {
     };
     view! {
         <form class="panel" on:submit=submit>
-            <PageHead title="復旧" back=Screen::Locked />
+            <PageHead title=tr!("復旧", "Recover") back=Screen::Locked />
             <p class="hint">
-                {format!("復旧断片で Vault を開き直し、この{}の新しい鍵に結び付けます。完了すると古い断片は使えなくなり、新しい断片が発行されます。", pad(platform().0))}
+                {tr!(
+                    "復旧断片で Vault を開き直し、この{device}の新しい鍵に結び付けます。完了すると古い断片は使えなくなり、新しい断片が発行されます。",
+                    "Reopen your vault with recovery shares and tie it to a new key on this {device}. Your old shares then stop working, and you'll get new ones.",
+                    device = pad(platform().0)
+                )}
             </p>
-            <Field label="復旧断片（1 個目）" value=first placeholder="nhr1-…" focus=true />
-            <Field label="復旧断片（2 個目。この端末に保存した断片が残っていれば不要）" value=second placeholder="nhr1-…" />
-            <div class="actions"><button class="primary big" type="submit" disabled=move || ctx.busy.get()>"復旧する"</button></div>
+            <Field label=tr!("復旧断片（1 個目）", "Recovery share 1") value=first placeholder="nhr1-…" focus=true />
+            <Field
+                label=tr!("復旧断片（2 個目。この端末に保存した断片が残っていれば不要）", "Recovery share 2 (not needed if one is still saved on this device)")
+                value=second
+                placeholder="nhr1-…"
+            />
+            <div class="actions"><button class="primary big" type="submit" disabled=move || ctx.busy.get()>{tr!("復旧する", "Recover")}</button></div>
         </form>
     }
 }
@@ -594,13 +720,17 @@ fn Restore() -> impl IntoView {
     };
     view! {
         <form class="panel" on:submit=submit>
-            <PageHead title="バックアップから復元" back=Screen::Setup />
+            <PageHead title=tr!("バックアップから復元", "Restore from backup") back=Screen::Setup />
             <p class="hint">
-                {format!("バックアップと復旧断片で、項目をこの{}に復元します。復旧断片がクラウドに保存されていれば、何も入力せずに「復元する」を押してください。", pad(platform().0))}
+                {tr!(
+                    "バックアップと復旧断片で、項目をこの{device}に復元します。復旧断片がクラウドに保存されていれば、何も入力せずに「復元する」を押してください。",
+                    "Restore your items to this {device} from the backup and your recovery shares. If your shares are saved in the cloud, just click Restore without entering anything.",
+                    device = pad(platform().0)
+                )}
             </p>
-            <Field label="復旧断片（控えている場合）" value=first placeholder="nhr1-…" />
-            <Field label="復旧断片（2 個目）" value=second placeholder="nhr1-…" />
-            <div class="actions"><button class="primary big" type="submit" disabled=move || ctx.busy.get()>"復元する"</button></div>
+            <Field label=tr!("復旧断片（控えている場合）", "Recovery share (if you wrote one down)") value=first placeholder="nhr1-…" />
+            <Field label=tr!("復旧断片（2 個目）", "Recovery share 2") value=second placeholder="nhr1-…" />
+            <div class="actions"><button class="primary big" type="submit" disabled=move || ctx.busy.get()>{tr!("復元する", "Restore")}</button></div>
         </form>
     }
 }
@@ -646,7 +776,11 @@ fn can_strengthen(ctx: Ctx) -> bool {
 fn RecoveryStrength() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let connect = move |account: AccountStatus| {
-        ctx.notice.set(Some(format!("ブラウザが開きます。{}でサインインし、アクセスを許可してください。", account.name)));
+        ctx.notice.set(Some(tr!(
+            "ブラウザが開きます。{name}でサインインし、アクセスを許可してください。",
+            "Your browser will open. Sign in to your {name} and allow access.",
+            name = account.name
+        )));
         ctx.run("cloud_connect", AccountArgs { account: account.id }, move |info: RecoveryInfo| {
             ctx.show_recovery(info);
             ctx.refresh_cloud();
@@ -664,26 +798,52 @@ fn RecoveryStrength() -> impl IntoView {
             if ctx.shared.get() {
                 return view! {
                     <section class="card">
-                        <div class="card-head"><span class="chip">{icon("shield")}</span><h2>"復旧の守り"</h2><span class="pill ok">"端末で分散"</span></div>
-                        <p class="hint">"複数の端末で使っているため、鍵は端末に分かれています。クラウドのアカウントは使いません。"</p>
+                        <div class="card-head"><span class="chip">{icon("shield")}</span><h2>{tr!("復旧の守り", "Recovery protection")}</h2><span class="pill ok">{tr!("端末で分散", "Split across devices")}</span></div>
+                        <p class="hint">
+                            {tr!(
+                                "複数の端末で使っているため、鍵は端末に分かれています。クラウドのアカウントは使いません。",
+                                "Because you use multiple devices, your key is split across them. No cloud accounts are used."
+                            )}
+                        </p>
                     </section>
                 }
                 .into_any();
             }
             let (connected, offered, clouds) = cloud_summary(&found);
             let (pill_class, pill, level) = if clouds >= 2 {
-                ("pill ok", "強化", "別々の会社に分けて保存しています。どちらか 1 社を破られても開けません。")
+                (
+                    "pill ok",
+                    tr!("強化", "Strong"),
+                    tr!(
+                        "別々の会社に分けて保存しています。どちらか 1 社を破られても開けません。",
+                        "Saved with two different companies. A breach at either one can't open it."
+                    ),
+                )
             } else if clouds == 1 {
-                ("pill warn", "標準", "1 つのクラウドに保存しています。もう 1 社のアカウントを足すと、より安全になります。")
+                (
+                    "pill warn",
+                    tr!("標準", "Standard"),
+                    tr!(
+                        "1 つのクラウドに保存しています。もう 1 社のアカウントを足すと、より安全になります。",
+                        "Saved in one cloud. Add an account from another company to make it safer."
+                    ),
+                )
             } else {
-                ("pill", "クラウドなし", "クラウドには保存していません。足りない分は、控えた復旧断片で復旧します。")
+                (
+                    "pill",
+                    tr!("クラウドなし", "No cloud"),
+                    tr!(
+                        "クラウドには保存していません。足りない分は、控えた復旧断片で復旧します。",
+                        "Nothing is saved in the cloud. You'll recover with the shares you wrote down."
+                    ),
+                )
             };
             view! {
                 <section class="card">
-                    <div class="card-head"><span class="chip">{icon("shield")}</span><h2>"復旧の守り"</h2><span class=pill_class>{pill}</span></div>
+                    <div class="card-head"><span class="chip">{icon("shield")}</span><h2>{tr!("復旧の守り", "Recovery protection")}</h2><span class=pill_class>{pill}</span></div>
                     <p class="hint">{level}</p>
                     {found.apple.then(|| view! {
-                        <div class="status-line">{icon("cloud")}<span>"iCloud キーチェーン"</span><span class="pill ok">"使えます"</span></div>
+                        <div class="status-line">{icon("cloud")}<span>{tr!("iCloud キーチェーン", "iCloud Keychain")}</span><span class="pill ok">{tr!("使えます", "Available")}</span></div>
                     })}
                     {connected.into_iter().map(|account| {
                         let name = account.name.clone();
@@ -691,12 +851,12 @@ fn RecoveryStrength() -> impl IntoView {
                             <div class="status-line">
                                 {icon("cloud")}
                                 <span>{name}</span>
-                                <button class="link" type="button" on:click=move |_| disconnect(account.clone())>"接続を解除"</button>
+                                <button class="link" type="button" on:click=move |_| disconnect(account.clone())>{tr!("接続を解除", "Disconnect")}</button>
                             </div>
                         }
                     }).collect_view()}
                     {(clouds < 2).then(|| offered.into_iter().map(|account| {
-                        let label = format!("{}を接続", account.name);
+                        let label = tr!("{name}を接続", "Connect {name}", name = account.name);
                         view! {
                             <button disabled=move || ctx.busy.get() on:click=move |_| connect(account.clone())>{label}</button>
                         }
@@ -766,10 +926,10 @@ fn DevicesSection() -> impl IntoView {
         ctx.run("link_reject", NoArgs {}, move |_: ()| refresh());
     };
     let confirm = move |_| {
-        ctx.notice.set(Some("登録済みの端末がある場合は、その端末で承認してください。".into()));
+        ctx.notice.set(Some(tr!("登録済みの端末がある場合は、その端末で承認してください。", "If you already have a registered device, approve on it.").into()));
         ctx.run("link_confirm", NoArgs {}, move |_: ()| {
             offer.set(None);
-            ctx.notice.set(Some("端末を登録しました。".into()));
+            ctx.notice.set(Some(tr!("端末を登録しました。", "Device added.").into()));
             refresh();
         })
     };
@@ -778,7 +938,7 @@ fn DevicesSection() -> impl IntoView {
             {move || {
                 let Some(st) = link.get() else {
                     return view! {
-                        <div class="card-head"><span class="chip">{icon("phone")}</span><h2>"スマートフォンによる承認"</h2></div>
+                        <div class="card-head"><span class="chip">{icon("phone")}</span><h2>{tr!("スマートフォンによる承認", "Phone approval")}</h2></div>
                     }
                     .into_any();
                 };
@@ -786,35 +946,47 @@ fn DevicesSection() -> impl IntoView {
                 let head = view! {
                     <div class="card-head">
                         <span class="chip">{icon("phone")}</span>
-                        <h2>"スマートフォンによる承認"</h2>
-                        {registered.then(|| view! { <span class="pill ok">"登録済み"</span> })}
+                        <h2>{tr!("スマートフォンによる承認", "Phone approval")}</h2>
+                        {registered.then(|| view! { <span class="pill ok">{tr!("登録済み", "Registered")}</span> })}
                     </div>
                 };
                 let intro = if registered {
-                    "ブラウザ拡張への入力は、登録した端末の署名がないと許可されません。"
+                    tr!(
+                        "ブラウザ拡張への入力は、登録した端末の署名がないと許可されません。",
+                        "The browser extension can fill only with approval from your registered device."
+                    )
                 } else {
-                    "スマートフォンを登録すると、ブラウザ拡張への入力を、スマートフォンの生体認証での承認に限れます。"
+                    tr!(
+                        "スマートフォンを登録すると、ブラウザ拡張への入力を、スマートフォンの生体認証での承認に限れます。",
+                        "Add your phone to require biometric approval on it before the browser extension fills anything."
+                    )
                 };
                 let pairing = match st.pairing.clone() {
                     Some(PairingProgress { sas: Some(sas), phone_name }) => view! {
-                        <p class="small">{format!("「{}」が参加しました。スマートフォンの画面の 6 桁と同じか確かめてください。", phone_name.unwrap_or_default())}</p>
+                        <p class="small">
+                            {tr!(
+                                "「{name}」が参加しました。スマートフォンの画面の 6 桁と同じか確かめてください。",
+                                "\u{201c}{name}\u{201d} joined. Check that these 6 digits match your phone.",
+                                name = phone_name.unwrap_or_default()
+                            )}
+                        </p>
                         <p class="sas">{sas}</p>
                         <div class="inline">
-                            <button disabled=move || ctx.busy.get() on:click=stop>"違う"</button>
-                            <button class="primary" disabled=move || ctx.busy.get() on:click=confirm>"同じ。登録する"</button>
+                            <button disabled=move || ctx.busy.get() on:click=stop>{tr!("違う", "Don't match")}</button>
+                            <button class="primary" disabled=move || ctx.busy.get() on:click=confirm>{tr!("同じ。登録する", "They match — add")}</button>
                         </div>
                     }
                     .into_any(),
                     Some(_) => view! {
                         {move || offer.get().and_then(|o| o.qr_svg).map(|svg| view! { <div class="qr" inner_html=svg></div> })}
-                        <p class="caption">"スマートフォンの NoHack で、この QR を読み取ってください。"</p>
-                        <button disabled=move || ctx.busy.get() on:click=stop>"やめる"</button>
+                        <p class="caption">{tr!("スマートフォンの NoHack で、この QR を読み取ってください。", "Scan this QR code with NoHack on your phone.")}</p>
+                        <button disabled=move || ctx.busy.get() on:click=stop>{tr!("やめる", "Cancel")}</button>
                     }
                     .into_any(),
                     None => view! {
                         <button disabled=move || ctx.busy.get() on:click=start>
                             {icon("plus")}
-                            <span>{if registered { "別の端末を登録" } else { "スマートフォンを登録" }}</span>
+                            <span>{if registered { tr!("別の端末を登録", "Add another device") } else { tr!("スマートフォンを登録", "Add your phone") }}</span>
                         </button>
                     }
                     .into_any(),
@@ -828,7 +1000,7 @@ fn DevicesSection() -> impl IntoView {
                             <button class="link" type="button" disabled=move || ctx.busy.get()
                                 on:click=move |_| {
                                     ctx.run("link_revoke", IdArgs { id: id.clone() }, move |_: ()| refresh())
-                                }>"失効"</button>
+                                }>{tr!("失効", "Revoke")}</button>
                         </div>
                     }
                 }).collect_view();
@@ -836,11 +1008,17 @@ fn DevicesSection() -> impl IntoView {
                     let on = st.fill_needs_device;
                     view! {
                         <label class="check">
-                            <span>"入力のたびに端末の承認を求める"</span>
+                            <span>{tr!("入力のたびに端末の承認を求める", "Require device approval for every fill")}</span>
                             <input type="checkbox" class="switch" prop:checked=on disabled=move || ctx.busy.get()
                                 on:change=move |ev| {
                                     let needs_device = event_target_checked(&ev);
-                                    ctx.notice.set(Some("署名なしに戻すときは、登録済みの端末で承認してください。".into()));
+                                    ctx.notice.set(Some(
+                                        tr!(
+                                            "署名なしに戻すときは、登録済みの端末で承認してください。",
+                                            "To turn this off, approve on your registered device."
+                                        )
+                                        .into(),
+                                    ));
                                     ctx.run("link_set_fill_mode", FillModeArgs { needs_device }, move |_: ()| refresh())
                                 } />
                         </label>
@@ -852,38 +1030,138 @@ fn DevicesSection() -> impl IntoView {
     }
 }
 
+/// 自動更新の様子（アプリ側の `updates::UpdateStatus`）。
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+struct UpdateStatus {
+    #[serde(default)]
+    current: String,
+    #[serde(default)]
+    available: Option<String>,
+    #[serde(default)]
+    phase: String,
+    #[serde(default)]
+    error: String,
+}
+
+/// 新しい版の様子を読み、10 分ごとに読み直す。
+fn update_status() -> RwSignal<UpdateStatus> {
+    let status = RwSignal::new(UpdateStatus::default());
+    spawn_local(async move {
+        loop {
+            if let Ok(s) = invoke::<UpdateStatus>("update_status", &NoArgs {}).await {
+                status.set(s);
+            }
+            sleep_ms(10 * 60 * 1000).await;
+        }
+    });
+    status
+}
+
+/// 待つ（ブラウザの setTimeout）。
+async fn sleep_ms(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
+fn install_update(status: RwSignal<UpdateStatus>) {
+    status.update(|s| s.phase = "downloading".into());
+    spawn_local(async move {
+        if let Err(e) = invoke::<()>("install_update", &NoArgs {}).await {
+            status.update(|s| {
+                s.phase = "error".into();
+                s.error = e;
+            });
+        }
+    });
+}
+
+#[component]
+fn UpdatesCard() -> impl IntoView {
+    let status = update_status();
+    let check = move |_| {
+        status.update(|s| s.phase = "checking".into());
+        spawn_local(async move {
+            if let Ok(s) = invoke::<UpdateStatus>("check_update", &NoArgs {}).await {
+                status.set(s);
+            }
+        });
+    };
+    view! {
+        <section class="card">
+            {move || {
+                let s = status.get();
+                let busy = s.phase == "checking" || s.phase == "downloading";
+                let (pill_class, pill) = match (&s.available, s.phase.as_str()) {
+                    (_, "disabled") => ("pill", tr!("開発版", "Dev build")),
+                    (Some(_), _) => ("pill warn", tr!("更新あり", "Update available")),
+                    (None, "error") => ("pill bad", tr!("失敗", "Failed")),
+                    (None, _) => ("pill ok", tr!("最新", "Up to date")),
+                };
+                let text = match (&s.available, s.phase.as_str()) {
+                    (_, "disabled") => tr!("開発中のビルドは、自動で更新しません。", "Development builds don't update automatically.").to_string(),
+                    (_, "error") => s.error.clone(),
+                    (_, "downloading") => tr!("新しい版を入れています。終わると起動し直します。", "Installing the update. NoHack will restart when it's done.").to_string(),
+                    (Some(v), _) => tr!("新しい版 {v} があります（いまは {c}）。", "Version {v} is available (you have {c}).", v = v, c = s.current),
+                    (None, _) => tr!("バージョン {c}。新しい版は自動で確かめます。", "Version {c}. NoHack checks for updates automatically.", c = s.current),
+                };
+                let has_update = s.available.is_some() && s.phase != "disabled";
+                let can_check = s.phase != "disabled";
+                view! {
+                    <div class="card-head"><span class="chip">{icon("download")}</span><h2>{tr!("アップデート", "Updates")}</h2><span class=pill_class>{pill}</span></div>
+                    <p class="hint">{text}</p>
+                    {has_update.then(|| view! {
+                        <button class="primary" disabled=busy on:click=move |_| install_update(status)>{icon("download")}{tr!("更新して起動し直す", "Update and restart")}</button>
+                    })}
+                    {(!has_update && can_check).then(|| view! {
+                        <button disabled=busy on:click=check>{icon("refresh")}{tr!("今すぐ確かめる", "Check now")}</button>
+                    })}
+                }
+            }}
+        </section>
+    }
+}
+
 #[component]
 fn Settings() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     ctx.refresh_cloud();
     view! {
         <div class="panel">
-            <PageHead title="設定" back=Screen::List />
+            <PageHead title=tr!("設定", "Settings") back=Screen::List />
             <RecoveryStrength />
             <DevicesSection />
             <section class="card">
                 {move || {
                     let (pill_class, pill, text) = match ctx.backup.get().as_str() {
-                        "ok" => ("pill ok", "最新", "最新の状態を保存しています。"),
-                        "failed" => ("pill bad", "失敗", "バックアップを保存できませんでした。保存先を確かめてください。"),
-                        _ => ("pill", "オフ", "保存先がないため、バックアップは作っていません。"),
+                        "ok" => ("pill ok", tr!("最新", "Up to date"), tr!("最新の状態を保存しています。", "Your latest changes are backed up.")),
+                        "failed" => (
+                            "pill bad",
+                            tr!("失敗", "Failed"),
+                            tr!("バックアップを保存できませんでした。保存先を確かめてください。", "Couldn't save the backup. Check the backup location."),
+                        ),
+                        _ => ("pill", tr!("オフ", "Off"), tr!("保存先がないため、バックアップは作っていません。", "There's no backup location, so no backups are made.")),
                     };
                     view! {
-                        <div class="card-head"><span class="chip">{icon("archive")}</span><h2>"バックアップ"</h2><span class=pill_class>{pill}</span></div>
+                        <div class="card-head"><span class="chip">{icon("archive")}</span><h2>{tr!("バックアップ", "Backup")}</h2><span class=pill_class>{pill}</span></div>
                         <p class="hint">{text}</p>
                     }
                 }}
             </section>
             <section class="card">
-                <div class="card-head"><span class="chip">{icon("laptop")}</span><h2>"この端末"</h2></div>
+                <div class="card-head"><span class="chip">{icon("laptop")}</span><h2>{tr!("この端末", "This device")}</h2></div>
                 <p class="hint">
                     {move || if ctx.shared.get() {
-                        "複数の端末で使うモードです。"
+                        tr!("複数の端末で使うモードです。", "Multi-device mode.")
                     } else {
-                        "この端末だけで使うモードです。"
+                        tr!("この端末だけで使うモードです。", "Single-device mode.")
                     }}
                 </p>
             </section>
+            <UpdatesCard />
         </div>
     }
 }
@@ -894,6 +1172,26 @@ struct IdArgs {
 }
 
 /// 項目の頭文字と、題名から決まる色の番号。
+/// 項目の印。サービスのロゴ → サイトのアイコン → 頭文字の箱、の順に使う。
+/// CSP が inline の style を許さないので、色は SVG の属性で付ける。
+fn item_mark(title: &str, brand: Option<Brand>, icon: &str, small: bool) -> AnyView {
+    let size = if small { "mark-sm" } else { "" };
+    if let Some(brand) = brand {
+        return view! {
+            <svg class=format!("brand {size}") viewBox="0 0 32 32" aria-hidden="true">
+                <rect width="32" height="32" rx="9" fill=brand.bg />
+                <path transform="translate(7 7) scale(0.75)" fill=brand.fg d=brand.path />
+            </svg>
+        }
+        .into_any();
+    }
+    if !icon.is_empty() {
+        return view! { <span class=format!("site-icon {size}") aria-hidden="true"><img src=icon.to_string() alt="" /></span> }.into_any();
+    }
+    let (letter, class) = avatar(title);
+    view! { <span class=format!("{class} {size}") aria-hidden="true">{letter}</span> }.into_any()
+}
+
 fn avatar(title: &str) -> (String, String) {
     let letter = title.trim().chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".to_string());
     let hue = title.chars().fold(0u32, |acc, c| acc.wrapping_mul(31).wrapping_add(c as u32)) % 6;
@@ -911,6 +1209,7 @@ fn List() -> impl IntoView {
         loaded.set(true);
     });
     ctx.refresh_cloud();
+    let update = update_status();
     let search = NodeRef::<leptos::html::Input>::new();
     search.on_load(|el| {
         let _ = el.focus();
@@ -933,7 +1232,7 @@ fn List() -> impl IntoView {
     let add = move |_| ctx.go(Screen::Edit(None));
     let copy_password = move |id: String| {
         ctx.run("copy_password", IdArgs { id }, move |_: ()| {
-            ctx.notice.set(Some("パスワードをコピーしました。30 秒後に消去します。".into()))
+            ctx.notice.set(Some(tr!("パスワードをコピーしました。30 秒後に消去します。", "Password copied. It'll be cleared in 30 seconds.").into()))
         })
     };
     // 検索して Enter で、先頭の項目のパスワードをコピーする。
@@ -953,16 +1252,16 @@ fn List() -> impl IntoView {
                     <input
                         node_ref=search
                         type="search"
-                        placeholder="検索"
-                        aria-label="項目を検索"
+                        placeholder=tr!("検索", "Search")
+                        aria-label=tr!("項目を検索", "Search items")
                         prop:value=move || query.get()
                         on:input:target=move |ev| query.set(ev.target().value())
                         on:keydown=on_enter
                     />
                 </label>
-                <button class="ghost" aria-label="今すぐロック" title="今すぐロック" on:click=lock>{icon("lock")}</button>
-                <button class="ghost" aria-label="設定" title="設定" on:click=move |_| ctx.go(Screen::Settings)>{icon("settings")}</button>
-                <button class="icon primary" aria-label="項目を追加" title="項目を追加" on:click=add>{icon("plus")}</button>
+                <button class="ghost" aria-label=tr!("今すぐロック", "Lock now") title=tr!("今すぐロック", "Lock now") on:click=lock>{icon("lock")}</button>
+                <button class="ghost" aria-label=tr!("設定", "Settings") title=tr!("設定", "Settings") on:click=move |_| ctx.go(Screen::Settings)>{icon("settings")}</button>
+                <button class="icon primary" aria-label=tr!("項目を追加", "Add item") title=tr!("項目を追加", "Add item") on:click=add>{icon("plus")}</button>
             </header>
             {move || {
                 let q = query.get();
@@ -970,7 +1269,7 @@ fn List() -> impl IntoView {
                     return ().into_any();
                 }
                 filtered().into_iter().next().map(|first| {
-                    view! { <p class="keyhint"><kbd>"↵"</kbd><span>{format!("「{}」のパスワードをコピー", first.title)}</span></p> }
+                    view! { <p class="keyhint"><kbd>"↵"</kbd><span>{tr!("「{title}」のパスワードをコピー", "Copy password for {title}", title = first.title)}</span></p> }
                 }).into_any()
             }}
             <ul class:blank=move || filtered().is_empty()>
@@ -984,14 +1283,17 @@ fn List() -> impl IntoView {
                             return view! {
                                 <li class="empty">
                                     <div class="badge">{icon("key")}</div>
-                                    <strong>"まだ項目がありません"</strong>
-                                    <span>"ログイン情報を追加すると、ここに並びます。"</span>
-                                    <button class="primary" on:click=add>{icon("plus")}<span>"最初の項目を追加"</span></button>
+                                    <strong>{tr!("まだ項目がありません", "No items yet")}</strong>
+                                    <span>{tr!("ログイン情報を追加すると、ここに並びます。", "Add a login and it'll show up here.")}</span>
+                                    <button class="primary" on:click=add>{icon("plus")}<span>{tr!("最初の項目を追加", "Add your first item")}</span></button>
                                 </li>
                             }
                             .into_any();
                         }
-                        return view! { <li class="empty plain"><strong>"一致する項目がありません"</strong><span>"題名・ユーザー名・URL で探せます。"</span></li> }.into_any();
+                        return view! { <li class="empty plain">
+                                <strong>{tr!("一致する項目がありません", "No matching items")}</strong>
+                                <span>{tr!("題名・ユーザー名・URL で探せます。", "Search by title, username, or URL.")}</span>
+                            </li> }.into_any();
                     }
                     rows.into_iter()
                         .map(|item| {
@@ -1002,30 +1304,30 @@ fn List() -> impl IntoView {
                                     text: String,
                                 }
                                 ctx.run("copy_text", Args { text: username.clone() }, move |_: ()| {
-                                    ctx.notice.set(Some("ユーザー名をコピーしました。".into()))
+                                    ctx.notice.set(Some(tr!("ユーザー名をコピーしました。", "Username copied.").into()))
                                 })
                             };
-                            let (letter, class) = avatar(&item.title);
+                            let mark = item_mark(&item.title, item.brand.clone(), &item.icon, false);
                             let has_username = !item.username.is_empty();
                             view! {
                                 <li>
-                                    <button class="row" title="開いて編集" on:click=move |_| ctx.go(Screen::Edit(Some(edit.clone())))>
-                                        <span class=class aria-hidden="true">{letter}</span>
+                                    <button class="row" title=tr!("開いて編集", "Open to edit") on:click=move |_| ctx.go(Screen::Edit(Some(edit.clone())))>
+                                        {mark}
                                         <span class="row-text">
                                             <strong>{item.title}</strong>
-                                            <span>{if has_username { item.username } else { "ユーザー名なし".to_string() }}</span>
+                                            <span>{if has_username { item.username } else { tr!("ユーザー名なし", "No username").to_string() }}</span>
                                         </span>
                                     </button>
                                     <button
                                         class="ghost"
-                                        title="ユーザー名をコピー"
-                                        aria-label="ユーザー名をコピー"
+                                        title=tr!("ユーザー名をコピー", "Copy username")
+                                        aria-label=tr!("ユーザー名をコピー", "Copy username")
                                         disabled=!has_username
                                         on:click=copy_username
                                     >
                                         {icon("user")}
                                     </button>
-                                    <button class="ghost" title="パスワードをコピー" aria-label="パスワードをコピー" on:click=move |_| copy_password(id.clone())>
+                                    <button class="ghost" title=tr!("パスワードをコピー", "Copy password") aria-label=tr!("パスワードをコピー", "Copy password") on:click=move |_| copy_password(id.clone())>
                                         {icon("key")}
                                     </button>
                                 </li>
@@ -1035,15 +1337,31 @@ fn List() -> impl IntoView {
                         .into_any()
                 }}
             </ul>
+            {move || {
+                let s = update.get();
+                let version = s.available.clone().filter(|_| s.phase != "disabled")?;
+                let busy = s.phase == "downloading";
+                Some(view! {
+                    <button class="nudge option slim" disabled=busy on:click=move |_| install_update(update)>
+                        {icon("download")}
+                        <span class="option-text"><strong>{if busy {
+                            tr!("更新しています…", "Updating…").to_string()
+                        } else {
+                            tr!("新しい版 {v} に更新する", "Update to version {v}", v = version)
+                        }}</strong></span>
+                        {icon("chev-right")}
+                    </button>
+                })
+            }}
             {move || can_strengthen(ctx).then(|| view! {
                 <button class="nudge option slim" on:click=move |_| ctx.go(Screen::Settings)>
                     {icon("shield")}
-                    <span class="option-text"><strong>"復旧の守りを強くできます"</strong></span>
+                    <span class="option-text"><strong>{tr!("復旧の守りを強くできます", "Strengthen your recovery protection")}</strong></span>
                     {icon("chev-right")}
                 </button>
             })}
             {move || (ctx.backup.get() == "failed").then(|| view! {
-                <div class="callout error">{icon("alert")}<span>"バックアップを保存できませんでした。設定で確かめてください。"</span></div>
+                <div class="callout error">{icon("alert")}<span>{tr!("バックアップを保存できませんでした。設定で確かめてください。", "Couldn't save the backup. Check Settings.")}</span></div>
             })}
         </div>
     }
@@ -1059,6 +1377,8 @@ fn Edit(item: Option<Item>) -> impl IntoView {
     let url = field(|i| &i.url);
     let password = RwSignal::new(String::new());
     let notes = RwSignal::new(String::new());
+    // 確認コード（2FA）のセットアップキー。既存の値は読み込まない（空なら今の設定のまま）。
+    let totp = RwSignal::new(String::new());
     let show = RwSignal::new(false);
     let confirm_delete = RwSignal::new(false);
 
@@ -1091,6 +1411,7 @@ fn Edit(item: Option<Item>) -> impl IntoView {
             url: String,
             password: String,
             notes: String,
+            totp: String,
         }
         #[derive(Serialize)]
         struct Args {
@@ -1105,6 +1426,7 @@ fn Edit(item: Option<Item>) -> impl IntoView {
                 url: url.get_untracked(),
                 password: password.get_untracked(),
                 notes: notes.get_untracked(),
+                totp: totp.get_untracked(),
             },
         };
         ctx.run("save_item", args, move |_: ()| ctx.go(Screen::List));
@@ -1123,12 +1445,12 @@ fn Edit(item: Option<Item>) -> impl IntoView {
 
     view! {
         <form class="panel" on:submit=submit>
-            <PageHead title=if is_existing { "項目を編集" } else { "項目を追加" } back=Screen::List />
-            <Field label="題名" value=title focus=!is_existing />
-            <Field label="ユーザー名" value=username />
+            <PageHead title=if is_existing { tr!("項目を編集", "Edit item") } else { tr!("項目を追加", "Add item") } back=Screen::List />
+            <Field label=tr!("題名", "Title") value=title focus=!is_existing />
+            <Field label=tr!("ユーザー名", "Username") value=username />
             <Field label="URL" value=url placeholder="https://" />
             <div class="field">
-                <label for="item-password">"パスワード"</label>
+                <label for="item-password">{tr!("パスワード", "Password")}</label>
                 <div class="input-group">
                     <input
                         id="item-password"
@@ -1142,19 +1464,34 @@ fn Edit(item: Option<Item>) -> impl IntoView {
                         class="ghost"
                         type="button"
                         aria-pressed=move || show.get().to_string()
-                        aria-label="パスワードを表示"
-                        title=move || if show.get() { "隠す" } else { "表示" }
+                        aria-label=tr!("パスワードを表示", "Show password")
+                        title=move || if show.get() { tr!("隠す", "Hide") } else { tr!("表示", "Show") }
                         on:click=move |_| show.update(|s| *s = !*s)
                     >
                         {move || if show.get() { icon("eye-off").into_any() } else { icon("eye").into_any() }}
                     </button>
-                    <button class="ghost" type="button" aria-label="パスワードを生成" title="パスワードを生成" on:click=generate>
+                    <button class="ghost" type="button" aria-label=tr!("パスワードを生成", "Generate password") title=tr!("パスワードを生成", "Generate password") on:click=generate>
                         {icon("refresh")}
                     </button>
                 </div>
             </div>
             <label class="field">
-                <span>"メモ"</span>
+                <span>{tr!("確認コード（2FA）", "Verification code (2FA)")}</span>
+                <input
+                    type="password"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder=move || if is_existing {
+                        tr!("変えるときだけ入力", "Only to change it")
+                    } else {
+                        tr!("セットアップキー、または otpauth://", "Setup key or otpauth://")
+                    }
+                    prop:value=move || totp.get()
+                    on:input:target=move |ev| totp.set(ev.target().value())
+                />
+            </label>
+            <label class="field">
+                <span>{tr!("メモ", "Notes")}</span>
                 <textarea
                     rows="3"
                     prop:value=move || notes.get()
@@ -1164,12 +1501,12 @@ fn Edit(item: Option<Item>) -> impl IntoView {
             <div class="actions">
                 <Show when=move || is_existing>
                     <button class="danger" class:armed=move || confirm_delete.get() type="button" on:click=delete.clone()>
-                        {move || if confirm_delete.get() { "もう一度押して削除" } else { "削除" }}
+                        {move || if confirm_delete.get() { tr!("もう一度押して削除", "Click again to delete") } else { tr!("削除", "Delete") }}
                     </button>
                 </Show>
                 <span class="grow"></span>
-                <button type="button" on:click=move |_| ctx.go(Screen::List)>"キャンセル"</button>
-                <button class="primary" type="submit" disabled=move || ctx.busy.get()>"保存"</button>
+                <button type="button" on:click=move |_| ctx.go(Screen::List)>{tr!("キャンセル", "Cancel")}</button>
+                <button class="primary" type="submit" disabled=move || ctx.busy.get()>{tr!("保存", "Save")}</button>
             </div>
         </form>
     }
@@ -1199,26 +1536,29 @@ fn Approve(approval: Approval) -> impl IntoView {
         });
     };
     let from_agent = !approval.agent.is_empty();
+    let purpose = approval.purpose.clone();
+    let has_purpose = from_agent && !purpose.is_empty();
     let kind = approval.kind.as_str();
-    // 見出しにはサイト名を入れる（「github.com に / ログインしようとしています」）。
-    let (particle, heading, label, go) = match (kind, from_agent) {
-        ("passkey_create", false) => ("の", "パスキーを作りますか？", "パスキー", "許可して作成"),
-        ("passkey_create", true) => ("の", "パスキーを作ろうとしています", "パスキー", "許可して作成"),
-        ("passkey_get", false) => ("に", "パスキーでログインしますか？", "パスキー", "許可してログイン"),
-        ("passkey_get", true) => ("に", "パスキーでログインしようとしています", "パスキー", "許可してログイン"),
-        ("agent_fill", _) => ("に", "ログインしようとしています", "項目", "許可してログイン"),
-        _ => ("に", "入力しますか？", "項目", "許可して入力"),
+    // 見出しにはサイト名を入れる（「github.com に / ログインしようとしています」、英語は「Sign in to / github.com?」）。
+    // 日本語はサイト名・助詞・述語の順、英語は述語・サイト名の順に並べる。
+    let (particle, heading, lead, label, go) = match (kind, from_agent) {
+        ("passkey_create", false) => ("の", "パスキーを作りますか？", "Create a passkey for", tr!("パスキー", "Passkey"), tr!("許可して作成", "Allow and create")),
+        ("passkey_create", true) => ("の", "パスキーを作ろうとしています", "Create a passkey for", tr!("パスキー", "Passkey"), tr!("許可して作成", "Allow and create")),
+        ("passkey_get", false) => ("に", "パスキーでログインしますか？", "Sign in with a passkey to", tr!("パスキー", "Passkey"), tr!("許可してログイン", "Allow and sign in")),
+        ("passkey_get", true) => ("に", "パスキーでログインしようとしています", "Sign in with a passkey to", tr!("パスキー", "Passkey"), tr!("許可してログイン", "Allow and sign in")),
+        ("agent_fill", _) => ("に", "ログインしようとしています", "Sign in to", tr!("項目", "Item"), tr!("許可してログイン", "Allow and sign in")),
+        _ => ("に", "入力しますか？", "Fill in your login on", tr!("項目", "Item"), tr!("許可して入力", "Allow and fill")),
     };
     // 守られていること・確かめることを、短い行で並べる。
     let facts: Vec<(&'static str, &'static str)> = match (kind, from_agent) {
         ("agent_fill", _) => vec![
-            ("shield", "パスワードは AI に渡さず、NoHack が入力します。"),
-            ("clock", "許可は、このログインの間（3 分以内）だけです。"),
+            ("shield", tr!("パスワードは AI に渡さず、NoHack が入力します。", "NoHack fills in your password. The AI never sees it.")),
+            ("clock", tr!("許可は、このログインの間（3 分以内）だけです。", "Approval covers this sign-in only (up to 3 minutes).")),
         ],
-        (_, true) => vec![("shield", "秘密鍵は、ブラウザにも AI にも渡しません。")],
-        _ => vec![("info", "ブラウザで自分が選んだ操作か、確かめてください。")],
+        (_, true) => vec![("shield", tr!("秘密鍵は、ブラウザにも AI にも渡しません。", "Your private key never goes to the browser or the AI."))],
+        _ => vec![("info", tr!("ブラウザで自分が選んだ操作か、確かめてください。", "Make sure you started this in your browser."))],
     };
-    let reminder = "覚えがなければ、拒否してください。";
+    let reminder = tr!("覚えがなければ、拒否してください。", "If you don't recognize this, deny it.");
     let agent = approval.agent.clone();
     // サイトは、https かどうかと、ホスト名を分けて見せる。
     let (scheme, host) = match approval.origin.split_once("://") {
@@ -1226,9 +1566,22 @@ fn Approve(approval: Approval) -> impl IntoView {
         None => (String::new(), approval.origin.clone()),
     };
     let secure = scheme == "https://";
-    let title_host = host.clone();
-    let (letter, avatar_class) = avatar(&approval.title);
-    let username = if approval.username.is_empty() { "ユーザー名なし".to_string() } else { approval.username.clone() };
+    let title_host = if approval.site.is_empty() { host.clone() } else { approval.site.clone() };
+    // ホスト名を「サブドメイン」と「登録ドメイン（明るく、途中で折らない）」と「ポートなど」に分ける。
+    let (sub, site_part, rest) = {
+        let name_end = host.find([':', '/', '?', '#']).unwrap_or(host.len());
+        let (name, rest) = host.split_at(name_end);
+        let site = approval.site.to_ascii_lowercase();
+        if !site.is_empty() && name.len() > site.len() && name.to_ascii_lowercase().ends_with(&site) {
+            let cut = name.len() - site.len();
+            (name[..cut].to_string(), name[cut..].to_string(), rest.to_string())
+        } else {
+            (String::new(), name.to_string(), rest.to_string())
+        }
+    };
+    let brand = brand_icons::lookup(&approval.origin).map(|b| Brand { path: b.path, fg: b.fg, bg: b.bg });
+    let mark = item_mark(&approval.title, brand, "", true);
+    let username = if approval.username.is_empty() { tr!("ユーザー名なし", "No username").to_string() } else { approval.username.clone() };
     // 残りの秒数。0 になる前に、アプリの側が自動で拒否する。
     let left = RwSignal::new(30u32);
     if let Ok(handle) = set_interval_with_handle(move || left.update(|n| *n = n.saturating_sub(1)), Duration::from_secs(1)) {
@@ -1245,38 +1598,48 @@ fn Approve(approval: Approval) -> impl IntoView {
                 <div class="dialog-body">
                 <div class="dialog-head">
                     {if from_agent {
-                        view! { <span class="tag ai">{icon("bot")}"AI エージェントからの依頼"</span> }.into_any()
+                        view! { <span class="tag ai">{icon("bot")}{tr!("AI エージェントからの依頼", "Request from an AI agent")}</span> }.into_any()
                     } else {
-                        view! { <span class="tag">{icon("globe")}"ブラウザからの確認"</span> }.into_any()
+                        view! { <span class="tag">{icon("globe")}{tr!("ブラウザからの確認", "Request from your browser")}</span> }.into_any()
                     }}
                     <span class="ring" aria-hidden="true">{icon("seal")}</span>
-                    <h1 id="approve-title"><span class="title-host">{title_host}</span>" "{particle}<br />{heading}</h1>
+                    {if i18n::is_ja() {
+                        view! { <h1 id="approve-title"><span class="title-host">{title_host}</span>" "{particle}<br />{heading}</h1> }.into_any()
+                    } else {
+                        view! { <h1 id="approve-title">{lead}<br /><span class="title-host">{title_host}</span>"?"</h1> }.into_any()
+                    }}
                     <p class="hint">{reminder}</p>
                 </div>
+                <Show when=move || has_purpose>
+                    <figure class="purpose">
+                        <figcaption>{icon("bot")}<span>{tr!("AI の説明", "AI's note")}</span><em>{tr!("AI の申告です", "Reported by the AI")}</em></figcaption>
+                        <blockquote>{purpose.clone()}</blockquote>
+                    </figure>
+                </Show>
                 <dl class="request">
                     <div>
-                        <dt>"サイト"</dt>
+                        <dt>{tr!("サイト", "Site")}</dt>
                         <dd class="origin" title=approval.origin.clone()>
                             <span class="lockmark" class:plain=!secure>{icon(if secure { "lock" } else { "alert" })}</span>
                             <span class="row-text">
-                                <span class="host"><span class="scheme">{scheme}</span>{host}</span>
-                                <Show when=move || !secure><span class="insecure">"通信が暗号化されていません"</span></Show>
+                                <span class="host"><span class="scheme">{scheme}</span><span class="sub">{sub}</span><wbr /><span class="site">{site_part}</span><span class="scheme">{rest}</span></span>
+                                <Show when=move || !secure><span class="insecure">{tr!("通信が暗号化されていません", "Connection isn't encrypted")}</span></Show>
                             </span>
                         </dd>
                     </div>
                     <div>
                         <dt>{label}</dt>
                         <dd>
-                            <span class=avatar_class aria-hidden="true">{letter}</span>
+                            {mark}
                             <span class="row-text"><strong>{approval.title}</strong><span>{username}</span></span>
                         </dd>
                     </div>
                     <Show when=move || from_agent>
                         <div>
-                            <dt>"依頼元"</dt>
+                            <dt>{tr!("依頼元", "Requested by")}</dt>
                             <dd>
                                 <span class="chip">{icon("bot")}</span>
-                                <span class="row-text"><strong>{agent.clone()}</strong><span>"AI が名乗った名前です"</span></span>
+                                <span class="row-text"><strong>{agent.clone()}</strong><span>{tr!("AI が名乗った名前です", "Name given by the AI")}</span></span>
                             </dd>
                         </div>
                     </Show>
@@ -1287,11 +1650,11 @@ fn Approve(approval: Approval) -> impl IntoView {
                 </div>
                 <p class="timer">
                     {icon("clock")}
-                    <span class="left" aria-live="off">{move || format!("あと {} 秒で自動的に拒否", left.get())}</span>
+                    <span class="left" aria-live="off">{move || tr!("あと {n} 秒で自動的に拒否", "Auto-deny in {n}s", n = left.get())}</span>
                 </p>
                 <div class="countdown" aria-hidden="true"></div>
                 <div class="inline">
-                    <button node_ref=deny on:click=move |_| answer(false)>"拒否"<kbd>"esc"</kbd></button>
+                    <button node_ref=deny on:click=move |_| answer(false)>{tr!("拒否", "Deny")}<kbd>"esc"</kbd></button>
                     <button class="primary" on:click=move |_| answer(true)>{go}</button>
                 </div>
             </div>
@@ -1343,6 +1706,8 @@ fn App() -> impl IntoView {
                         (Screen::Pairing, "shared") | (Screen::Pairing, "none") => ctx.go(home()),
                         (Screen::Setup, "pairing") => ctx.go(Screen::Pairing),
                         (Screen::List | Screen::Edit(_), _) if !status.unlocked => ctx.go(Screen::Locked),
+                        // 無人で動かす端末は、起動の少しあとに一覧が開く。ロックの画面から先へ進める。
+                        (Screen::Locked, "shared") if status.unlocked => ctx.go(Screen::List),
                         _ => {}
                     }
                 }
@@ -1406,7 +1771,7 @@ fn App() -> impl IntoView {
                     <div class="toast error" role="alert">
                         {icon("alert")}
                         <span>{move || ctx.error.get()}</span>
-                        <button aria-label="閉じる" on:click=move |_| ctx.error.set(None)>{icon("x")}</button>
+                        <button aria-label=tr!("閉じる", "Close") on:click=move |_| ctx.error.set(None)>{icon("x")}</button>
                     </div>
                 </Show>
                 <Show when=move || ctx.notice.get().is_some()>
@@ -1417,12 +1782,13 @@ fn App() -> impl IntoView {
                 </Show>
             </div>
             {move || ctx.approval.get().map(|approval| view! { <Approve approval /> })}
-            <footer>"開発版・未監査。実際の認証情報は入れないでください。"</footer>
+            <footer>{tr!("開発版・未監査。実際の認証情報は入れないでください。", "Development build, not audited. Don't store real credentials.")}</footer>
         </main>
     }
 }
 
 fn main() {
     console_error_panic_hook::set_once();
+    apply_language();
     leptos::mount::mount_to_body(App);
 }

@@ -29,8 +29,12 @@ use crate::{input, platform, Item, ItemForm, ItemSecret, MobileError, Platform, 
 
 const DB_NAME: &str = "shared.db";
 const ADDRESS_BOOK_KEY: &str = "address-book";
-const UNLOCK_REASON: &str = "Vault のロックを解除";
-const APPROVE_REASON: &str = "パソコンからの依頼を許可";
+fn unlock_reason() -> &'static str {
+    i18n::tr!("Vault のロックを解除", "Unlock your vault")
+}
+fn approve_reason() -> &'static str {
+    i18n::tr!("パソコンからの依頼を許可", "Allow the request from your computer")
+}
 /// 利用者の答えを待つ時間。依頼した側の待ち時間（90 秒）より短くする。
 const WAIT: Duration = Duration::from_secs(75);
 
@@ -41,13 +45,13 @@ fn failed(message: &str) -> MobileError {
 fn sync_error(e: SyncError) -> MobileError {
     failed(match e {
         SyncError::Locked => return MobileError::Locked,
-        SyncError::NotFound => "項目が見つかりません。",
-        SyncError::NoPeerAgreed => "パソコンの協力を得られませんでした。パソコンで NoHack が起動しているか確かめてください。",
-        SyncError::Unreachable(_) => "パソコンに接続できません。パソコンで NoHack が起動しているか確かめてください。",
-        SyncError::Hardware => "本人確認が完了しなかったか、端末の鍵の操作に失敗しました。",
-        SyncError::NotReady => "まだ準備ができていません。",
-        SyncError::InvalidRoster | SyncError::NotInRoster => "端末の構成が正しくありません。",
-        _ => "処理に失敗しました。",
+        SyncError::NotFound => i18n::tr!("項目が見つかりません。", "Item not found."),
+        SyncError::NoPeerAgreed => i18n::tr!("パソコンの協力を得られませんでした。パソコンで NoHack が起動しているか確かめてください。", "Your computer did not respond. Check that NoHack is running on it."),
+        SyncError::Unreachable(_) => i18n::tr!("パソコンに接続できません。パソコンで NoHack が起動しているか確かめてください。", "Cannot reach your computer. Check that NoHack is running on it."),
+        SyncError::Hardware => i18n::tr!("本人確認が完了しなかったか、端末の鍵の操作に失敗しました。", "Verification was not completed, or the device key operation failed."),
+        SyncError::NotReady => i18n::tr!("まだ準備ができていません。", "Not ready yet."),
+        SyncError::InvalidRoster | SyncError::NotInRoster => i18n::tr!("端末の構成が正しくありません。", "The device setup is not valid."),
+        _ => i18n::tr!("処理に失敗しました。", "Something went wrong."),
     })
 }
 
@@ -110,6 +114,8 @@ pub struct DecryptRequest {
     pub agent: String,
     /// 使う先のサイト。パソコンの申告。
     pub origin: String,
+    /// AI エージェントが申告した作業の説明。パソコンの申告で、確かめる手段はない。空のこともある。
+    pub purpose: String,
     /// あと何秒で取り下げられるか。
     pub seconds_left: u64,
 }
@@ -170,7 +176,7 @@ impl SharedDevice {
     }
 
     fn running(&self) -> Result<Arc<Running>, MobileError> {
-        lock(&self.running).clone().ok_or_else(|| failed("パソコンとの共有がまだ始まっていません。"))
+        lock(&self.running).clone().ok_or_else(|| failed(i18n::tr!("パソコンとの共有がまだ始まっていません。", "Sharing with your computer has not started yet.")))
     }
 
     fn network(&self, running: &Running) -> IrohNetwork {
@@ -211,12 +217,12 @@ impl SharedDevice {
     #[uniffi::constructor]
     pub fn new(data_dir: String) -> Result<Arc<Self>, MobileError> {
         let dir = Path::new(&data_dir).to_owned();
-        std::fs::create_dir_all(&dir).map_err(|_| failed("データ置き場を作れません。"))?;
+        std::fs::create_dir_all(&dir).map_err(|_| failed(i18n::tr!("データ置き場を作れません。", "Could not create the data folder.")))?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
-            .map_err(|_| failed("通信の準備に失敗しました。"))?;
+            .map_err(|_| failed(i18n::tr!("通信の準備に失敗しました。", "Could not prepare the connection.")))?;
         Ok(Arc::new(Self { dir, rt, running: Mutex::new(None), queue: Arc::new(Queue::default()) }))
     }
 
@@ -233,22 +239,22 @@ impl SharedDevice {
         if slot.is_some() {
             return Ok(());
         }
-        let fail = |what: &str| failed(&format!("パソコンとの共有を始められませんでした（{what}）。"));
-        let store = Store::open(&self.db()).map_err(|_| fail("データベース"))?;
-        let mut node = match Node::load(platform()?, &store).map_err(|_| fail("保存された状態を読めません"))? {
+        let fail = |what: &str| failed(&i18n::tr!("パソコンとの共有を始められませんでした（{what}）。", "Could not start sharing with your computer ({what}).", what = what));
+        let store = Store::open(&self.db()).map_err(|_| fail(i18n::tr!("データベース", "database")))?;
+        let mut node = match Node::load(platform()?, &store).map_err(|_| fail(i18n::tr!("保存された状態を読めません", "cannot read the saved state")))? {
             Some(node) => node,
             None => {
-                let mut node = Node::new(platform()?, PROTECTION, &mut OsRng).map_err(|_| fail("鍵の作成"))?;
+                let mut node = Node::new(platform()?, PROTECTION, &mut OsRng).map_err(|_| fail(i18n::tr!("鍵の作成", "creating keys")))?;
                 // 人が持ち歩く端末は、復号に応じるたびに本人確認を求める。
-                node.guard(&mut OsRng).map_err(|_| fail("鍵の作成"))?;
-                node.save(&store, &mut OsRng).map_err(|_| fail("状態の保存"))?;
+                node.guard(&mut OsRng).map_err(|_| fail(i18n::tr!("鍵の作成", "creating keys")))?;
+                node.save(&store, &mut OsRng).map_err(|_| fail(i18n::tr!("状態の保存", "saving the state")))?;
                 node
             }
         };
         if !node.is_guarded() {
-            return Err(fail("保存された状態が、確認する端末のものではありません"));
+            return Err(fail(i18n::tr!("保存された状態が、確認する端末のものではありません", "the saved state is not for a confirming device")));
         }
-        node.attach_store(Store::open(&self.db()).map_err(|_| fail("データベース"))?);
+        node.attach_store(Store::open(&self.db()).map_err(|_| fail(i18n::tr!("データベース", "database")))?);
         let seed = *node.identity_seed();
         let revision = node.revision();
         let addrs = store
@@ -265,7 +271,7 @@ impl SharedDevice {
         let p2p = self
             .rt
             .block_on(P2pNode::spawn_guarded(node, &seed, connectivity, Some(guard)))
-            .map_err(|_| fail("通信の開始"))?;
+            .map_err(|_| fail(i18n::tr!("通信の開始", "starting the connection")))?;
         *slot = Some(Arc::new(Running {
             node: p2p.node(),
             p2p,
@@ -339,7 +345,7 @@ impl SharedDevice {
         let running = self.running()?;
         // 確認画面が出ている間は端末の状態を握らない（届いた依頼の受け付けを止めない）。
         let opener = lock(&running.node).index_secret_opener().map_err(sync_error)?;
-        let secret = opener.open(&platform()?, UNLOCK_REASON).map_err(sync_error)?;
+        let secret = opener.open(&platform()?, unlock_reason()).map_err(sync_error)?;
         lock(&running.vault).unlock_with(secret);
         Ok(())
     }
@@ -356,7 +362,7 @@ impl SharedDevice {
         let items = lock(&running.vault).list(&ctx).map_err(sync_error)?;
         Ok(items
             .into_iter()
-            .map(|i| Item { id: i.id, title: i.title, username: i.username, url: i.url, has_totp: i.has_totp, has_passkey: i.has_passkey })
+            .map(|i| Item { brand: brand_icons::lookup(&i.url).map(Into::into), id: i.id, title: i.title, username: i.username, url: i.url, has_totp: i.has_totp, has_passkey: i.has_passkey, icon: i.icon })
             .collect())
     }
 
@@ -409,6 +415,7 @@ impl SharedDevice {
                     kind: purpose.map(|p| p.kind.clone()).unwrap_or_default(),
                     agent: purpose.map(|p| p.agent.clone()).unwrap_or_default(),
                     origin: purpose.map(|p| p.origin.clone()).unwrap_or_default(),
+                    purpose: purpose.map(|p| browser_protocol::tidy_purpose(&p.note)).unwrap_or_default(),
                     seconds_left: w.until.saturating_duration_since(now).as_secs(),
                 }
             })
@@ -419,13 +426,13 @@ impl SharedDevice {
     pub fn approve(&self, id: String) -> Result<(), MobileError> {
         let (pending, reply) = {
             let waiting = lock(&self.queue.waiting);
-            let w = waiting.iter().find(|w| w.id == id).ok_or_else(|| failed("この依頼は期限が切れました。"))?;
+            let w = waiting.iter().find(|w| w.id == id).ok_or_else(|| failed(i18n::tr!("この依頼は期限が切れました。", "This request has expired.")))?;
             (Arc::clone(&w.pending), w.reply.clone())
         };
         // 本人確認が通らなければ、依頼は残す（もう一度試せる）。
-        let share = pending.share(&platform()?, APPROVE_REASON, &mut OsRng).map_err(sync_error)?;
+        let share = pending.share(&platform()?, approve_reason(), &mut OsRng).map_err(sync_error)?;
         self.queue.take(&id);
-        reply.try_send(Ok(share)).map_err(|_| failed("この依頼は期限が切れました。"))
+        reply.try_send(Ok(share)).map_err(|_| failed(i18n::tr!("この依頼は期限が切れました。", "This request has expired.")))
     }
 
     /// 依頼を断る。
@@ -523,7 +530,7 @@ mod tests {
         assert_eq!(phone.list().unwrap()[0].title, "GitHub");
 
         // パソコンが、AI のログインのために項目を開こうとする。
-        let purpose = Purpose { kind: "agent_fill".into(), agent: "claude".into(), origin: "https://github.com".into() };
+        let purpose = Purpose { kind: "agent_fill".into(), agent: "claude".into(), origin: "https://github.com".into(), note: "Issue に返信する".into() };
         let node = computer.node();
         let mut ask = || {
             let unwrap = |record: &RecordRef, envelope: &[u8], share: Vec<u8>| lock(&node).unwrap(record, envelope, &[share], &mut OsRng);

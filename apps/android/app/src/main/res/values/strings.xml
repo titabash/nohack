@@ -1,0 +1,282 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 画面の文言（英語。既定）。日本語は values-ja/strings.xml。 -->
+<resources>
+    <string name="app_name" translatable="false">NoHack</string>
+    <string name="tag_passkey" translatable="false">PASSKEY</string>
+    <string name="tag_2fa" translatable="false">2FA</string>
+    <string name="field_url" translatable="false">URL</string>
+    <string name="field_url_hint" translatable="false">https://…</string>
+    <string name="share_hint" translatable="false">nhr1-…</string>
+
+    <!-- 共通 -->
+    <string name="close">Close</string>
+    <string name="back">Back</string>
+    <string name="cancel">Cancel</string>
+    <string name="save">Save</string>
+    <string name="delete">Delete</string>
+    <string name="search">Search</string>
+    <string name="clear_search">Clear search</string>
+    <string name="unlock">Unlock</string>
+    <string name="locked_title">Locked</string>
+    <string name="unlock_methods">Unlock with your fingerprint, face, or screen lock.</string>
+    <string name="try_again">Please try again.</string>
+    <string name="error_failed">Something went wrong.</string>
+    <string name="error_storage">Can\'t open app storage.</string>
+    <string name="error_unlock_first">Unlock first.</string>
+    <string name="list_separator">", "</string>
+    <string name="no_username">No username</string>
+    <string name="label_username">Username</string>
+    <string name="label_password">Password</string>
+    <string name="label_2fa_code">2FA code</string>
+    <string name="label_2fa_code_left">2FA code (%1$ds left)</string>
+    <plurals name="copied_clears">
+        <item quantity="one">%1$s copied. Clears in %2$d second.</item>
+        <item quantity="other">%1$s copied. Clears in %2$d seconds.</item>
+    </plurals>
+
+    <!-- 初回 -->
+    <string name="setup_title">Your keys stay on your device.</string>
+    <string name="setup_text">Passwords and passkeys, protected by your fingerprint or face.\nNever handed to us or to AI.</string>
+    <string name="feature_no_master_title">No master password</string>
+    <string name="feature_device_title">Keys never leave this device</string>
+    <string name="feature_device_text">Protected by the device keystore and never exported.</string>
+    <string name="feature_recovery_title">Ready for a new phone</string>
+    <string name="feature_recovery_text">Write down recovery shares and keep them in separate places.</string>
+    <string name="preparing">Setting up…</string>
+    <string name="get_started">Get started</string>
+
+    <!-- 復旧断片 -->
+    <string name="shares_title">Write down your recovery shares</string>
+    <string name="shares_text">If you lose this device, these shares let you recover. Write them on paper and keep them in separate places.</string>
+    <string name="shares_warning">Once you close this screen, you can\'t see them again.</string>
+    <string name="share_n_of">Share %1$d of %2$d</string>
+    <string name="shares_confirm">I\'ve written them all down and will keep them apart</string>
+    <string name="continue_">Continue</string>
+
+    <!-- ロック・復旧 -->
+    <string name="waiting_verification">Waiting for verification…</string>
+    <string name="recover_link">Can\'t unlock? Use your recovery shares</string>
+    <string name="recover_title">Recover</string>
+    <string name="recover_text">Reopen this device\'s vault with the recovery shares you wrote down.</string>
+    <string name="recover_bullet_old">Your old shares will stop working.</string>
+    <string name="recover_bullet_new">You\'ll get new shares instead.</string>
+    <string name="share_first">First share</string>
+    <string name="share_second">Second share</string>
+    <string name="share_second_hint">Not needed if it\'s still on this device</string>
+    <string name="recovering">Recovering…</string>
+    <string name="recover_action">Recover</string>
+    <string name="recovery_ready">Recovery is set up (stored in: %1$s). Nothing to write down.</string>
+
+    <!-- 一覧 -->
+    <string name="autofill_setup_title">Turn on autofill</string>
+    <string name="autofill_setup_text">Fill sign-in fields in apps and browsers from NoHack.</string>
+    <string name="lock_now">Lock now</string>
+    <string name="add_item">Add item</string>
+    <string name="edit_item">Edit item</string>
+    <string name="list_empty_title">No items yet</string>
+    <string name="list_empty_text">Sign-ins you add will show up here.</string>
+    <string name="add_first_item">Add your first item</string>
+    <string name="all_items_count">All items · %1$d</string>
+    <string name="search_results_count">Results · %1$d</string>
+    <string name="no_matches_title">No matching items</string>
+    <string name="no_matches_text">Search by name, username, or URL.</string>
+    <string name="chip_keys_on_device">Keys stay on this device</string>
+    <string name="chip_paired">Paired with computer</string>
+    <string name="open_copy_menu">Show copy options</string>
+    <string name="copy_username">Copy username</string>
+    <string name="copy_password">Copy password</string>
+    <string name="copy_2fa_code">Copy 2FA code</string>
+
+    <!-- 編集 -->
+    <string name="field_title">Name</string>
+    <string name="field_title_hint">e.g. GitHub</string>
+    <string name="field_username_hint">Email or username</string>
+    <string name="show">Show</string>
+    <string name="hide">Hide</string>
+    <string name="generate_password">Generate password</string>
+    <string name="group_passkeys">Passkeys</string>
+    <string name="passkeys_footer">Passkeys stay here even if you delete them on the site. Delete the ones you no longer need here.</string>
+    <string name="delete_this_passkey">Delete this passkey</string>
+    <string name="group_notes">Notes</string>
+    <string name="delete_item">Delete item</string>
+    <string name="confirm_delete_item">Delete this item?</string>
+    <string name="confirm_delete_passkey">Delete this passkey?</string>
+    <string name="confirm_delete_passkey_text">You won\'t be able to sign in with this passkey anymore.</string>
+    <string name="group_2fa">2FA code</string>
+    <string name="totp_footer_empty">Scan the site\'s 2FA QR code. If you can\'t, paste its setup key.</string>
+    <string name="totp_footer_set">Tap the code to copy it. It clears after 30 seconds.</string>
+    <string name="scan_qr">Scan QR code</string>
+    <string name="paste_secret">Paste copied setup key</string>
+    <string name="clipboard_empty">The clipboard is empty.</string>
+    <string name="not_2fa_secret">This doesn\'t look like a 2FA key. Copy the site\'s setup key.</string>
+    <string name="enter_secret">Enter setup key</string>
+    <string name="secret_example">e.g. JBSWY3DPEHPK3PXP</string>
+    <string name="rescan_qr">Scan QR code again</string>
+    <string name="remove_2fa">Remove 2FA</string>
+    <string name="totp_invalid">Can\'t make codes from this key</string>
+    <plurals name="totp_a11y">
+        <item quantity="one">2FA code %1$s, %2$d second left. Tap to copy.</item>
+        <item quantity="other">2FA code %1$s, %2$d seconds left. Tap to copy.</item>
+    </plurals>
+
+    <!-- QR の読み取り -->
+    <string name="qr_hint_2fa">Fit the site\'s 2FA QR code in the frame</string>
+    <string name="qr_wrong_2fa">This isn\'t a 2FA QR code</string>
+    <string name="camera_unavailable">Can\'t use the camera</string>
+    <string name="camera_allow">Allow NoHack to use the camera in Settings.</string>
+    <string name="open_settings">Open Settings</string>
+
+    <!-- パソコンの承認 -->
+    <string name="approvals_title">Computer approvals</string>
+    <string name="scan_pc_qr">Scan your computer\'s QR code</string>
+    <string name="scan_pc_qr_hint">Fit the QR code from NoHack on your computer (Settings → Phone approval) in the frame</string>
+    <string name="wrong_pair_qr">This isn\'t a NoHack pairing QR code</string>
+    <string name="pending_count">Pending · %1$d</string>
+    <string name="unpaired_title">Approve computer actions\non this device</string>
+    <string name="unpaired_text">Approve sign-ins and more with your fingerprint or face.</string>
+    <string name="pair_step1">In NoHack on your computer, open Settings → Phone approval</string>
+    <string name="pair_step2">Scan the QR code with this device</string>
+    <string name="pair_step3">Check that both screens show the same 6-digit number</string>
+    <string name="connecting_pc">Connecting to your computer…</string>
+    <string name="check_number">Check the number</string>
+    <string name="check_number_text">If it matches your computer, confirm the pairing there.</string>
+    <string name="waiting_pc_confirm">Waiting for your computer to confirm</string>
+    <string name="pairing_cancel">Cancel</string>
+    <string name="no_pending_title">Nothing to approve</string>
+    <string name="no_pending_text">Requests from your computer will show up here.</string>
+    <string name="device_roles">This device\'s roles</string>
+    <string name="role_approve_title">Approve computer actions</string>
+    <string name="role_approve_text">Registered with your computer.</string>
+    <string name="unpair">Unpair</string>
+    <string name="confirm_unpair">Unpair this device?</string>
+    <string name="confirm_unpair_text">Also revoke this device in your computer\'s settings.</string>
+    <string name="pair_done">Paired with your computer.</string>
+    <string name="pair_rejected">Pairing was declined on your computer.</string>
+    <string name="pair_expired">This pairing has expired. Please try again.</string>
+
+    <!-- 承認の依頼 -->
+    <string name="request_hint">If you didn\'t ask for this, deny it.</string>
+    <plurals name="auto_deny_in">
+        <item quantity="one">Auto-deny in %d second</item>
+        <item quantity="other">Auto-deny in %d seconds</item>
+    </plurals>
+    <string name="from_agent">Request from an AI agent</string>
+    <string name="from_pc">Request from your computer</string>
+    <string name="fact_site">Site</string>
+    <string name="fact_item">Item</string>
+    <string name="fact_details">Details</string>
+    <string name="fact_requested_by">Requested by</string>
+    <string name="fact_account">Account</string>
+    <string name="not_encrypted">Connection isn\'t encrypted</string>
+    <string name="deny">Deny</string>
+    <string name="approve">Approve</string>
+    <string name="agent_default_name">AI agent</string>
+    <string name="computer">Computer</string>
+    <string name="from_pc_nohack">From NoHack on your computer</string>
+    <string name="agent_name_note">Name given by the AI</string>
+    <string name="purpose_caption">AI\'s note</string>
+    <string name="purpose_reported">Reported by the AI</string>
+    <string name="headline_admin">Change a setting?</string>
+    <string name="headline_sign_in">Sign in?</string>
+    <string name="headline_sign_in_site">Sign in to %1$s?</string>
+    <string name="headline_passkey_get">Sign in with a passkey?</string>
+    <string name="headline_passkey_get_site">Sign in to %1$s with a passkey?</string>
+    <string name="headline_passkey_create">Create a passkey?</string>
+    <string name="headline_passkey_create_site">Create a passkey for %1$s?</string>
+    <string name="headline_other">Approve this action?</string>
+    <string name="headline_open_item">Open this item on your computer?</string>
+
+    <!-- 鍵を分けて持つ -->
+    <string name="proposal_tag">Proposal from your computer</string>
+    <string name="proposal_title">Confirm split-key setup</string>
+    <string name="proposal_text">Compare with the code on your computer.</string>
+    <plurals name="proposal_devices">
+        <item quantity="one">The key will be split across %d device. Approve only if the codes match.</item>
+        <item quantity="other">The key will be split across %d devices. Approve only if the codes match.</item>
+    </plurals>
+    <string name="shown_after_unlock">Shown after unlock</string>
+    <string name="unlock_to_see_item">Unlock to see the item name</string>
+    <string name="shared_note_reported">The site and requester are reported by your computer. If you approve, only this item opens on your computer.</string>
+    <string name="shared_note">If you approve, only this item opens on your computer.</string>
+    <string name="split_title">Split keys with your computer</string>
+    <string name="split_bullet1">Passwords open only when your computer and this device are both present.</string>
+    <string name="split_bullet2">Approve AI agent sign-ins from this device, even when you\'re away from your computer.</string>
+    <string name="make_code">Create a code for this device</string>
+    <string name="split_step1">In NoHack on your computer, choose “Approve from your phone”</string>
+    <string name="split_step2">Enter this device\'s code</string>
+    <string name="code_qr_desc">QR code of this device\'s code</string>
+    <string name="copied">Copied</string>
+    <string name="copy_code">Copy code</string>
+    <string name="waiting_proposal">Waiting for a proposal from your computer</string>
+    <string name="code_no_secret">The code contains no secrets.</string>
+    <string name="approved_here">Approved on this device</string>
+    <string name="continue_on_pc">Continue creating keys on your computer</string>
+    <string name="split_ready_title">Holds a split key with your computer</string>
+    <plurals name="shared_items">
+        <item quantity="one">%d shared item</item>
+        <item quantity="other">%d shared items</item>
+    </plurals>
+    <string name="requests_show_above">Requests will appear above.</string>
+    <string name="only_while_open">Requests arrive only while this app is open.</string>
+
+    <!-- 自動入力 -->
+    <string name="autofill_label">Fill with NoHack</string>
+    <string name="no_vault_title">No vault yet</string>
+    <string name="no_vault_text">Open the NoHack app and create a vault first.</string>
+    <string name="autofill_need_verify">Verify it\'s you to fill.</string>
+    <string name="open_failed">Couldn\'t open</string>
+    <string name="fetch_failed">Couldn\'t get the item</string>
+    <string name="choose_login">Choose a sign-in</string>
+    <string name="fill_into_site">Fill in on %1$s</string>
+    <string name="fill_into_app">Fill in on %1$s</string>
+    <string name="verifying">Verifying it\'s you</string>
+    <string name="site_items">Items for this site</string>
+    <string name="no_site_items">No items for this site</string>
+    <string name="other_items">Other items</string>
+    <string name="app_caution">NoHack can\'t verify this app. Check the item carefully before you choose.</string>
+    <string name="not_for_site_title">This item isn\'t for this site</string>
+    <string name="not_for_site_text">“%1$s” isn\'t saved for %2$s. Make sure this isn\'t a fake page.</string>
+    <string name="fill_anyway">Fill</string>
+
+    <!-- パスキー -->
+    <string name="checking">Checking</string>
+    <string name="cannot_create">Can\'t create a passkey</string>
+    <string name="create_unreadable">Couldn\'t read the site\'s request.</string>
+    <string name="passkey_need_verify">Verify it\'s you to continue.</string>
+    <string name="failed_title">Something went wrong</string>
+    <string name="es256_unsupported">This site doesn\'t accept the key type NoHack creates (ES256).</string>
+    <string name="no_passkey_title">No passkeys</string>
+    <string name="no_passkey_text">NoHack has no passkeys for this site.</string>
+    <string name="create_passkey">Create passkey</string>
+    <string name="passkey_sign_in">Sign in with passkey</string>
+    <string name="passkey_bullet1">Saves a passkey for this site in NoHack on this device.</string>
+    <string name="passkey_bullet2">Next time, just verify it\'s you to sign in.</string>
+    <string name="save_on_device">Save in NoHack on this device.</string>
+    <string name="site_unverified">Can\'t verify the site</string>
+    <string name="bad_rp">The site name (%1$s) isn\'t valid.</string>
+    <string name="browser_unsupported">This browser isn\'t supported</string>
+    <string name="browser_passkeys_unsupported">Passkeys from browsers aren\'t supported yet.</string>
+    <string name="browser_not_listed">“%1$s” isn\'t on the list of verified browsers.</string>
+    <string name="site_mismatch">The site doesn\'t match</string>
+    <string name="site_mismatch_text">The open page (%1$s) doesn\'t belong to %2$s.</string>
+    <string name="app_unverified">Can\'t verify the app</string>
+    <string name="app_signature">Couldn\'t verify the app\'s signature.</string>
+    <string name="app_not_vouched">%1$s doesn\'t list this app (%2$s) as its own.</string>
+
+    <!-- 検証用の見本（確認用のビルドだけで出る） -->
+    <string name="preview_fill_summary">Fill GitHub (octo-dev) on https://github.com</string>
+    <string name="preview_agent_summary">AI agent (claude-code) request: sign in to https://github.com as GitHub (octo-dev) (fill username, password, and 2FA code)</string>
+    <string name="preview_admin_summary">Register new device “Pixel 9” as an approver</string>
+    <string name="preview_long_summary">Sign in to https://accounts.very-long-subdomain.example-company.co.jp as Example Company intranet (taro.yamada+engineering@example-company.co.jp) with a passkey</string>
+    <string name="preview_purpose">I need to sign in to reply to GitHub issue #42 on your behalf.</string>
+    <string name="preview_purpose_long">To check the status of last month\'s travel expense claims on the intranet expense page and send you a list of anything not yet submitted, I need to sign in to the portal.</string>
+    <string name="preview_item_library">City library</string>
+    <string name="preview_item_portal">Example Company intranet</string>
+    <string name="preview_item_portal_prod">Example Company intranet (production)</string>
+    <string name="preview_item_portal_long">Example Company intranet (production, Tokyo region)</string>
+    <string name="preview_item_bank">Bank</string>
+    <string name="update_title">Update to version %1$s</string>
+    <string name="update_text">A new version of NoHack is ready. Tap to install.</string>
+    <string name="update_downloading">Downloading the update…</string>
+    <string name="update_failed">Couldn\'t install the update. Tap to try again.</string>
+</resources>

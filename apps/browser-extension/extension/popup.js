@@ -10,21 +10,29 @@
 
 const HOST = "com.moontechnica.nohack";
 
-// 状態ごとの見せ方: 印（icon と色）、ひとことの見出し、次にすること。retry は「もう一度試す」を出すか。
+// 画面の文言は _locales/<言語>/messages.json にある（ブラウザの表示言語で選ばれる。既定は英語）。
+const t = (key, substitutions) => chrome.i18n.getMessage(key, substitutions) || key;
+
+// 文書の言語は、選ばれた文言の言語に合わせる（フォントの選び方が変わる）。
+document.documentElement.lang = chrome.i18n.getUILanguage().toLowerCase().startsWith("ja") ? "ja" : "en";
+for (const el of document.querySelectorAll("[data-i18n]")) el.textContent = t(el.dataset.i18n);
+
+// 状態ごとの見せ方: 印（icon と色）と、retry（「もう一度試す」を出すか）。
+// 見出しと次にすることは、messages.json の state_<状態>_title / state_<状態>_body。
 const STATES = {
-  unavailable: { icon: "app", tone: "warn", title: "NoHack アプリが起動していません", body: "パソコンで NoHack を起動してから、もう一度お試しください。", retry: true },
-  not_allowed: { icon: "alert", tone: "bad", title: "この拡張は許可されていません", body: "NoHack アプリに登録された拡張だけが使えます。" },
-  locked: { icon: "lock", tone: "", title: "ロックされています", body: "NoHack アプリでロックを解除してください。", retry: true },
-  no_vault: { icon: "app", tone: "", title: "まだ準備ができていません", body: "NoHack アプリで最初の設定を済ませてください。", retry: true },
-  unsupported_page: { icon: "globe", tone: "", title: "このページでは使えません", body: "入力できるのは https のページだけです。" },
-  not_found: { icon: "alert", tone: "warn", title: "項目が見つかりません", body: "削除されたか、このサイトの項目ではありません。", retry: true },
-  bad_request: { icon: "alert", tone: "warn", title: "うまくいきませんでした", body: "もう一度お試しください。", retry: true },
-  denied: { icon: "x", tone: "", title: "入力しませんでした", body: "NoHack で許可されませんでした。", retry: true },
-  navigated: { icon: "alert", tone: "warn", title: "入力を中止しました", body: "途中でページが切り替わりました。", retry: true },
-  no_field: { icon: "alert", tone: "warn", title: "入力欄が見つかりません", body: "ログイン画面を開いてから、もう一度お試しください。", retry: true },
-  empty: { icon: "key", tone: "", title: "このサイトの項目はありません", body: "同じアドレスで保存した項目だけが表示されます。NoHack アプリで追加できます。" },
-  waiting: { icon: "spinner", tone: "", title: "NoHack で許可してください", body: "パソコンの NoHack か、登録したスマートフォンに確認が出ています。" },
-  username_only: { icon: "check", tone: "ok", title: "ユーザー名を入力しました", body: "次の画面で、もう一度 NoHack を開いてパスワードを入力してください。" },
+  unavailable: { icon: "app", tone: "warn", retry: true },
+  not_allowed: { icon: "alert", tone: "bad" },
+  locked: { icon: "lock", tone: "", retry: true },
+  no_vault: { icon: "app", tone: "", retry: true },
+  unsupported_page: { icon: "globe", tone: "" },
+  not_found: { icon: "alert", tone: "warn", retry: true },
+  bad_request: { icon: "alert", tone: "warn", retry: true },
+  denied: { icon: "x", tone: "", retry: true },
+  navigated: { icon: "alert", tone: "warn", retry: true },
+  no_field: { icon: "alert", tone: "warn", retry: true },
+  empty: { icon: "key", tone: "" },
+  waiting: { icon: "spinner", tone: "" },
+  username_only: { icon: "check", tone: "ok" },
 };
 
 // 線画のアイコン（24 × 24）。中身は固定の文字列だけ。
@@ -58,7 +66,8 @@ const itemsEl = $("items");
 
 /** 一覧を隠して、状態（見出しと次にすること）を出す。 */
 function show(code) {
-  const state = STATES[code] ?? STATES.bad_request;
+  if (!Object.hasOwn(STATES, code)) code = "bad_request";
+  const state = STATES[code];
   $("loading").hidden = true;
   $("list").hidden = true;
   itemsEl.replaceChildren();
@@ -72,8 +81,8 @@ function show(code) {
   } else {
     mark.replaceChildren(icon(state.icon));
   }
-  $("state-title").textContent = state.title;
-  $("state-body").textContent = state.body;
+  $("state-title").textContent = t(`state_${code}_title`);
+  $("state-body").textContent = t(`state_${code}_body`);
   $("retry").hidden = !state.retry;
   $("state").hidden = false;
 }
@@ -152,16 +161,23 @@ async function main() {
     for (const ch of item.title) hue = (Math.imul(hue, 31) + ch.codePointAt(0)) >>> 0;
     avatar.className = `avatar h${hue % 6}`;
     avatar.setAttribute("aria-hidden", "true");
-    avatar.textContent = ([...item.title.trim()][0] ?? "?").toUpperCase();
+    // サービスのロゴ → サイトのアイコン → 頭文字、の順に使う。値は形を確かめてから使う。
+    const mark = markFor(item);
+    if (mark) {
+      avatar.className = "avatar logo";
+      avatar.append(mark);
+    } else {
+      avatar.textContent = ([...item.title.trim()][0] ?? "?").toUpperCase();
+    }
     text.className = "text";
     title.textContent = item.title;
-    username.textContent = item.username || "ユーザー名なし";
+    username.textContent = item.username || t("no_username");
     text.append(title, username);
     go.className = "go";
     go.setAttribute("aria-hidden", "true");
-    go.append("入力", icon("enter"));
+    go.append(t("fill"), icon("enter"));
     button.type = "button";
-    button.setAttribute("aria-label", `${item.title}（${item.username || "ユーザー名なし"}）を入力`);
+    button.setAttribute("aria-label", t("fill_item_label", [item.title, item.username || t("no_username")]));
     button.append(avatar, text, go);
     button.addEventListener("click", () => fill(tab.id, origin, item.id));
     const li = document.createElement("li");
@@ -186,3 +202,35 @@ itemsEl.addEventListener("keydown", (event) => {
 $("retry").addEventListener("click", main);
 
 main();
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const COLOR = /^#[0-9A-Fa-f]{6}$/;
+const PATH = /^[0-9A-Za-z .,\-]+$/;
+const PNG = /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/;
+
+/** 項目の印（ロゴの SVG か、アイコンの画像）。使えなければ null。 */
+function markFor(item) {
+  const brand = item.brand;
+  if (brand && COLOR.test(brand.fg) && COLOR.test(brand.bg) && PATH.test(brand.path)) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 32 32");
+    const box = document.createElementNS(SVG_NS, "rect");
+    box.setAttribute("width", "32");
+    box.setAttribute("height", "32");
+    box.setAttribute("rx", "9");
+    box.setAttribute("fill", brand.bg);
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("transform", "translate(7 7) scale(0.75)");
+    path.setAttribute("fill", brand.fg);
+    path.setAttribute("d", brand.path);
+    svg.append(box, path);
+    return svg;
+  }
+  if (typeof item.icon === "string" && item.icon.length < 64 * 1024 && PNG.test(item.icon)) {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.src = item.icon;
+    return img;
+  }
+  return null;
+}

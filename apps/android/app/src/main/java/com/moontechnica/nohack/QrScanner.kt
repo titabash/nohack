@@ -48,6 +48,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -70,9 +71,9 @@ fun QrScannerScreen(
     onScan: (String) -> Unit,
     cancel: () -> Unit,
     accepts: (String) -> Boolean = { runCatching { totpPreview(it) }.isSuccess },
-    title: String = "QR コードを読み取る",
-    hint: String = "サイトの 2 段階認証の QR コードを枠に入れてください",
-    wrongHint: String = "これは 2FA 用の QR コードではありません",
+    title: String = stringResource(R.string.scan_qr),
+    hint: String = stringResource(R.string.qr_hint_2fa),
+    wrongHint: String = stringResource(R.string.qr_wrong_2fa),
 ) {
     val context = LocalContext.current
     var granted by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
@@ -115,16 +116,16 @@ fun QrScannerScreen(
         }
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 8.dp, vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Box(Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
-                Box(Modifier.align(Alignment.CenterStart)) { BarButton(Icons.Filled.Close, "閉じる", Color.White, cancel) }
+                Box(Modifier.align(Alignment.CenterStart)) { BarButton(Icons.Filled.Close, stringResource(R.string.close), Color.White, cancel) }
                 Text(title, Modifier.align(Alignment.Center).padding(horizontal = 56.dp), color = Color.White, style = Type.heading, textAlign = TextAlign.Center)
             }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 if (!granted && asked) {
                     Column(Modifier.padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         IconBadge(Icons.Outlined.NoPhotography, DarkPalette.muted)
-                        Text("カメラを使えません", Modifier.padding(top = 18.dp), color = Color.White, style = Type.heading)
-                        Text("設定で、NoHack にカメラを許可してください。", Modifier.padding(top = 6.dp), color = Color.White.copy(alpha = 0.7f), style = Type.sub, textAlign = TextAlign.Center)
-                        SecondaryButton("設定を開く", Modifier.padding(top = 22.dp).widthIn(max = 220.dp)) {
+                        Text(stringResource(R.string.camera_unavailable), Modifier.padding(top = 18.dp), color = Color.White, style = Type.heading)
+                        Text(stringResource(R.string.camera_allow), Modifier.padding(top = 6.dp), color = Color.White.copy(alpha = 0.7f), style = Type.sub, textAlign = TextAlign.Center)
+                        SecondaryButton(stringResource(R.string.open_settings), Modifier.padding(top = 22.dp).widthIn(max = 220.dp)) {
                             context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)))
                         }
                     }

@@ -31,9 +31,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,6 +58,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.mobile_core.MobileException
 import uniffi.mobile_core.MobileVault
+import uniffi.mobile_core.brandIcon
 import java.lang.ref.WeakReference
 
 /**
@@ -88,7 +91,7 @@ class PasskeyActivity : FragmentActivity() {
         data class Failed(val title: String, val text: String, val retry: Boolean) : Phase
     }
 
-    private var phase by mutableStateOf<Phase>(Phase.Working("確認しています"))
+    private var phase by mutableStateOf<Phase>(Phase.Working(""))
     private var started = false
     private var busy = false
 
@@ -98,6 +101,26 @@ class PasskeyActivity : FragmentActivity() {
         enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT), SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         if (!BuildConfig.DEBUG) {
             window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        syncCoreLanguage(this)
+        phase = Phase.Working(getString(R.string.checking))
+        // 検証用: OS の画面がないと出せない画面を、見本で出す（確認用のビルドだけ）。
+        if (BuildConfig.DEBUG) intent.getStringExtra(PREVIEW_EXTRA)?.let { preview ->
+            started = true
+            when (preview) {
+                "passkey-create" -> {
+                    intent.action = CREATE
+                    phase = Phase.Confirm("github.com", "octo-dev")
+                }
+                "passkey-locked" -> {
+                    intent.action = UNLOCK
+                    phase = Phase.Failed(getString(R.string.locked_title), getString(R.string.passkey_need_verify), retry = true)
+                }
+                else -> {
+                    intent.action = UNLOCK
+                    phase = Phase.Failed(getString(R.string.no_passkey_title), getString(R.string.no_passkey_text), retry = false)
+                }
+            }
         }
         setContent { NoHackTheme { Content() } }
     }
@@ -110,7 +133,7 @@ class PasskeyActivity : FragmentActivity() {
         if (intent.action == CREATE) {
             // 作る前に、どのサイトの誰のパスキーかを見せて確かめる。
             val options = try { createOptions() } catch (e: Exception) { null }
-            phase = if (options == null) Phase.Failed("作成できません", "サイトからの依頼を読み取れませんでした。", retry = false)
+            phase = if (options == null) Phase.Failed(getString(R.string.cannot_create), getString(R.string.create_unreadable), retry = false)
             else Phase.Confirm(options.rpId, options.userName.ifEmpty { options.displayName })
         } else {
             run()
@@ -127,7 +150,7 @@ class PasskeyActivity : FragmentActivity() {
         if (busy) return
         busy = true
         val before = phase
-        phase = Phase.Working("本人確認をしています")
+        phase = Phase.Working(getString(R.string.verifying))
         lifecycleScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
@@ -143,11 +166,11 @@ class PasskeyActivity : FragmentActivity() {
                 phase = Phase.Failed(e.title, e.detail, retry = false)
             } catch (e: MobileException.Cancelled) {
                 // 本人確認をやめた。作成なら確認の画面に戻り、ほかはやり直せるようにする。
-                phase = if (before is Phase.Confirm) before else Phase.Failed("ロックされています", "続けるには、本人確認が必要です。", retry = true)
+                phase = if (before is Phase.Confirm) before else Phase.Failed(getString(R.string.locked_title), getString(R.string.passkey_need_verify), retry = true)
             } catch (e: MobileException.Failed) {
-                phase = Phase.Failed("できませんでした", e.detail, retry = true)
+                phase = Phase.Failed(getString(R.string.failed_title), e.detail, retry = true)
             } catch (e: Exception) {
-                phase = Phase.Failed("できませんでした", "もう一度お試しください。", retry = true)
+                phase = Phase.Failed(getString(R.string.failed_title), getString(R.string.try_again), retry = true)
             }
             busy = false
         }
@@ -155,7 +178,7 @@ class PasskeyActivity : FragmentActivity() {
 
     private fun openVault(): MobileVault {
         val vault = MobileVault(dataDir(application).path)
-        if (!vault.status().exists) throw PasskeyRefused("Vault がまだありません", "先に NoHack アプリを開いて、Vault を作ってください。")
+        if (!vault.status().exists) throw PasskeyRefused(getString(R.string.no_vault_title), getString(R.string.no_vault_text))
         vault.unlock()
         return vault
     }
@@ -165,7 +188,7 @@ class PasskeyActivity : FragmentActivity() {
         val request = PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent) ?: throw IllegalStateException()
         val calling = request.callingRequest as CreatePublicKeyCredentialRequest
         val options = CreateOptions(calling.requestJson)
-        if (!options.acceptsEs256) throw PasskeyRefused("作成できません", "このサイトは、NoHack が作れる種類の鍵（ES256）を受け付けていません。")
+        if (!options.acceptsEs256) throw PasskeyRefused(getString(R.string.cannot_create), getString(R.string.es256_unsupported))
         val caller = verifyCaller(this, request.callingAppInfo, options.rpId, "webauthn.create", options.challenge, calling.clientDataHash)
         val vault = openVault()
         val registration = try {
@@ -207,7 +230,7 @@ class PasskeyActivity : FragmentActivity() {
         }
         if (count == 0) {
             vault.lock()
-            throw PasskeyRefused("パスキーがありません", "このサイトのパスキーは、NoHack に保存されていません。")
+            throw PasskeyRefused(getString(R.string.no_passkey_title), getString(R.string.no_passkey_text))
         }
         UnlockedVault.keep(vault)
         return Intent().also { PendingIntentHandler.setBeginGetCredentialResponse(it, response.build()) }
@@ -261,7 +284,7 @@ class PasskeyActivity : FragmentActivity() {
         val creating = intent.action == CREATE
         BackHandler { cancel() }
         BottomSheetFrame(onDismiss = { cancel() }) {
-            SheetHeader(if (creating) "パスキーを作成" else "パスキーでログイン", null) { cancel() }
+            SheetHeader(stringResource(if (creating) R.string.create_passkey else R.string.passkey_sign_in), null) { cancel() }
             when (val now = phase) {
                 is Phase.Working -> Row(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 28.dp, bottom = 44.dp),
@@ -276,19 +299,19 @@ class PasskeyActivity : FragmentActivity() {
                 ) {
                     // どのサイトの、だれのパスキーか。偽のサイトを見分けられるように、サイトの名前は途中で切らない。
                     CardBox(spacing = 0.dp, padding = 0.dp) {
-                        FactRow("サイト", icon = { FactIcon(Icons.Filled.Key) }, labelWidth = 70.dp) { DomainText(now.site) }
+                        FactRow(stringResource(R.string.fact_site), icon = { FactIcon(Icons.Filled.Key) }) { DomainText(now.site) }
                         if (now.user.isNotEmpty()) {
                             CardLine()
-                            FactRow("アカウント", icon = { LetterAvatar(now.site, 30.dp) }, labelWidth = 70.dp) {
+                            FactRow(stringResource(R.string.fact_account), icon = { ItemMark(now.site, remember(now.site) { brandIcon(now.site) }, size = 30.dp) }) {
                                 Text(now.user, color = p.text, style = Type.sub, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Bullet("このサイトのパスキーを、この端末の NoHack に保存します。")
-                        Bullet("次からは、本人確認だけでログインできます。")
+                        Bullet(stringResource(R.string.passkey_bullet1))
+                        Bullet(stringResource(R.string.passkey_bullet2))
                     }
-                    PrimaryButton("パスキーを作成", Modifier.padding(top = 4.dp), icon = Icons.Outlined.Fingerprint) { run() }
+                    PrimaryButton(stringResource(R.string.create_passkey), Modifier.padding(top = 4.dp), icon = Icons.Outlined.Fingerprint) { run() }
                 }
                 is Phase.Failed -> Column(
                     Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 20.dp),
@@ -298,11 +321,10 @@ class PasskeyActivity : FragmentActivity() {
                     Text(now.title, Modifier.padding(top = 14.dp), color = p.text, style = Type.heading, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                     Text(now.text, Modifier.padding(top = 4.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(20.dp))
+                    // 閉じるのは、上の帯の ×。
                     if (now.retry) {
-                        PrimaryButton("ロックを解除", icon = Icons.Outlined.Fingerprint) { run() }
-                        Spacer(Modifier.height(10.dp))
+                        PrimaryButton(stringResource(R.string.unlock), icon = Icons.Outlined.Fingerprint) { run() }
                     }
-                    SecondaryButton("閉じる") { fail(now.title) }
                 }
             }
         }

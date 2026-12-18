@@ -1,5 +1,7 @@
 package com.moontechnica.nohack
 
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.ui.text.style.LineBreak
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,31 +49,31 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import uniffi.mobile_core.PendingApproval
+import uniffi.mobile_core.siteName
 
 /**
  * 承認を待つ 1 件の見せ方。パソコンの依頼（PendingApproval）と、鍵を分けて持つ側の依頼（DecryptRequest）を同じ形で出す。
- * `site` は見出しに入れるサイト名、`action` はその後ろに続く一言。
+ * `headline` はサイト名を入れた見出し（「github.com に / ログインしようとしています」）。
+ * `purpose` は AI エージェントが申告した作業の説明（なければ空）。
  */
 class RequestUi(
     val key: String,
     val agent: Boolean,
-    val site: String?,
-    val particle: String,
-    val action: String,
+    val headline: String,
+    val purpose: String,
     val secondsLeft: Int?,
     val enabled: Boolean,
     val deny: () -> Unit,
@@ -93,9 +95,9 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
                 onScan = { approval.pair(it); scanning = false },
                 cancel = { scanning = false },
                 accepts = { it.trim().startsWith("nhq1-") },
-                title = "パソコンの QR を読み取る",
-                hint = "パソコンの NoHack「設定 → スマートフォンによる承認」の QR を枠に入れてください",
-                wrongHint = "これは NoHack のペアリングの QR ではありません",
+                title = stringResource(R.string.scan_pc_qr),
+                hint = stringResource(R.string.scan_pc_qr_hint),
+                wrongHint = stringResource(R.string.wrong_pair_qr),
             )
         }
         return
@@ -111,7 +113,7 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
     val focus = if (waiting == 1 && requests.size == 1) requests[0] else null
 
     Column(Modifier.fillMaxSize().background(p.bg).topGlow(if (focus != null) 560.dp else 360.dp, if (focus != null) 1f else 0.6f).safeDrawingPadding()) {
-        TopBar("パソコンの承認", trailing = { LinkButton("閉じる", color = p.accent) { approval.sheet = false } })
+        TopBar(stringResource(R.string.approvals_title), trailing = { CloseButton { approval.sheet = false } })
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 4.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -119,23 +121,23 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
             if (focus != null) {
                 RequestHero(focus)
             } else if (waiting > 0) {
-                SectionLabel("承認待ち　$waiting")
+                SectionLabel(stringResource(R.string.pending_count, waiting))
                 SharedProposal(shared)
                 requests.forEach { RequestCard(it) }
             }
             when (val state = approval.state) {
                 PairState.Unpaired -> {
                     if (waiting == 0) {
-                        Hero(Icons.Outlined.Devices, "パソコンの操作を\nこの端末で承認", "ログインなどを、指紋や顔で承認できます。")
+                        Hero(Icons.Outlined.Devices, stringResource(R.string.unpaired_title), stringResource(R.string.unpaired_text))
                     }
                     CardBox {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Bullet("パソコンの NoHack で「設定 → スマートフォンによる承認」を開く", "1")
-                            Bullet("表示された QR を、この端末で読み取る", "2")
-                            Bullet("両方の画面で、同じ 6 桁の番号を確かめる", "3")
+                            Bullet(stringResource(R.string.pair_step1), "1")
+                            Bullet(stringResource(R.string.pair_step2), "2")
+                            Bullet(stringResource(R.string.pair_step3), "3")
                         }
                         PrimaryButton(
-                            if (approval.busy) "パソコンに接続しています…" else "パソコンの QR を読み取る",
+                            if (approval.busy) stringResource(R.string.connecting_pc) else stringResource(R.string.scan_pc_qr),
                             icon = Icons.Outlined.QrCodeScanner, enabled = !approval.busy && approval.available, loading = approval.busy,
                         ) { scanning = true }
                     }
@@ -143,25 +145,25 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
                 is PairState.Pairing -> {
                     CardBox(align = Alignment.CenterHorizontally) {
                         if (state.sas != null) {
-                            Text("番号を確かめてください", color = p.text, style = Type.heading, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                            Text(stringResource(R.string.check_number), color = p.text, style = Type.heading, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                             CodeBox(state.sas, 40.dp, Modifier.semantics { contentDescription = state.sas.toList().joinToString(" ") }, spacing = 4.dp)
-                            Text("パソコンと同じ番号なら、パソコンで「登録する」を押します。", color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
+                            Text(stringResource(R.string.check_number_text), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
                         }
-                        WaitingRow("パソコンでの確認を待っています")
+                        WaitingRow(stringResource(R.string.waiting_pc_confirm))
                     }
-                    LinkButton("やめる", Modifier.fillMaxWidth(), color = p.danger) { approval.unpair() }
+                    LinkButton(stringResource(R.string.pairing_cancel), Modifier.fillMaxWidth(), color = p.danger) { approval.unpair() }
                 }
                 PairState.Paired -> if (waiting == 0) {
-                    Hero(Icons.Filled.VerifiedUser, "承認待ちはありません", "パソコンで操作すると、ここに届きます。")
+                    Hero(Icons.Filled.VerifiedUser, stringResource(R.string.no_pending_title), stringResource(R.string.no_pending_text))
                 }
             }
             approval.message?.let { Notice(it) }
 
             val paired = approval.state == PairState.Paired
-            if (paired || shared.stage == SharedStage.Ready) SectionLabel("この端末の役割", Modifier.padding(top = 8.dp))
+            if (paired || shared.stage == SharedStage.Ready) SectionLabel(stringResource(R.string.device_roles), Modifier.padding(top = 8.dp))
             if (paired) {
-                StatusRow(Icons.Outlined.Laptop, "パソコンの操作を承認", "パソコンに登録されています。") {
-                    LinkButton("解除", color = p.danger) { confirmUnpair = true }
+                StatusRow(Icons.Outlined.Laptop, stringResource(R.string.role_approve_title), stringResource(R.string.role_approve_text)) {
+                    LinkButton(stringResource(R.string.unpair), color = p.danger) { confirmUnpair = true }
                 }
             }
             SharedStatus(shared)
@@ -170,13 +172,13 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
         if (focus != null) {
             Column(Modifier.padding(horizontal = 20.dp).padding(top = 10.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 focus.secondsLeft?.let { Countdown(it) }
-                DecisionButtons("承認", enabled = focus.enabled, onDeny = focus.deny, onApprove = focus.approve)
+                DecisionButtons(stringResource(R.string.approve), enabled = focus.enabled, onDeny = focus.deny, onApprove = focus.approve)
             }
         }
     }
 
     if (confirmUnpair) {
-        Confirm("この端末のペアリングを解除しますか？", "パソコン側の登録は、パソコンの設定で失効してください。", "解除する", { confirmUnpair = false }) { approval.unpair() }
+        Confirm(stringResource(R.string.confirm_unpair), stringResource(R.string.confirm_unpair_text), stringResource(R.string.unpair), { confirmUnpair = false }) { approval.unpair() }
     }
 }
 
@@ -189,10 +191,11 @@ private fun RequestHero(ui: RequestUi) {
         Box(Modifier.padding(top = 40.dp)) { GlowRing(112.dp) { MarkImage(50.dp) } }
         Headline(ui, Modifier.padding(top = 38.dp), big = true)
         Text(
-            "頼んだ覚えがなければ、拒否してください。", Modifier.padding(top = 8.dp, start = 8.dp, end = 8.dp),
+            stringResource(R.string.request_hint), Modifier.padding(top = 8.dp, start = 8.dp, end = 8.dp),
             color = p.muted, fontSize = 14.5.sp, lineHeight = 23.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center,
         )
-        RequestRows(ui, Modifier.padding(top = 24.dp))
+        if (ui.purpose.isNotEmpty()) PurposeNote(ui.purpose, Modifier.padding(top = 24.dp))
+        RequestRows(ui, Modifier.padding(top = if (ui.purpose.isNotEmpty()) 12.dp else 24.dp))
     }
 }
 
@@ -203,31 +206,29 @@ private fun RequestCard(ui: RequestUi) {
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             SourceTag(ui.agent)
             Headline(ui, big = false)
+            if (ui.purpose.isNotEmpty()) PurposeNote(ui.purpose, Modifier.padding(top = 2.dp, bottom = 4.dp))
         }
         ui.rows(this)
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             ui.extra?.invoke(this)
             ui.secondsLeft?.let { Countdown(it) }
-            DecisionButtons("承認", enabled = ui.enabled, onDeny = ui.deny, onApprove = ui.approve)
+            DecisionButtons(stringResource(R.string.approve), enabled = ui.enabled, onDeny = ui.deny, onApprove = ui.approve)
         }
     }
 }
 
-/** 見出し。サイト名を明るく入れる（「github.com に / ログインしようとしています」）。 */
+/** 見出し。サイト名を入れる（「github.com に / ログインしようとしています」「Sign in to github.com?」）。 */
 @Composable
 private fun Headline(ui: RequestUi, modifier: Modifier = Modifier, big: Boolean) {
     val p = LocalPalette.current
-    val text = buildAnnotatedString {
-        if (ui.site != null) {
-            withStyle(SpanStyle(color = p.text)) { append(ui.site) }
-            append(" ${ui.particle}\n")
-        }
-        append(ui.action)
-    }
     Text(
-        text, modifier.fillMaxWidth().semantics { heading() }, color = p.text,
+        ui.headline, modifier.fillMaxWidth().semantics { heading() }, color = p.text,
         fontSize = if (big) 25.sp else 19.sp, lineHeight = if (big) 34.sp else 26.sp, fontWeight = FontWeight.Bold,
         textAlign = if (big) TextAlign.Center else TextAlign.Start,
+        // 文節で折り返す（「ま / す」のように、言葉の途中や最後の 1 文字だけが次の行に落ちないように）。
+        style = LocalTextStyle.current.copy(
+            lineBreak = LineBreak(LineBreak.Strategy.Simple, LineBreak.Strictness.Strict, LineBreak.WordBreak.Phrase),
+        ),
     )
 }
 
@@ -240,6 +241,31 @@ private fun RequestRows(ui: RequestUi, modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * AI エージェントが申告した作業の説明。引用の箱に入れ、AI の申告であることを添える（確かめる手段はない）。
+ * 文面はコアで整えてある（制御文字を除き、200 字まで）。
+ */
+@Composable
+fun PurposeNote(purpose: String, modifier: Modifier = Modifier) {
+    val p = LocalPalette.current
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        modifier.fillMaxWidth().clip(shape).background(p.brand.copy(alpha = 0.06f)).border(1.dp, p.brand.copy(alpha = 0.18f), shape)
+            .semantics(mergeDescendants = true) { }.padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.SmartToy, null, tint = p.accent, modifier = Modifier.size(15.dp))
+            Text(
+                stringResource(R.string.purpose_caption), Modifier.weight(1f).padding(start = 6.dp, end = 8.dp), color = p.accent,
+                fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            Text(stringResource(R.string.purpose_reported), color = p.faint, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1)
+        }
+        Text(purpose, color = p.text, fontSize = 15.sp, lineHeight = 22.sp)
+    }
+}
+
 /** 残り時間。最後の 10 秒は赤にする。 */
 @Composable
 fun Countdown(left: Int) {
@@ -247,7 +273,7 @@ fun Countdown(left: Int) {
     val color = if (left <= 10) p.danger else p.faint
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
         Icon(Icons.Outlined.Schedule, null, tint = color, modifier = Modifier.size(15.dp))
-        Text("あと $left 秒で自動的に拒否", Modifier.padding(start = 6.dp), color = color, style = Type.foot, fontWeight = FontWeight.Medium)
+        Text(pluralStringResource(R.plurals.auto_deny_in, left, left), Modifier.padding(start = 6.dp), color = color, style = Type.foot, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -299,8 +325,8 @@ fun StatusRow(icon: ImageVector, title: String, text: String, footer: String? = 
 @Composable
 fun SourceTag(agent: Boolean, modifier: Modifier = Modifier) {
     val p = LocalPalette.current
-    if (agent) Tag(Icons.Outlined.SmartToy, "AI エージェントからの依頼", p.accent, modifier)
-    else Tag(Icons.Outlined.Laptop, "パソコンからの依頼", p.accent, modifier)
+    if (agent) Tag(Icons.Outlined.SmartToy, stringResource(R.string.from_agent), p.accent, modifier)
+    else Tag(Icons.Outlined.Laptop, stringResource(R.string.from_pc), p.accent, modifier)
 }
 
 /** 行: サイト。https でないときは、鍵の代わりに警告の箱と一言を出す。 */
@@ -309,11 +335,11 @@ fun SiteFact(origin: String) {
     val p = LocalPalette.current
     val secure = origin.trim().lowercase().startsWith("https://")
     FactRow(
-        "サイト",
+        stringResource(R.string.fact_site),
         icon = { if (secure) FactIcon(Icons.Outlined.Lock) else FactIcon(Icons.Outlined.WarningAmber, p.warn, p.warn.copy(alpha = 0.12f)) },
     ) {
         DomainText(origin)
-        if (!secure) Text("通信が暗号化されていません", color = p.warn, style = Type.foot, fontWeight = FontWeight.Medium)
+        if (!secure) Text(stringResource(R.string.not_encrypted), color = p.warn, style = Type.foot, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -321,7 +347,7 @@ fun SiteFact(origin: String) {
 @Composable
 fun SourceFact(agent: Boolean, name: String, note: String) {
     val p = LocalPalette.current
-    FactRow("依頼元", icon = { FactIcon(if (agent) Icons.Outlined.SmartToy else Icons.Outlined.Laptop, Color(0xFFB8C4C8), p.surface3) }) {
+    FactRow(stringResource(R.string.fact_requested_by), icon = { FactIcon(if (agent) Icons.Outlined.SmartToy else Icons.Outlined.Laptop, Color(0xFFB8C4C8), p.surface3) }) {
         Text(name, color = p.text, fontSize = 15.5.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
         Text(note, color = p.muted, style = Type.foot)
     }
@@ -332,20 +358,21 @@ fun SourceFact(agent: Boolean, name: String, note: String) {
 fun DecisionButtons(approveText: String, enabled: Boolean, biometric: Boolean = true, onDeny: () -> Unit, onApprove: () -> Unit) {
     val haptics = rememberHaptics()
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        SecondaryButton("拒否", Modifier.weight(1f), enabled = enabled) { haptics.reject(); onDeny() }
+        SecondaryButton(stringResource(R.string.deny), Modifier.weight(1f), enabled = enabled) { haptics.reject(); onDeny() }
         PrimaryButton(approveText, Modifier.weight(1.6f), icon = if (biometric) Icons.Outlined.Fingerprint else null, enabled = enabled) { haptics.tick(); onApprove() }
     }
 }
 
-internal fun displayHost(origin: String): String = runCatching { java.net.URI(origin.trim()).host }.getOrNull() ?: origin.trim()
 
-/** 依頼の種類の一言。くわしい内容は、パソコンが付けた説明をそのまま下に出す。 */
-private fun operationTitle(item: PendingApproval): String = when {
-    item.kind == "admin" -> "設定を変更しようとしています"
-    item.op == "fill" || item.op == "agent_fill" -> "ログインしようとしています"
-    item.op == "passkey_create" -> "パスキーを作ろうとしています"
-    item.op == "passkey_get" -> "パスキーでログインしようとしています"
-    else -> "操作の承認を求めています"
+/** 依頼の種類の見出し（サイト名が分かれば入れる）。くわしい内容は、パソコンが付けた説明をそのまま下に出す。 */
+@Composable
+fun requestHeadline(op: String, site: String?): String = when (op) {
+    "admin" -> stringResource(R.string.headline_admin)
+    "fill", "agent_fill" -> if (site != null) stringResource(R.string.headline_sign_in_site, site) else stringResource(R.string.headline_sign_in)
+    "passkey_create" -> if (site != null) stringResource(R.string.headline_passkey_create_site, site) else stringResource(R.string.headline_passkey_create)
+    "passkey_get" -> if (site != null) stringResource(R.string.headline_passkey_get_site, site) else stringResource(R.string.headline_passkey_get)
+    "open" -> stringResource(R.string.headline_open_item)
+    else -> stringResource(R.string.headline_other)
 }
 
 /** 期限までの残り秒数。1 秒ごとに数え直す（表示だけ）。 */
@@ -365,15 +392,16 @@ private fun remaining(expiresAtMs: ULong): Int = ((expiresAtMs.toLong() - System
 /** パソコンからの 1 件。だれが・どのサイトに・何をするかを、行に分けて見せる。 */
 @Composable
 private fun pendingUi(approval: ApprovalModel, item: PendingApproval): RequestUi {
-    val agent = item.op == "agent_fill" || item.summary.startsWith("AI エージェント")
-    val host = remember(item.origin) { displayHost(item.origin) }
+    val agent = item.op == "agent_fill" || item.agent.isNotEmpty()
+    // 見出しは登録ドメインだけ（全体はカードの「サイト」に出す）。
+    val host = remember(item.origin) { siteName(item.origin) }
     val left = if (item.expiresAtMs > 0u) secondsUntil(item.expiresAtMs) else null
     val p = LocalPalette.current
     return RequestUi(
         key = item.requestId, agent = agent,
-        site = host.takeIf { it.isNotEmpty() && item.kind != "admin" },
-        particle = if (item.op == "passkey_create") "で" else "に",
-        action = operationTitle(item), secondsLeft = left, enabled = !approval.busy,
+        headline = requestHeadline(if (item.kind == "admin") "admin" else item.op, host.takeIf { it.isNotEmpty() }),
+        purpose = if (agent) item.purpose.trim() else "",
+        secondsLeft = left, enabled = !approval.busy,
         deny = { approval.deny(item) }, approve = { approval.approve(item) },
         rows = {
             if (item.origin.isNotEmpty()) {
@@ -381,11 +409,12 @@ private fun pendingUi(approval: ApprovalModel, item: PendingApproval): RequestUi
                 CardLine()
             }
             // パソコンが付けた説明（署名に含まれる）。省かずに、そのまま出す。
-            FactRow("内容", icon = { FactIcon(Icons.Outlined.Description, Color(0xFFB8C4C8), p.surface3) }) {
+            FactRow(stringResource(R.string.fact_details), icon = { FactIcon(Icons.Outlined.Description, Color(0xFFB8C4C8), p.surface3) }) {
                 Text(item.summary, color = p.text, style = Type.sub, fontWeight = FontWeight.Medium)
             }
             CardLine()
-            SourceFact(agent, if (agent) "AI エージェント" else "パソコン", "パソコンの NoHack から")
+            if (agent) SourceFact(true, item.agent.ifEmpty { stringResource(R.string.agent_default_name) }, stringResource(if (item.agent.isNotEmpty()) R.string.agent_name_note else R.string.from_pc_nohack))
+            else SourceFact(false, stringResource(R.string.computer), stringResource(R.string.from_pc_nohack))
         },
     )
 }
@@ -397,7 +426,7 @@ fun ApprovalButton(approval: ApprovalModel) {
     val count = approval.pending.size + approval.extraWaiting
     val waiting = count > 0
     Box {
-        BoxIconButton(if (waiting) Icons.Filled.GppMaybe else Icons.Outlined.VerifiedUser, "パソコンの承認", if (waiting) p.warn else p.accent) { approval.sheet = true }
+        BoxIconButton(if (waiting) Icons.Filled.GppMaybe else Icons.Outlined.VerifiedUser, stringResource(R.string.approvals_title), if (waiting) p.warn else p.accent) { approval.sheet = true }
         if (waiting) {
             Box(
                 Modifier.align(Alignment.TopEnd).offset(x = (-1).dp, y = 1.dp).sizeIn(minWidth = 18.dp, minHeight = 18.dp).clip(CircleShape).background(p.danger).padding(horizontal = 4.dp),

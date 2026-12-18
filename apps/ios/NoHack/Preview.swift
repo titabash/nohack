@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 #if DEBUG
 /// 見た目の確認用（デバッグビルドだけ）。起動引数 `-nohack-preview <名前>` で、見本のデータを入れた画面を出す。
@@ -12,23 +13,56 @@ enum Preview {
 
     static var active: Bool { name != nil }
 
+    /// 見本の項目。ロゴは URL から引く（GitHub・Google・Notion・Spotify・X など）。
+    /// Example Bank はサイトのアイコン（ここで描いた見本の PNG）、社内ポータルは頭文字の箱になる。
     static let items: [Item] = [
-        Item(id: "1", title: "GitHub", username: "octo-dev", url: "https://github.com", hasTotp: true, hasPasskey: true),
-        Item(id: "2", title: "Example Bank", username: "sample.user@example.com", url: "https://bank.example.com", hasTotp: true, hasPasskey: false),
-        Item(id: "3", title: "Notion", username: "sample.user@example.com", url: "https://notion.so", hasTotp: false, hasPasskey: false),
-        Item(id: "4", title: "社内ポータル（経費精算・勤怠・ワークフロー申請システム）", username: "a-very-long-user-name-for-truncation-check@corp.example.co.jp", url: "https://portal.example.co.jp", hasTotp: false, hasPasskey: false),
-        Item(id: "5", title: "Slack", username: "", url: "https://slack.com", hasTotp: false, hasPasskey: true),
-        Item(id: "6", title: "AWS", username: "octo-dev", url: "https://aws.amazon.com", hasTotp: true, hasPasskey: false),
+        sample("1", "GitHub", "octo-dev", "https://github.com", totp: true, passkey: true),
+        sample("2", "Example Bank", "sample.user@example.com", "https://bank.example.com", totp: true, icon: sampleIcon()),
+        sample("3", "Notion", "sample.user@example.com", "https://notion.so"),
+        sample("4", "社内ポータル（経費精算・勤怠・ワークフロー申請システム）", "a-very-long-user-name-for-truncation-check@corp.example.co.jp", "https://portal.example.co.jp"),
+        sample("5", "Google", "sample.user@gmail.com", "https://accounts.google.com", passkey: true),
+        sample("6", "Spotify", "octo-dev", "https://open.spotify.com"),
+        sample("7", "X", "@octo_dev", "https://x.com", totp: true),
+        sample("8", "Slack", "", "https://slack.com", passkey: true),
+        sample("9", "AWS", "octo-dev", "https://aws.amazon.com", totp: true),
     ]
+
+    private static func sample(_ id: String, _ title: String, _ user: String, _ url: String,
+                               totp: Bool = false, passkey: Bool = false, icon: Data = Data()) -> Item {
+        Item(id: id, title: title, username: user, url: url, hasTotp: totp, hasPasskey: passkey,
+             brand: brandIcon(url: url), icon: icon)
+    }
+
+    /// サイトのアイコンの見本（64×64 の PNG。通信はしない）。
+    private static func sampleIcon() -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).image { context in
+            UIColor(red: 0.13, green: 0.36, blue: 0.85, alpha: 1).setFill()
+            UIBezierPath(roundedRect: CGRect(x: 0, y: 0, width: 64, height: 64), cornerRadius: 14).fill()
+            UIColor.white.setFill()
+            // 柱の建物（銀行らしい形）。
+            UIBezierPath(rect: CGRect(x: 12, y: 46, width: 40, height: 6)).fill()
+            for x in stride(from: 16, through: 44, by: 10) { UIBezierPath(rect: CGRect(x: x, y: 26, width: 5, height: 18)).fill() }
+            let roof = UIBezierPath()
+            roof.move(to: CGPoint(x: 32, y: 10)); roof.addLine(to: CGPoint(x: 54, y: 23)); roof.addLine(to: CGPoint(x: 10, y: 23)); roof.close()
+            roof.fill()
+        }
+        return image.pngData() ?? Data()
+    }
 
     static let totpSecret = "JBSWY3DPEHPK3PXP"
 
-    static func pending() -> [PendingApproval] {
+    /// AI エージェントが申告する作業の説明の見本。
+    static var purpose: String { String(localized: "GitHub の Issue #42 にあなたの代わりに返信するため、ログインが必要です") }
+
+    /// パソコンの承認の見本。`agentFirst` なら AI エージェントの依頼（説明つき）を先頭にする。
+    static func pending(agentFirst: Bool = false) -> [PendingApproval] {
         let later = UInt64(Date().timeIntervalSince1970 * 1000) + 600_000
-        return [
-            PendingApproval(requestId: "a", kind: "use", op: "fill", summary: "https://github.com に GitHub（octo-dev）を入力", origin: "https://github.com", expiresAtMs: later),
-            PendingApproval(requestId: "b", kind: "use", op: "agent_fill", summary: "AI エージェント（claude-code）の依頼: https://github.com に GitHub（octo-dev）でログイン（ユーザー名・パスワード・確認コードを入力）", origin: "https://github.com", expiresAtMs: later),
-        ]
+        // 説明（summary）はパソコンが作る文。見本は、いまの言語で出す。
+        let fill = PendingApproval(requestId: "a", kind: "use", op: "fill", summary: String(localized: "https://github.com に GitHub（octo-dev）を入力"), origin: "https://github.com", agent: "", purpose: "", expiresAtMs: later)
+        let agent = PendingApproval(requestId: "b", kind: "use", op: "agent_fill", summary: String(localized: "AI エージェント（claude-code）の依頼: https://github.com に GitHub（octo-dev）でログイン（ユーザー名・パスワード・確認コードを入力）"), origin: "https://github.com", agent: "claude-code", purpose: purpose, expiresAtMs: later)
+        return agentFirst ? [agent, fill] : [fill, agent]
     }
 
     static func request(locked: Bool = false, long: Bool = false) -> DecryptRequest {
@@ -36,8 +70,8 @@ enum Preview {
             id: locked ? "r2" : (long ? "r3" : "r1"), itemId: "1",
             title: locked ? "" : (long ? "社内ポータル（経費精算・勤怠・ワークフロー申請システム）" : "GitHub"),
             username: locked ? "" : (long ? "a-very-long-user-name-for-truncation-check@corp.example.co.jp" : "octo-dev"),
-            url: "https://github.com", kind: long ? "passkey_get" : "agent_fill", agent: "claude-code",
-            origin: long ? "https://portal.intranet.example.co.jp" : "https://github.com", secondsLeft: 48
+            url: long ? "https://portal.intranet.example.co.jp" : "https://github.com", kind: long ? "passkey_get" : "agent_fill", agent: "claude-code",
+            origin: long ? "https://portal.intranet.example.co.jp" : "https://github.com", purpose: purpose, secondsLeft: 48
         )
     }
 
@@ -53,15 +87,16 @@ enum Preview {
         case "list-empty": model.screen = .list
         case "toast":
             model.screen = .list; model.items = items
-            model.notice = "パスワードをコピーしました。30 秒後に消去します。"
-            model.error = "パソコンに接続できません。同じネットワークにあるか確かめてください。"
+            model.notice = String(localized: "\(String(localized: "パスワード"))をコピーしました。\(30) 秒後に消去します。")
+            model.error = String(localized: "パソコンに接続できません。同じネットワークにあるか確かめてください。")
         case "approval-unpaired": model.screen = .locked; approval.state = .unpaired; approval.sheet = true
         case "approval-pairing": model.screen = .locked; approval.state = .pairing(sas: "482 915"); approval.sheet = true
         case "approval-empty": model.screen = .locked; approval.state = .paired; approval.sheet = true
         case "approval-request": model.screen = .locked; approval.state = .paired; approval.pending = pending(); approval.sheet = true
+        case "approval-agent": model.screen = .locked; approval.state = .paired; approval.pending = pending(agentFirst: true); approval.sheet = true
         case "approval-error":
             model.screen = .locked; approval.state = .paired; approval.sheet = true
-            approval.message = "パソコンに接続できません。同じネットワークにあるか確かめてください。"
+            approval.message = String(localized: "パソコンに接続できません。同じネットワークにあるか確かめてください。")
         case "shared-code": model.screen = .locked; approval.state = .paired; shared.stage = .code("nhs1-k7m2q9x4c8v5b3n6w1e0r8t7y5u3i2o9p4a6s8d1f3g5h7j9"); approval.sheet = true
         case "shared-proposal": model.screen = .locked; approval.state = .paired; shared.stage = .proposal(fingerprint: "7391 5028", devices: 2); approval.sheet = true
         case "shared-waiting": model.screen = .locked; approval.state = .paired; shared.stage = .waitingKeys; approval.sheet = true
@@ -92,11 +127,36 @@ enum Preview {
                 [PasskeyInfo(itemId: "1", credentialId: Data([1]), rpId: "github.com", userName: "octo-dev", userHandle: Data()),
                  PasskeyInfo(itemId: "1", credentialId: Data([2]), rpId: "github.com", userName: "octo-dev-work", userHandle: Data())]
             }, pick: { _ in }, usePassword: {}, cancel: {})
+        case "marks": marks
         case "passkey-list-empty": PasskeyListView(site: "github.com", unlock: { true }, load: { [] }, pick: { _ in }, usePassword: {}, cancel: {})
         default: EmptyView()
         }
     }
 
-    static var isStandalone: Bool { name.map { $0.hasPrefix("autofill-") || $0.hasPrefix("passkey-") } ?? false }
+    static var isStandalone: Bool { name.map { $0.hasPrefix("autofill-") || $0.hasPrefix("passkey-") || $0 == "marks" } ?? false }
+
+    /// 印の見え方の確認（大きさ違いで並べる。頭文字の箱と大きさがそろっているか、ロゴが切れていないか）。
+    @MainActor
+    private static var marks: some View {
+        let failures = SVGPathCheck.run()
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Text(failures.isEmpty ? "path の確認: すべて OK" : "path の確認: \(failures.joined(separator: " / "))")
+                    .font(.footnote.weight(.semibold)).foregroundStyle(failures.isEmpty ? Brand.brandText : Brand.danger)
+                ForEach([30.0, 40.0, 72.0], id: \.self) { size in
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: size, maximum: size), spacing: 10, alignment: .leading)],
+                              alignment: .leading, spacing: 10) {
+                        ForEach(items, id: \.id) { item in ItemMark(item: item, size: size) }
+                    }
+                }
+                HStack(spacing: 12) {
+                    ForEach(["https://github.com", "https://google.com", "https://spotify.com"], id: \.self) { url in
+                        ItemMark(title: url, brand: brandIcon(url: url), size: 110)
+                    }
+                }
+            }
+            .padding(20).padding(.top, 40)
+        }
+    }
 }
 #endif

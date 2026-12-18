@@ -26,7 +26,8 @@ policy-engine.workspace = true
 approval-link.workspace = true
 signed-approval.workspace = true
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tauri-plugin-updater = "2"
 hex.workspace = true
 serde_json.workspace = true
 rand_core.workspace = true
@@ -38,6 +39,11 @@ url.workspace = true
 psl = "2"
 sha2.workspace = true
 passkey.workspace = true
+i18n.workspace = true
+brand-icons.workspace = true
+site-icon.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [dev-dependencies]
 ciborium.workspace = true

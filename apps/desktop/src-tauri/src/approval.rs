@@ -21,12 +21,16 @@ use serde::Serialize;
 pub struct ApprovalView {
     pub id: u64,
     pub origin: String,
+    /// 見出しに出すサイト名（登録ドメイン）。
+    pub site: String,
     pub title: String,
     pub username: String,
     /// "fill"（入力）| "passkey_create" | "passkey_get" | "agent_fill"（AI エージェントの依頼による入力）
     pub kind: &'static str,
     /// AI エージェントの依頼のとき、エージェントが名乗った名前。それ以外は空。
     pub agent: String,
+    /// AI エージェントが申告した作業の説明。確かめる手段はない。
+    pub purpose: String,
 }
 
 struct Pending {
@@ -66,7 +70,7 @@ impl Approvals {
         timeout: Duration,
         notify: impl FnOnce(),
     ) -> bool {
-        self.request_from(kind, "", origin, title, username, timeout, notify)
+        self.request_from(kind, "", "", origin, title, username, timeout, notify)
     }
 
     /// AI エージェントの依頼による入力の確認を求める。`agent` は、エージェントが名乗った名前。
@@ -75,6 +79,7 @@ impl Approvals {
         &self,
         kind: &'static str,
         agent: &str,
+        purpose: &str,
         origin: &str,
         title: &str,
         username: &str,
@@ -88,7 +93,7 @@ impl Approvals {
             if pending.is_some() {
                 return false;
             }
-            let view = ApprovalView { id, origin: origin.to_owned(), title: title.to_owned(), username: username.to_owned(), kind, agent: agent.to_owned() };
+            let view = ApprovalView { id, origin: origin.to_owned(), site: site_icon::site_name(origin), title: title.to_owned(), username: username.to_owned(), kind, agent: agent.to_owned(), purpose: purpose.to_owned() };
             *pending = Some(Pending { view, reply });
         }
         notify();

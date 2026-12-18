@@ -4,7 +4,7 @@ import SwiftUI
 
 /// 処理中の画面に出す、いまの状況。
 final class AutofillStatus: ObservableObject {
-    @Published var text = "確認しています…"
+    @Published var text = String(localized: "確認しています…")
 }
 
 // MARK: 画面
@@ -33,7 +33,7 @@ struct AutofillListView: View {
     let unlock: () async -> Bool
     let list: () async -> [Item]
     let pick: (String) async -> Void
-    var title: String? = nil
+    var title: LocalizedStringKey? = nil
     let cancel: () -> Void
 
     @State private var items: [Item] = []
@@ -89,7 +89,7 @@ struct AutofillListView: View {
             .background { VaultBackground() }
             .navigationTitle(title ?? "NoHack")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("キャンセル", action: cancel).foregroundStyle(Brand.muted) } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { CloseButton(bare: true, action: cancel) } }
         }
         .task { if !asked { asked = true; await start() } }
     }
@@ -97,10 +97,10 @@ struct AutofillListView: View {
     private func row(_ item: Item) -> some View {
         Button { Task { await pick(item.id) } } label: {
             HStack(spacing: 12) {
-                LetterAvatar(title: item.title, size: 38)
+                ItemMark(item: item, size: 38)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.title).font(.body.weight(.semibold)).foregroundStyle(Brand.text).lineLimit(1)
-                    Text(item.username.isEmpty ? "ユーザー名なし" : item.username).font(.footnote).foregroundStyle(Brand.muted)
+                    Text(item.username.isEmpty ? String(localized: "ユーザー名なし") : item.username).font(.footnote).foregroundStyle(Brand.muted)
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 0)
@@ -122,18 +122,18 @@ struct AutofillListView: View {
 
 
 struct AutofillMessageView: View {
-    let title: String
-    let message: String
+    let title: LocalizedStringKey
+    let message: LocalizedStringKey
     let close: () -> Void
     var body: some View {
         VStack(spacing: 0) {
             VaultRing(size: 88, systemName: "lock.slash")
             Text(title).font(.title3.bold()).foregroundStyle(Brand.text).multilineTextAlignment(.center).padding(.top, 12)
             Text(message).font(.subheadline).foregroundStyle(Brand.muted).multilineTextAlignment(.center).padding(.top, 8)
-            Button("閉じる", action: close).buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 260).padding(.top, 24)
         }
         .padding(.horizontal, 32).padding(.bottom, 60)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topTrailing) { CloseButton(action: close).padding(.top, 8).padding(.trailing, 12) }
     }
 }
 
@@ -156,7 +156,7 @@ struct PasskeyConfirmView: View {
             Text("このサイトに、パスワードなしでログインできるようになります。")
                 .font(.subheadline).foregroundStyle(Brand.muted).multilineTextAlignment(.center).padding(.top, 8)
             HStack(spacing: 12) {
-                LetterAvatar(title: site, size: 40)
+                ItemMark(title: site, brand: BrandLookup.icon(for: "https://\(site)"), size: 40)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(site).font(.system(.headline, design: .monospaced)).foregroundStyle(Brand.text).lineLimit(1).truncationMode(.middle)
                     if !user.isEmpty { Text(user).font(.footnote).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle) }
@@ -217,7 +217,7 @@ struct PasskeyListView: View {
                                     Button { pick(info) } label: {
                                         HStack(spacing: 12) {
                                             IconBox(systemName: "person.badge.key.fill", size: 38)
-                                            Text(info.userName.isEmpty ? "ユーザー名なし" : info.userName)
+                                            Text(info.userName.isEmpty ? String(localized: "ユーザー名なし") : info.userName)
                                                 .font(.body.weight(.semibold)).foregroundStyle(Brand.text).lineLimit(1).truncationMode(.middle)
                                             Spacer(minLength: 0)
                                             Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Brand.faint).accessibilityHidden(true)
@@ -243,7 +243,7 @@ struct PasskeyListView: View {
             .background { VaultBackground() }
             .navigationTitle("NoHack")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("キャンセル", action: cancel).foregroundStyle(Brand.muted) } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { CloseButton(bare: true, action: cancel) } }
         }
         .task { if !asked { asked = true; await start() } }
     }
@@ -273,8 +273,8 @@ struct AutofillLockedView: View {
 /// 拡張の「何もない」状態。
 struct AutofillEmptyView: View {
     let icon: String
-    let title: String
-    let text: String
+    let title: LocalizedStringKey
+    let text: LocalizedStringKey
     var inset: CGFloat = 32
 
     var body: some View {

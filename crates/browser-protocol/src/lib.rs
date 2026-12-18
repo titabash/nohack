@@ -19,7 +19,12 @@ use serde::{Deserialize, Serialize};
 /// Native Messaging のホスト名。拡張とホストのマニフェストで一致させる。
 pub const HOST_NAME: &str = "com.moontechnica.nohack";
 /// デスクトップアプリの識別子。データ置き場の場所を決める。
-pub const APP_IDENTIFIER: &str = "com.moontechnica.nohack.dev";
+/// 配布版は、ビルドのときに `NOHACK_APP_IDENTIFIER=com.moontechnica.nohack` を渡す（リリースの CI が渡す）。
+/// デスクトップアプリの `tauri.release.conf.json` の identifier と同じでなければならない。
+pub const APP_IDENTIFIER: &str = match option_env!("NOHACK_APP_IDENTIFIER") {
+    Some(id) => id,
+    None => "com.moontechnica.nohack.dev",
+};
 /// 開発用の拡張の識別子（`extension/manifest.json` の `key` から決まる）。
 pub const DEV_EXTENSION_ID: &str = "hegckmhilbokehmpffklegbddlknokfo";
 const SOCKET_NAME: &str = "bridge.sock";
@@ -61,10 +66,18 @@ pub enum Request {
         /// 入力のあと、そのまま送信（Enter）まで行う。
         #[serde(default)]
         submit: bool,
+        /// エージェントが申告した、このログインで何をするか（承認画面に出す）。整えてから使う: `tidy_purpose`。
+        #[serde(default)]
+        purpose: String,
     },
     /// AI エージェントの窓口からの依頼: エージェントが動かしているページで、パスキーを使えるようにする。
     /// 署名はアプリが行い、ページに返るのは署名だけ。秘密鍵はブラウザにもエージェントにも渡らない。
-    AgentPasskey { via: AgentBrowser },
+    AgentPasskey {
+        via: AgentBrowser,
+        /// エージェントが申告した、何のためにパスキーを使うか。
+        #[serde(default)]
+        purpose: String,
+    },
     /// 拡張が、エージェントの依頼による作業を待つ。作業が来るか、しばらく経つと返る。
     AgentWait,
     /// 拡張が、作業の結果を返す。
@@ -101,6 +114,26 @@ pub enum AgentBrowser {
 /// エージェントの窓口が名乗る呼び出し元の先頭。後ろに、エージェントが名乗った名前が続く。
 pub const AGENT_CALLER_PREFIX: &str = "agent:";
 
+/// エージェントが申告した作業の説明の、最大の長さ（文字数）。
+pub const MAX_PURPOSE_CHARS: usize = 200;
+
+/// エージェントの説明を、画面に出せる形に整える。制御文字・書字方向の切り替え・ゼロ幅の文字を除き、
+/// 空白をまとめ、長すぎれば切って「…」を付ける。説明は AI の申告で、確かめる手段はない。
+pub fn tidy_purpose(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'))
+        .collect();
+    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= MAX_PURPOSE_CHARS {
+        return joined;
+    }
+    let mut cut: String = joined.chars().take(MAX_PURPOSE_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
 /// 仲介プログラムがデスクトップアプリへ送る形。`caller` は Chrome が渡した呼び出し元。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -113,6 +146,20 @@ pub struct MatchedItem {
     pub id: String,
     pub title: String,
     pub username: String,
+    /// 同梱しているサービスのロゴ。なければ None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<BrandMark>,
+    /// サイトから取ったアイコン（data:image/png の URL）。なければ空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+}
+
+/// サービスのロゴ。path は 24×24 の SVG の d 属性、色は #RRGGBB。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrandMark {
+    pub path: String,
+    pub fg: String,
+    pub bg: String,
 }
 
 /// デバッグ接続の先で開いているページ。
@@ -395,6 +442,17 @@ pub fn write_line_message(writer: &mut impl Write, value: &impl Serialize) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn purposes_are_tidied() {
+        assert_eq!(tidy_purpose("  GitHub の\nIssue に\t返信する  "), "GitHub の Issue に 返信する");
+        assert_eq!(tidy_purpose("a\u{202E}b\u{200B}c\u{0007}d"), "abcd");
+        let long = "あ".repeat(500);
+        let tidy = tidy_purpose(&long);
+        assert_eq!(tidy.chars().count(), MAX_PURPOSE_CHARS);
+        assert!(tidy.ends_with('…'));
+        assert_eq!(tidy_purpose(""), "");
+    }
     use std::io::Cursor;
 
     #[test]

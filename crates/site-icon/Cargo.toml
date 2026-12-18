@@ -1,0 +1,12 @@
+[package]
+name = "site-icon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 通信はしない。取ってきたバイト列を確かめて作り直すことと、ページから場所を探すことだけを行う。
+# 通信は各アプリ（デスクトップは Rust、iOS と Android はそれぞれの OS の仕組み）が行う。
+[dependencies]
+psl = "2"
+image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "gif", "webp", "bmp"] }

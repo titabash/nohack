@@ -1,0 +1,134 @@
+{
+  "ext_name": {
+    "message": "NoHack (dev)",
+    "description": "Extension name (Chrome Web Store / toolbar)."
+  },
+  "ext_description": {
+    "message": "NoHack デスクトップアプリから、開いているページへ認証情報を入力します。開発版・未監査。",
+    "description": "Extension description."
+  },
+  "action_title": {
+    "message": "NoHack",
+    "description": "Toolbar button tooltip."
+  },
+  "retry": {
+    "message": "もう一度試す",
+    "description": "Button shown under an error state."
+  },
+  "list_label": {
+    "message": "このサイトの項目",
+    "description": "Heading above the list of items."
+  },
+  "keys_select": {
+    "message": "で選択",
+    "description": "Follows the ↑ ↓ key hints."
+  },
+  "keys_fill": {
+    "message": "で入力",
+    "description": "Follows the ↵ key hint."
+  },
+  "footer": {
+    "message": "開発版・未監査",
+    "description": "Footer note."
+  },
+  "no_username": {
+    "message": "ユーザー名なし",
+    "description": "Shown when an item has no username."
+  },
+  "fill": {
+    "message": "入力",
+    "description": "Shown on the selected row."
+  },
+  "fill_item_label": {
+    "message": "$TITLE$（$USERNAME$）を入力",
+    "description": "Accessible label of an item row.",
+    "placeholders": {
+      "title": {
+        "content": "$1",
+        "example": "GitHub"
+      },
+      "username": {
+        "content": "$2",
+        "example": "octo-dev"
+      }
+    }
+  },
+  "state_unavailable_title": {
+    "message": "NoHack アプリが起動していません"
+  },
+  "state_unavailable_body": {
+    "message": "パソコンで NoHack を起動してから、もう一度お試しください。"
+  },
+  "state_not_allowed_title": {
+    "message": "この拡張は許可されていません"
+  },
+  "state_not_allowed_body": {
+    "message": "NoHack アプリに登録された拡張だけが使えます。"
+  },
+  "state_locked_title": {
+    "message": "ロックされています"
+  },
+  "state_locked_body": {
+    "message": "NoHack アプリでロックを解除してください。"
+  },
+  "state_no_vault_title": {
+    "message": "まだ準備ができていません"
+  },
+  "state_no_vault_body": {
+    "message": "NoHack アプリで最初の設定を済ませてください。"
+  },
+  "state_unsupported_page_title": {
+    "message": "このページでは使えません"
+  },
+  "state_unsupported_page_body": {
+    "message": "入力できるのは https のページだけです。"
+  },
+  "state_not_found_title": {
+    "message": "項目が見つかりません"
+  },
+  "state_not_found_body": {
+    "message": "削除されたか、このサイトの項目ではありません。"
+  },
+  "state_bad_request_title": {
+    "message": "うまくいきませんでした"
+  },
+  "state_bad_request_body": {
+    "message": "もう一度お試しください。"
+  },
+  "state_denied_title": {
+    "message": "入力しませんでした"
+  },
+  "state_denied_body": {
+    "message": "NoHack で許可されませんでした。"
+  },
+  "state_navigated_title": {
+    "message": "入力を中止しました"
+  },
+  "state_navigated_body": {
+    "message": "途中でページが切り替わりました。"
+  },
+  "state_no_field_title": {
+    "message": "入力欄が見つかりません"
+  },
+  "state_no_field_body": {
+    "message": "ログイン画面を開いてから、もう一度お試しください。"
+  },
+  "state_empty_title": {
+    "message": "このサイトの項目はありません"
+  },
+  "state_empty_body": {
+    "message": "同じアドレスで保存した項目だけが表示されます。NoHack アプリで追加できます。"
+  },
+  "state_waiting_title": {
+    "message": "NoHack で許可してください"
+  },
+  "state_waiting_body": {
+    "message": "パソコンの NoHack か、登録したスマートフォンに確認が出ています。"
+  },
+  "state_username_only_title": {
+    "message": "ユーザー名を入力しました"
+  },
+  "state_username_only_body": {
+    "message": "次の画面で、もう一度 NoHack を開いてパスワードを入力してください。"
+  }
+}

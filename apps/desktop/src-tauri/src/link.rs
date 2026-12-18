@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use approval_link::{Connectivity, Host, LinkedDevice};
+use i18n::tr;
 use hardware_security::PlatformKeys;
 use rand_core::{OsRng, RngCore};
 use recovery_engine::placement::ShareStore;
@@ -98,7 +99,7 @@ impl Link {
             None => {
                 let mut seed = [0u8; 32];
                 OsRng.fill_bytes(&mut seed);
-                store(dir)?.put(SEED, 0, &hex::encode(seed)).map_err(|_| "接続鍵を保存できませんでした。".to_string())?;
+                store(dir)?.put(SEED, 0, &hex::encode(seed)).map_err(|_| tr!("接続鍵を保存できませんでした。", "Couldn't save the connection key.").to_string())?;
                 seed
             }
         };
@@ -147,10 +148,19 @@ impl Drop for Link {
 }
 
 pub fn use_operation(op: &str, origin: &str, item_id: Option<&str>, title: &str, username: &str) -> Operation {
-    let what = match op {
-        "fill" => "入力",
-        "passkey_create" => "パスキーの作成",
-        _ => "パスキーでのログイン",
+    let summary = if i18n::is_ja() {
+        let what = match op {
+            "fill" => "入力",
+            "passkey_create" => "パスキーの作成",
+            _ => "パスキーでのログイン",
+        };
+        format!("{origin} に {title}（{username}）を{what}")
+    } else {
+        match op {
+            "fill" => format!("Fill in {title} ({username}) on {origin}"),
+            "passkey_create" => format!("Create a passkey for {title} ({username}) on {origin}"),
+            _ => format!("Sign in to {origin} with the passkey for {title} ({username})"),
+        }
     };
     Operation {
         kind: "use".into(),
@@ -162,17 +172,28 @@ pub fn use_operation(op: &str, origin: &str, item_id: Option<&str>, title: &str,
         path: None,
         body_hash: None,
         params: None,
-        summary: format!("{origin} に {title}（{username}）を{what}"),
+        summary,
     }
 }
 
 /// AI エージェントの依頼による操作。端末の画面に、エージェントの依頼であることが出る。
 /// `op` は "agent_fill"（ログイン情報の入力）| "passkey_create" | "passkey_get"。
-pub fn agent_operation(op: &str, agent: &str, origin: &str, item_id: Option<&str>, title: &str, username: &str) -> Operation {
-    let what = match op {
-        "passkey_create" => "のパスキーを作成",
-        "passkey_get" => "のパスキーでログイン",
-        _ => "でログイン（ユーザー名・パスワード・確認コードを入力）",
+/// `purpose` は、エージェントが申告した作業の説明。H に含めるので、途中で差し替えられない。
+pub fn agent_operation(op: &str, agent: &str, purpose: &str, origin: &str, item_id: Option<&str>, title: &str, username: &str) -> Operation {
+    let summary = if i18n::is_ja() {
+        let what = match op {
+            "passkey_create" => "のパスキーを作成",
+            "passkey_get" => "のパスキーでログイン",
+            _ => "でログイン（ユーザー名・パスワード・確認コードを入力）",
+        };
+        format!("AI エージェント（{agent}）の依頼: {origin} に {title}（{username}）{what}")
+    } else {
+        let what = match op {
+            "passkey_create" => format!("create a passkey for {title} ({username}) on {origin}"),
+            "passkey_get" => format!("sign in to {origin} with the passkey for {title} ({username})"),
+            _ => format!("sign in to {origin} with {title} ({username}) — fills username, password and 2FA code"),
+        };
+        format!("Requested by AI agent \"{agent}\": {what}")
     };
     Operation {
         kind: "use".into(),
@@ -183,8 +204,8 @@ pub fn agent_operation(op: &str, agent: &str, origin: &str, item_id: Option<&str
         method: None,
         path: None,
         body_hash: None,
-        params: None,
-        summary: format!("AI エージェント（{agent}）の依頼: {origin} に {title}（{username}）{what}"),
+        params: (!purpose.is_empty()).then(|| serde_json::json!({ "purpose": purpose })),
+        summary,
     }
 }
 

@@ -1,6 +1,9 @@
 package com.moontechnica.nohack
 
 import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.setContent
@@ -9,6 +12,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
 import uniffi.mobile_core.installPlatformKeys
+import uniffi.mobile_core.setLanguage
 import java.lang.ref.WeakReference
 
 class NoHackApp : Application() {
@@ -16,7 +20,24 @@ class NoHackApp : Application() {
         super.onCreate()
         // コア（Rust）が鍵を使うときは、端末の鍵ストアに頼む。
         installPlatformKeys(KeystoreKeys(this))
+        syncCoreLanguage(this)
     }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncCoreLanguage(this)
+    }
+}
+
+/** 検証用の起動の引数（見本の画面の名前）。 */
+internal const val PREVIEW_EXTRA = "nohack_preview"
+
+/**
+ * コア（Rust）が返す文言（失敗の理由・本人確認の理由など）を、アプリの表示言語にそろえる。
+ * アプリごとの言語（端末の設定 → アプリ → 言語）を選んでいれば、その言語になる。
+ */
+fun syncCoreLanguage(context: Context) {
+    runCatching { setLanguage(context.resources.configuration.locales[0].toLanguageTag()) }
 }
 
 class MainActivity : FragmentActivity() {
@@ -26,6 +47,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        syncCoreLanguage(this)
         // いつも暗い表示。上下のバーも暗い地に明るいアイコンにそろえる。
         enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT), SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         // 画面の写しや、アプリ切り替えの一覧に中身を出さない（確認用のビルドでは、画面を撮れるようにしておく）。
@@ -44,7 +66,22 @@ class MainActivity : FragmentActivity() {
             if (intent?.getBooleanExtra("nohack_shared_direct", false) == true) shared.directOnly = true
             if (intent?.getBooleanExtra("nohack_shared_begin", false) == true) shared.begin()
             // 検証用: 相手がいないと出せない画面を、見本のデータで出す。
-            intent?.getStringExtra("nohack_preview")?.let { showPreview(it, model, approval, shared) }
+            intent?.getStringExtra(PREVIEW_EXTRA)?.let { name ->
+                when {
+                    // 自動入力・パスキーの小さな画面は、見本の一覧の上に出す。
+                    name.startsWith("autofill") -> {
+                        showPreview(this, "list", model, approval, shared)
+                        approval.sheet = false
+                        startActivity(Intent(this, AutofillActivity::class.java).putExtra(PREVIEW_EXTRA, name))
+                    }
+                    name.startsWith("passkey") -> {
+                        showPreview(this, "list", model, approval, shared)
+                        approval.sheet = false
+                        startActivity(Intent(this, PasskeyActivity::class.java).putExtra(PREVIEW_EXTRA, name))
+                    }
+                    else -> showPreview(this, name, model, approval, shared)
+                }
+            }
         }
     }
 

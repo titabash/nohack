@@ -42,3 +42,10 @@ enum VaultLocation {
         return itemHost == service || service.hasSuffix("." + itemHost) || itemHost.hasSuffix("." + service)
     }
 }
+
+/// 画面の言語。アプリと拡張で同じ決め方にする。
+enum AppLanguage {
+    /// いま画面に使っている言語（"ja" / "en"）。OS が、利用者の言語の順と、アプリが持つ言語（日本語・英語）から選んだもの。
+    /// コア（Rust）の知らせ（失敗の文など）も、これに合わせる。
+    static var tag: String { Bundle.main.preferredLocalizations.first ?? Locale.preferredLanguages.first ?? "en" }
+}

@@ -27,7 +27,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use browser_protocol::{
+use browser_protocol::{tidy_purpose, 
     web_origin, AgentBrowser, Envelope, ErrorCode, MatchedItem, Request, Response, AGENT_CALLER_PREFIX,
 };
 use serde::Serialize;
@@ -98,6 +98,8 @@ impl Step {
 pub struct Record {
     /// エージェントが名乗った名前。確かめようはない。
     pub agent: String,
+    /// エージェントが申告した作業の説明（整えたもの）。
+    pub purpose: String,
     /// "extension" | "cdp"
     pub via: &'static str,
     pub origin: Option<String>,
@@ -115,14 +117,15 @@ pub trait Host: Send + Sync {
     /// 一覧（パスワードは含まない）。開けなければ None。
     fn items(&self) -> Option<Vec<Item>>;
     /// このエージェントが、このサイトにこの項目でログインしてよいか、利用者に聞く。答えが出るまで待つ。
-    fn approve(&self, agent: &str, origin: &str, item: &Item) -> bool;
+    /// `purpose` は、エージェントが申告した作業の説明（整えたもの。空のこともある）。
+    fn approve(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> bool;
     /// 許可のあとに、パスワードを取り出す。項目が変わっていたら None。
     fn password(&self, item: &Item) -> Option<String>;
     /// 許可のあとに、いまの確認コードを作る。設定がなければ None。
     fn code(&self, item: &Item) -> Option<String>;
     /// パスキーの作成・ログイン（`request` は PasskeyCreate / PasskeyGet。オリジンは窓口がブラウザの報告から入れた）。
     /// 利用者の許可を取り、署名までここで行う。
-    fn passkey(&self, agent: &str, request: &Request) -> Response;
+    fn passkey(&self, agent: &str, purpose: &str, request: &Request) -> Response;
     fn record(&self, record: &Record);
 }
 
@@ -407,12 +410,12 @@ impl Gateway {
                 self.channel.deliver(*job, JobResult { origin: origin.clone(), tab: *tab, outcome: outcome.clone() });
                 Response::AgentIdle
             }
-            Request::AgentFill { via, item, submit } => match agent {
-                Some(agent) => self.fill(host.as_ref(), agent, via, item.as_deref(), *submit),
+            Request::AgentFill { via, item, submit, purpose } => match agent {
+                Some(agent) => self.fill(host.as_ref(), agent, &tidy_purpose(purpose), via, item.as_deref(), *submit),
                 None => Response::error(ErrorCode::NotAllowed),
             },
-            Request::AgentPasskey { via } => match agent {
-                Some(agent) => self.passkey(host, agent, via),
+            Request::AgentPasskey { via, purpose } => match agent {
+                Some(agent) => self.passkey(host, agent, &tidy_purpose(purpose), via),
                 None => Response::error(ErrorCode::NotAllowed),
             },
             Request::AgentWait | Request::AgentResult { .. } => Response::error(ErrorCode::NotAllowed),
@@ -420,10 +423,10 @@ impl Gateway {
         })
     }
 
-    fn fill(&self, host: &dyn Host, agent: &str, via: &AgentBrowser, wanted: Option<&str>, submit: bool) -> Response {
+    fn fill(&self, host: &dyn Host, agent: &str, purpose: &str, via: &AgentBrowser, wanted: Option<&str>, submit: bool) -> Response {
         let mut record =
-            Record { agent: agent.to_owned(), via: via_name(via), origin: None, title: None, username: None, step: None, outcome: String::new() };
-        let response = match self.fill_inner(host, agent, via, wanted, submit, &mut record) {
+            Record { agent: agent.to_owned(), purpose: purpose.to_owned(), via: via_name(via), origin: None, title: None, username: None, step: None, outcome: String::new() };
+        let response = match self.fill_inner(host, agent, purpose, via, wanted, submit, &mut record) {
             Ok(response) => response,
             Err(code) => Response::error(code),
         };
@@ -464,10 +467,12 @@ impl Gateway {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_inner(
         &self,
         host: &dyn Host,
         agent: &str,
+        purpose: &str,
         via: &AgentBrowser,
         wanted: Option<&str>,
         submit: bool,
@@ -507,7 +512,7 @@ impl Gateway {
             (None, 0) => return Err(ErrorCode::NotFound),
             (None, 1) => matching.remove(0),
             (None, _) => {
-                let items = matching.into_iter().map(|i| MatchedItem { id: i.id, title: i.title, username: i.username }).collect();
+                let items = matching.into_iter().map(|i| MatchedItem { id: i.id, title: i.title, username: i.username, brand: None, icon: String::new() }).collect();
                 return Ok(Response::AgentChoose { origin, items });
             }
         };
@@ -518,7 +523,7 @@ impl Gateway {
             return Err(ErrorCode::NoCode);
         }
         if granted.is_none() {
-            if !host.approve(agent, &origin, &item) {
+            if !host.approve(agent, purpose, &origin, &item) {
                 return Err(ErrorCode::Denied);
             }
             let grant = Grant { agent: agent.to_owned(), via, origin: origin.clone(), item: item.id.clone(), until: Instant::now() + GRANT, used: Vec::new() };
@@ -554,9 +559,9 @@ impl Gateway {
     }
 
     /// エージェントのページで、パスキーの依頼を受け付け始める。
-    fn passkey(&self, host: &Arc<dyn Host>, agent: &str, via: &AgentBrowser) -> Response {
+    fn passkey(&self, host: &Arc<dyn Host>, agent: &str, purpose: &str, via: &AgentBrowser) -> Response {
         let mut record =
-            Record { agent: agent.to_owned(), via: via_name(via), origin: None, title: None, username: None, step: Some("passkey"), outcome: String::new() };
+            Record { agent: agent.to_owned(), purpose: purpose.to_owned(), via: via_name(via), origin: None, title: None, username: None, step: Some("passkey"), outcome: String::new() };
         // 拡張のあるブラウザでは、拡張がいつでもページの依頼を中継している。
         let extension = matches!(via, AgentBrowser::Extension) && self.channel.await_connection(CONNECT)
             || matches!(via, AgentBrowser::Auto) && self.channel.connected();
@@ -573,9 +578,9 @@ impl Gateway {
                 Err(if host.state() == VaultState::Locked { ErrorCode::Locked } else { ErrorCode::NoVault })
             }
             Some((endpoint, target)) => {
-                let (watcher, name) = (Arc::clone(host), agent.to_owned());
+                let (watcher, name, why) = (Arc::clone(host), agent.to_owned(), purpose.to_owned());
                 let handler = move |request: Request| {
-                    let response = watcher.passkey(&name, &request);
+                    let response = watcher.passkey(&name, &why, &request);
                     let origin = match &request {
                         Request::PasskeyCreate { origin, .. } | Request::PasskeyGet { origin, .. } => Some(origin.clone()),
                         _ => None,
@@ -586,7 +591,7 @@ impl Gateway {
                         Response::Error { code } => format!("passkey_{}", code_name(*code)),
                         _ => String::new(),
                     };
-                    watcher.record(&Record { agent: name.clone(), via: "cdp", origin, title: None, username: None, step: Some("passkey"), outcome });
+                    watcher.record(&Record { agent: name.clone(), purpose: why.clone(), via: "cdp", origin, title: None, username: None, step: Some("passkey"), outcome });
                     response
                 };
                 match cdp::watch(endpoint, target, &self.watches, MAX_WATCHES, WATCH, Box::new(handler)) {
@@ -654,7 +659,7 @@ mod tests {
                 item("3", "Bank2", "https://bank.example/other"),
             ])
         }
-        fn approve(&self, agent: &str, origin: &str, item: &Item) -> bool {
+        fn approve(&self, agent: &str, _purpose: &str, origin: &str, item: &Item) -> bool {
             self.asked.lock().unwrap().push(format!("{agent} {origin} {}", item.title));
             self.allow
         }
@@ -664,7 +669,7 @@ mod tests {
         fn code(&self, item: &Item) -> Option<String> {
             item.has_totp.then(|| "123456".to_owned())
         }
-        fn passkey(&self, _agent: &str, _request: &Request) -> Response {
+        fn passkey(&self, _agent: &str, _purpose: &str, _request: &Request) -> Response {
             Response::error(ErrorCode::Denied)
         }
         fn record(&self, record: &Record) {
@@ -677,7 +682,7 @@ mod tests {
     }
 
     fn fill_from(agent: &str, item: Option<&str>) -> Envelope {
-        envelope(agent, Request::AgentFill { via: AgentBrowser::Extension, item: item.map(str::to_owned), submit: true })
+        envelope(agent, Request::AgentFill { via: AgentBrowser::Extension, item: item.map(str::to_owned), submit: true, purpose: String::new() })
     }
 
     fn fill_request(item: Option<&str>) -> Envelope {
@@ -1001,9 +1006,9 @@ mod tests {
         let forged = Request::AgentResult { job: 1, origin: Some("https://bank.example".into()), tab: Some(1), outcome: None };
         assert_eq!(gateway.handle(&host, &envelope("agent:test", forged)), not_allowed);
         // 拡張は、エージェントの依頼を出せない。
-        let fill = Request::AgentFill { via: AgentBrowser::Extension, item: None, submit: true };
+        let fill = Request::AgentFill { via: AgentBrowser::Extension, item: None, submit: true, purpose: String::new() };
         assert_eq!(gateway.handle(&host, &envelope(EXTENSION, fill)), not_allowed);
-        assert_eq!(gateway.handle(&host, &envelope(EXTENSION, Request::AgentPasskey { via: AgentBrowser::Extension })), not_allowed);
+        assert_eq!(gateway.handle(&host, &envelope(EXTENSION, Request::AgentPasskey { via: AgentBrowser::Extension, purpose: String::new() })), not_allowed);
         // 関係のない要求には触れない。
         assert_eq!(gateway.handle(&host, &envelope(EXTENSION, Request::Status)), None);
     }
@@ -1013,12 +1018,12 @@ mod tests {
         let gateway = Gateway::new(vec![EXTENSION.into()]);
         let (_, host) = fake(true);
         assert_eq!(gateway.handle(&host, &fill_request(None)), Some(Response::error(ErrorCode::NoBrowser)));
-        let passkey = envelope("agent:test", Request::AgentPasskey { via: AgentBrowser::Extension });
+        let passkey = envelope("agent:test", Request::AgentPasskey { via: AgentBrowser::Extension, purpose: String::new() });
         assert_eq!(gateway.handle(&host, &passkey), Some(Response::error(ErrorCode::NoBrowser)));
         let locked: Arc<dyn Host> = Arc::new(FakeHost { state: VaultState::Locked, allow: true, asked: Mutex::default(), records: Mutex::default() });
         assert_eq!(gateway.handle(&locked, &fill_request(None)), Some(Response::error(ErrorCode::Locked)));
         // この端末の外のデバッグ接続では、パスキーも受け付けない。
         let far = AgentBrowser::Cdp { endpoint: Some("http://192.168.1.5:9222".into()), target: None };
-        assert_eq!(gateway.handle(&host, &envelope("agent:test", Request::AgentPasskey { via: far })), Some(Response::error(ErrorCode::BadRequest)));
+        assert_eq!(gateway.handle(&host, &envelope("agent:test", Request::AgentPasskey { via: far, purpose: String::new() })), Some(Response::error(ErrorCode::BadRequest)));
     }
 }

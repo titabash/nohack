@@ -10,3 +10,7 @@ apps/android/local.properties
 apps/android/app/src/main/jniLibs/
 apps/android/Generated/
 apps/android/app/src/main/assets/passkey_privileged_apps.json
+apps/desktop/src-tauri/binaries/
+apps/desktop/src-tauri/embedded.provisionprofile
+apps/desktop/src-tauri/entitlements.release.plist
+apps/android/version.properties

@@ -1,5 +1,9 @@
 package com.moontechnica.nohack
 
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.Typography
+import androidx.compose.ui.text.intl.LocaleList
+import uniffi.mobile_core.siteName
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.compose.animation.AnimatedVisibility
@@ -63,9 +67,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -133,13 +139,13 @@ val DarkPalette: Palette get() = Vault
 
 /** 文字の大きさ。 */
 object Type {
-    val title = TextStyle(fontSize = 24.sp, fontWeight = FontWeight.Bold, lineHeight = 33.sp)
-    val heading = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold, lineHeight = 24.sp)
-    val body = TextStyle(fontSize = 16.sp, lineHeight = 23.sp)
-    val sub = TextStyle(fontSize = 15.sp, lineHeight = 22.sp)
-    val foot = TextStyle(fontSize = 13.sp, lineHeight = 19.sp)
+    val title: TextStyle get() = TextStyle(fontSize = 24.sp, fontWeight = FontWeight.Bold, lineHeight = 33.sp, localeList = textLocales)
+    val heading: TextStyle get() = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold, lineHeight = 24.sp, localeList = textLocales)
+    val body: TextStyle get() = TextStyle(fontSize = 16.sp, lineHeight = 23.sp, localeList = textLocales)
+    val sub: TextStyle get() = TextStyle(fontSize = 15.sp, lineHeight = 22.sp, localeList = textLocales)
+    val foot: TextStyle get() = TextStyle(fontSize = 13.sp, lineHeight = 19.sp, localeList = textLocales)
     /** 区切りの見出し・行のラベル。 */
-    val label = TextStyle(fontSize = 12.sp, lineHeight = 17.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.08.em)
+    val label: TextStyle get() = TextStyle(fontSize = 12.sp, lineHeight = 17.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.08.em, localeList = textLocales)
 }
 
 @Composable
@@ -151,8 +157,42 @@ fun NoHackTheme(content: @Composable () -> Unit) {
         outlineVariant = p.line, error = p.danger, surfaceContainer = p.fill, surfaceContainerHigh = p.fill,
         surfaceContainerHighest = p.surface3, surfaceContainerLow = p.surface, surfaceTint = Color.Transparent,
     )
+    // 文字の言語は、アプリの表示言語に合わせる（日本語なら、漢字を日本語の字形で描く。既定では中国語の字形になることがある）。
+    textLocales = textLocalesFor(LocalConfiguration.current.locales[0])
+    val base = Typography()
+    val typography = Typography(
+        displayLarge = base.displayLarge.ja(), displayMedium = base.displayMedium.ja(), displaySmall = base.displaySmall.ja(),
+        headlineLarge = base.headlineLarge.ja(), headlineMedium = base.headlineMedium.ja(), headlineSmall = base.headlineSmall.ja(),
+        titleLarge = base.titleLarge.ja(), titleMedium = base.titleMedium.ja(), titleSmall = base.titleSmall.ja(),
+        bodyLarge = base.bodyLarge.ja(), bodyMedium = base.bodyMedium.ja(), bodySmall = base.bodySmall.ja(),
+        labelLarge = base.labelLarge.ja(), labelMedium = base.labelMedium.ja(), labelSmall = base.labelSmall.ja(),
+    )
     CompositionLocalProvider(LocalPalette provides p) {
-        MaterialTheme(colorScheme = scheme, content = content)
+        MaterialTheme(colorScheme = scheme, typography = typography) {
+            CompositionLocalProvider(LocalTextStyle provides LocalTextStyle.current.ja(), content = content)
+        }
+    }
+}
+
+/**
+ * 文字を描くときの言語。日本語の表示なら ja-JP（漢字を日本語の字形で描く）、ほかは既定（null）。
+ * NoHackTheme が、アプリの表示言語から決める（言語を切り替えると、画面は作り直される）。
+ */
+var textLocales: LocaleList? = null
+    private set
+
+private fun textLocalesFor(locale: java.util.Locale): LocaleList? = if (locale.language == "ja") LocaleList("ja-JP") else null
+
+private fun TextStyle.ja(): TextStyle = copy(localeList = textLocales)
+
+/** 閉じるボタン（×）。見た目は小さな丸、押せる範囲は 44dp。 */
+@Composable
+fun CloseButton(onClick: () -> Unit) {
+    val p = LocalPalette.current
+    Box(Modifier.size(44.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(30.dp).clip(CircleShape).background(p.surface3), contentAlignment = Alignment.Center) {
+            Icon(Icons.Filled.Close, stringResource(R.string.close), tint = p.muted, modifier = Modifier.size(16.dp))
+        }
     }
 }
 
@@ -369,7 +409,7 @@ fun Toast(text: String, isError: Boolean, onClose: (() -> Unit)? = null) {
         if (onClose != null) {
             // 見た目は小さく、押せる範囲は広く。
             Box(Modifier.size(40.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClose), contentAlignment = Alignment.Center) {
-                Icon(Icons.Filled.Close, "閉じる", tint = p.muted, modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.Close, stringResource(R.string.close), tint = p.muted, modifier = Modifier.size(18.dp))
             }
         }
     }
@@ -395,17 +435,18 @@ fun CardBox(
 
 /** カードの中の 1 行。「ラベル（細い字・54 幅）｜小さなアイコンの箱｜値」。 */
 @Composable
-fun FactRow(label: String, icon: @Composable () -> Unit, labelWidth: Dp = 54.dp, value: @Composable ColumnScope.() -> Unit) {
+fun FactRow(label: String, icon: @Composable () -> Unit, value: @Composable ColumnScope.() -> Unit) {
     val p = LocalPalette.current
+    // 見出し語は値の上に小さく置く。値（長いドメインなど）に横幅をすべて使わせるため。
     Row(
-        Modifier.fillMaxWidth().semantics(mergeDescendants = true) { }.padding(horizontal = 16.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+        Modifier.fillMaxWidth().semantics(mergeDescendants = true) { }.padding(horizontal = 16.dp, vertical = 13.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top,
     ) {
-        // 文字を大きくしている端末では、ラベルの幅も同じだけ広げる（「サイト」が折り返さないように）。
-        val scale = LocalDensity.current.fontScale.coerceIn(1f, 2f)
-        Text(label, Modifier.width(labelWidth * scale), color = p.faint, fontSize = 12.5.sp, lineHeight = 17.sp, fontWeight = FontWeight.SemiBold)
-        icon()
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp), content = value)
+        Box(Modifier.padding(top = 2.dp)) { icon() }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(label, color = p.faint, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold)
+            value()
+        }
     }
 }
 
@@ -424,24 +465,27 @@ fun CardLine() {
 }
 
 /**
- * サイトの場所。等幅の字で、`https://` などは薄く、ホスト名を明るく出す。
+ * サイトの場所。等幅の字で、`https://`・サブドメイン・パスは薄く、登録ドメイン（`example.co.jp`）だけを明るく出す。
  * 偽のサイトを見分けられるように、途中で切らない。
  */
 @Composable
-fun DomainText(origin: String, modifier: Modifier = Modifier, fontSize: Float = 15f) {
+fun DomainText(origin: String, modifier: Modifier = Modifier, fontSize: Float = 14f) {
     val p = LocalPalette.current
     val text = origin.trim()
+    val site = remember(text) { siteName(text) }
     val split = text.indexOf("://").let { if (it >= 0) it + 3 else 0 }
     val annotated = buildAnnotatedString {
         withStyle(SpanStyle(color = p.faint)) { append(text.substring(0, split)) }
         val rest = text.substring(split)
-        val slash = rest.indexOf('/')
-        if (slash < 0) {
-            append(rest)
-        } else {
-            append(rest.substring(0, slash))
-            withStyle(SpanStyle(color = p.muted)) { append(rest.substring(slash)) }
-        }
+        val end = rest.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) rest.length else it }
+        val host = rest.substring(0, end)
+        // ホスト名の末尾が登録ドメインなら、その前（サブドメイン）を薄くする。
+        val at = if (site.isNotEmpty() && host.lowercase().endsWith(site)) host.length - site.length else 0
+        withStyle(SpanStyle(color = p.muted)) { append(host.substring(0, at)) }
+        // 登録ドメインは途中で折らない（`.co` と `.jp` が別の行に分かれないように）。前で折るのは許す。
+        if (at > 0) append("\u200B")
+        append(host.substring(at).replace("-", "\u2011").replace(".", "\u2060.\u2060"))
+        withStyle(SpanStyle(color = p.faint)) { append(rest.substring(end)) }
     }
     Text(annotated, modifier, color = p.text, fontSize = fontSize.sp, lineHeight = (fontSize + 6).sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
 }
@@ -542,15 +586,16 @@ fun SearchField(query: String, onChange: (String) -> Unit, modifier: Modifier = 
     ) {
         Icon(Icons.Outlined.Search, null, tint = p.faint, modifier = Modifier.size(19.dp))
         Box(Modifier.weight(1f).padding(start = 9.dp, end = 6.dp)) {
-            if (query.isEmpty()) Text("検索", color = p.faint, style = Type.body)
+            if (query.isEmpty()) Text(stringResource(R.string.search), color = p.faint, style = Type.body)
+            val searchLabel = stringResource(R.string.search)
             BasicTextField(
-                query, onChange, Modifier.fillMaxWidth().semantics { contentDescription = "検索" }, singleLine = true,
+                query, onChange, Modifier.fillMaxWidth().semantics { contentDescription = searchLabel }, singleLine = true,
                 textStyle = Type.body.copy(color = p.text), cursorBrush = SolidColor(p.accent),
             )
         }
         if (query.isNotEmpty()) {
             Box(Modifier.size(40.dp).clip(CircleShape).clickable(role = Role.Button) { onChange("") }, contentAlignment = Alignment.Center) {
-                Icon(Icons.Filled.Close, "検索を消す", tint = p.muted, modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.Close, stringResource(R.string.clear_search), tint = p.muted, modifier = Modifier.size(18.dp))
             }
         }
     }
@@ -622,7 +667,7 @@ fun SheetHeader(title: String, subtitle: String?, onClose: () -> Unit) {
         }
         Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClose), contentAlignment = Alignment.Center) {
             Box(Modifier.size(32.dp).clip(CircleShape).background(p.fill).border(1.dp, p.line, CircleShape), contentAlignment = Alignment.Center) {
-                Icon(Icons.Filled.Close, "閉じる", tint = p.muted, modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.Close, stringResource(R.string.close), tint = p.muted, modifier = Modifier.size(18.dp))
             }
         }
     }

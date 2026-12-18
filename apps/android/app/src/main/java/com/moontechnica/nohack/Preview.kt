@@ -1,44 +1,55 @@
 package com.moontechnica.nohack
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import androidx.core.graphics.createBitmap
 import uniffi.mobile_core.DecryptRequest
 import uniffi.mobile_core.Item
 import uniffi.mobile_core.PendingApproval
 import uniffi.mobile_core.RecoveryInfo
+import uniffi.mobile_core.brandIcon
 
 /**
  * 検証用: 相手（パソコン）がいないと出せない画面を、見本のデータで出す。
  * 確認用のビルドで、起動の引数 `nohack_preview` を渡したときだけ呼ばれる。実際のデータには触れない。
  */
-internal fun showPreview(name: String, model: AppModel, approval: ApprovalModel, shared: SharedModel) {
+internal fun showPreview(context: Context, name: String, model: AppModel, approval: ApprovalModel, shared: SharedModel) {
     if (!BuildConfig.DEBUG) return
     // 見本を出している間は、本人確認を自動で始めない。
     model.preview(model.screen)
     val soon = (System.currentTimeMillis() + 120_000).toULong()
-    fun ask(id: String, kind: String, op: String, summary: String, origin: String) = PendingApproval(id, kind, op, summary, origin, soon)
-    val fill = ask("p1", "use", "fill", "https://github.com に GitHub（octo-dev）を入力", "https://github.com")
+    fun ask(id: String, kind: String, op: String, summary: Int, origin: String, agent: String = "", purpose: String = "") =
+        PendingApproval(id, kind, op, context.getString(summary), origin, agent, purpose, soon)
+    val fill = ask("p1", "use", "fill", R.string.preview_fill_summary, "https://github.com")
     val agent = ask(
-        "p2", "use", "agent_fill",
-        "AI エージェント（claude-code）の依頼: https://github.com に GitHub（octo-dev）でログイン（ユーザー名・パスワード・確認コードを入力）",
-        "https://github.com",
+        "p2", "use", "agent_fill", R.string.preview_agent_summary, "https://github.com",
+        agent = "claude-code", purpose = context.getString(R.string.preview_purpose),
     )
-    val admin = ask("p3", "admin", "device.enroll", "新しい端末「Pixel 9」を承認する端末として登録", "")
+    val admin = ask("p3", "admin", "device.enroll", R.string.preview_admin_summary, "")
     val long = ask(
-        "p4", "use", "passkey_get",
-        "https://accounts.very-long-subdomain.example-company.co.jp に Example Company 社内ポータル（taro.yamada+engineering@example-company.co.jp）をパスキーでのログイン",
-        "https://accounts.very-long-subdomain.example-company.co.jp",
+        "p4", "use", "passkey_get", R.string.preview_long_summary, "https://accounts.very-long-subdomain.example-company.co.jp",
+        agent = "claude-code", purpose = context.getString(R.string.preview_purpose_long),
     )
-    fun want(id: String, kind: String, title: String, user: String, agentName: String, origin: String, left: Int) =
-        DecryptRequest(id, "item-$id", title, user, origin, kind, agentName, origin, left.toULong())
+    fun want(id: String, kind: String, title: String, user: String, agentName: String, origin: String, left: Int, purpose: String = "") =
+        DecryptRequest(id, "item-$id", title, user, origin, kind, agentName, origin, purpose, left.toULong())
+    val purpose = context.getString(R.string.preview_purpose)
+
+    // 見本の項目。ロゴは本物と同じくコアで URL から引く。
+    fun item(id: String, title: String, user: String, url: String, totp: Boolean = false, passkey: Boolean = false, icon: ByteArray = ByteArray(0)) =
+        Item(id, title, user, url, totp, passkey, brandIcon(url), icon)
 
     when (name) {
         "list-empty" -> model.preview(Screen.List, emptyList())
+        "list" -> model.preview(Screen.List, previewItems(context))
         "list-long" -> model.preview(
             Screen.List,
             listOf(
-                Item("s1", "GitHub", "octo-dev", "https://github.com", true, true),
-                Item("s2", "Example Company 社内ポータル（本番環境・東京リージョン）", "taro.yamada+engineering@example-company.co.jp", "https://accounts.example-company.co.jp", true, false),
-                Item("s3", "銀行", "", "", false, false),
-                Item("s4", "example.com", "octo-dev@example.com", "https://example.com", false, true),
+                item("s1", "GitHub", "octo-dev", "https://github.com", totp = true, passkey = true),
+                item("s2", context.getString(R.string.preview_item_portal_long), "taro.yamada+engineering@example-company.co.jp", "https://accounts.example-company.co.jp", totp = true),
+                item("s3", context.getString(R.string.preview_item_bank), "", ""),
+                item("s4", "example.com", "octo-dev@example.com", "https://example.com", passkey = true),
             ),
         )
         "setup" -> model.preview(Screen.Setup)
@@ -66,7 +77,7 @@ internal fun showPreview(name: String, model: AppModel, approval: ApprovalModel,
             shared.preview(SharedStage.Off)
         }
         "approve-error" -> {
-            approval.preview(PairState.Unpaired, note = "このペアリングは期限切れです。もう一度やり直してください。")
+            approval.preview(PairState.Unpaired, note = context.getString(R.string.pair_expired))
             shared.preview(SharedStage.Off)
         }
         "approve-all" -> {
@@ -97,22 +108,55 @@ internal fun showPreview(name: String, model: AppModel, approval: ApprovalModel,
         }
         "shared-request" -> {
             approval.preview(PairState.Paired)
-            shared.preview(SharedStage.Ready, listOf(want("d1", "agent_fill", "GitHub", "octo-dev", "claude-code", "https://github.com", 48)), open = true, count = 12)
+            shared.preview(SharedStage.Ready, listOf(want("d1", "agent_fill", "GitHub", "octo-dev", "claude-code", "https://github.com", 48, purpose)), open = true, count = 12)
         }
         "shared-request-locked" -> {
             approval.preview(PairState.Paired)
-            shared.preview(SharedStage.Ready, listOf(want("d2", "agent_fill", "", "", "claude-code", "https://github.com", 31)))
+            shared.preview(SharedStage.Ready, listOf(want("d2", "agent_fill", "", "", "claude-code", "https://github.com", 31, purpose)))
         }
         "shared-requests" -> {
             approval.preview(PairState.Paired)
             shared.preview(
                 SharedStage.Ready,
                 listOf(
-                    want("d3", "passkey_get", "Example Company 社内ポータル（本番環境）", "taro.yamada+engineering@example-company.co.jp", "claude-code", "https://accounts.very-long-subdomain.example-company.co.jp/login", 55),
+                    want("d3", "passkey_get", context.getString(R.string.preview_item_portal_prod), "taro.yamada+engineering@example-company.co.jp", "claude-code", "https://accounts.very-long-subdomain.example-company.co.jp/login", 55, context.getString(R.string.preview_purpose_long)),
                     want("d4", "", "GitHub", "octo-dev", "", "", 12),
                 ),
                 open = true, count = 12,
             )
         }
     }
+}
+
+/** 見本の項目（一覧と、自動入力の小さな画面で使う）。 */
+internal fun previewItems(context: Context): List<Item> {
+    fun item(id: String, title: String, user: String, url: String, totp: Boolean = false, passkey: Boolean = false, icon: ByteArray = ByteArray(0)) =
+        Item(id, title, user, url, totp, passkey, brandIcon(url), icon)
+    return listOf(
+        item("s1", "GitHub", "octo-dev", "https://github.com", totp = true, passkey = true),
+        item("s2", "Google", "octo.dev@gmail.com", "https://accounts.google.com", totp = true),
+        item("s3", "Notion", "octo@example.com", "https://www.notion.so/login"),
+        item("s4", "Spotify", "octo-dev", "https://accounts.spotify.com", passkey = true),
+        item("s5", "X", "@octo_dev", "https://x.com"),
+        item("s6", context.getString(R.string.preview_item_library), "A-1029384", "https://library.example.jp", icon = sampleIcon()),
+        item("s7", context.getString(R.string.preview_item_portal), "taro.yamada@example-company.co.jp", "https://portal.example-company.co.jp"),
+        item("s8", context.getString(R.string.preview_item_bank), "", ""),
+    )
+}
+
+/** 見本用: サイトから取ったアイコンの代わり（64×64 の PNG）。手元で描いたものなので、そのまま出してよい。 */
+private fun sampleIcon(): ByteArray {
+    val bitmap = createBitmap(64, 64)
+    val canvas = Canvas(bitmap)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    paint.color = 0xFFF2A33A.toInt()
+    canvas.drawRoundRect(0f, 0f, 64f, 64f, 14f, 14f, paint)
+    paint.color = 0xFFFFFFFF.toInt()
+    canvas.drawRect(14f, 18f, 30f, 48f, paint)
+    canvas.drawRect(34f, 18f, 50f, 48f, paint)
+    paint.color = 0xFFF2A33A.toInt()
+    canvas.drawRect(31f, 16f, 33f, 50f, paint)
+    val out = java.io.ByteArrayOutputStream()
+    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+    return out.toByteArray()
 }

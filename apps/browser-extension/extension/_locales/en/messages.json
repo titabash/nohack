@@ -1,0 +1,134 @@
+{
+  "ext_name": {
+    "message": "NoHack (dev)",
+    "description": "Extension name (Chrome Web Store / toolbar)."
+  },
+  "ext_description": {
+    "message": "Fills sign-in details from the NoHack desktop app into the open page. Dev build, not audited.",
+    "description": "Extension description."
+  },
+  "action_title": {
+    "message": "NoHack",
+    "description": "Toolbar button tooltip."
+  },
+  "retry": {
+    "message": "Try again",
+    "description": "Button shown under an error state."
+  },
+  "list_label": {
+    "message": "Items for this site",
+    "description": "Heading above the list of items."
+  },
+  "keys_select": {
+    "message": "to select",
+    "description": "Follows the ↑ ↓ key hints."
+  },
+  "keys_fill": {
+    "message": "to fill",
+    "description": "Follows the ↵ key hint."
+  },
+  "footer": {
+    "message": "Dev build · not audited",
+    "description": "Footer note."
+  },
+  "no_username": {
+    "message": "No username",
+    "description": "Shown when an item has no username."
+  },
+  "fill": {
+    "message": "Fill",
+    "description": "Shown on the selected row."
+  },
+  "fill_item_label": {
+    "message": "Fill $TITLE$ ($USERNAME$)",
+    "description": "Accessible label of an item row.",
+    "placeholders": {
+      "title": {
+        "content": "$1",
+        "example": "GitHub"
+      },
+      "username": {
+        "content": "$2",
+        "example": "octo-dev"
+      }
+    }
+  },
+  "state_unavailable_title": {
+    "message": "The NoHack app isn't running"
+  },
+  "state_unavailable_body": {
+    "message": "Open NoHack on your computer, then try again."
+  },
+  "state_not_allowed_title": {
+    "message": "This extension isn't allowed"
+  },
+  "state_not_allowed_body": {
+    "message": "Only extensions registered in the NoHack app can be used."
+  },
+  "state_locked_title": {
+    "message": "NoHack is locked"
+  },
+  "state_locked_body": {
+    "message": "Unlock it in the NoHack app."
+  },
+  "state_no_vault_title": {
+    "message": "Not set up yet"
+  },
+  "state_no_vault_body": {
+    "message": "Finish setting up in the NoHack app."
+  },
+  "state_unsupported_page_title": {
+    "message": "Not available on this page"
+  },
+  "state_unsupported_page_body": {
+    "message": "NoHack can only fill https pages."
+  },
+  "state_not_found_title": {
+    "message": "Item not found"
+  },
+  "state_not_found_body": {
+    "message": "It was deleted, or it isn't for this site."
+  },
+  "state_bad_request_title": {
+    "message": "Something went wrong"
+  },
+  "state_bad_request_body": {
+    "message": "Please try again."
+  },
+  "state_denied_title": {
+    "message": "Not filled"
+  },
+  "state_denied_body": {
+    "message": "It wasn't approved in NoHack."
+  },
+  "state_navigated_title": {
+    "message": "Fill canceled"
+  },
+  "state_navigated_body": {
+    "message": "The page changed before it could be filled."
+  },
+  "state_no_field_title": {
+    "message": "No fields to fill"
+  },
+  "state_no_field_body": {
+    "message": "Open the sign-in page, then try again."
+  },
+  "state_empty_title": {
+    "message": "No items for this site"
+  },
+  "state_empty_body": {
+    "message": "Only items saved for this exact address appear here. You can add one in the NoHack app."
+  },
+  "state_waiting_title": {
+    "message": "Approve in NoHack"
+  },
+  "state_waiting_body": {
+    "message": "Check NoHack on your computer or your registered phone."
+  },
+  "state_username_only_title": {
+    "message": "Username filled"
+  },
+  "state_username_only_body": {
+    "message": "On the next page, open NoHack again to fill the password."
+  }
+}

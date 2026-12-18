@@ -60,6 +60,8 @@ fn url_host_matches(url: &str, rp_id: &str) -> bool {
 pub enum VaultError {
     #[error("vault is locked")]
     Locked,
+    #[error("the site icon is not a small PNG")]
+    InvalidIcon,
     #[error("a vault already exists at this location")]
     AlreadyExists,
     #[error("no vault exists at this location")]
@@ -107,6 +109,8 @@ pub struct ItemSummary {
     pub has_totp: bool,
     /// パスキーを持つか。
     pub has_passkey: bool,
+    /// サイトのアイコン（64×64 の PNG）。取れていなければ空。
+    pub icon: Vec<u8>,
     pub updated_at: u64,
 }
 
@@ -119,6 +123,24 @@ struct MetaPart {
     has_totp: bool,
     #[serde(default)]
     has_passkey: bool,
+    /// サイトのアイコン（作り直した 64×64 の PNG）。題名などと一緒に暗号化する。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    icon: Vec<u8>,
+}
+
+/// 項目に付けられるアイコンの大きさの上限（64×64 の PNG なら十分に収まる）。
+pub const MAX_ICON_BYTES: usize = 32 * 1024;
+
+/// 2 つの URL が同じサイト（ホスト名）か。
+fn same_site(a: &str, b: &str) -> bool {
+    fn host(url: &str) -> String {
+        let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        host.split(':').next().unwrap_or("").trim_start_matches("www.").to_ascii_lowercase()
+    }
+    let (a, b) = (host(a), host(b));
+    !a.is_empty() && a == b
 }
 
 /// 項目の秘密の部分。Drop 時に消す。
@@ -463,7 +485,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
     pub fn add(&mut self, input: &ItemInput, rng: &mut (impl RngCore + CryptoRng)) -> Result<String, VaultError> {
         self.secret()?;
         let id = random_id(rng);
-        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty(), has_passkey: false };
+        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty(), has_passkey: false, icon: Vec::new() };
         let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone(), passkeys: Vec::new() };
         self.store.put_record(&self.keys().seal_row(&id, 1, 1, &meta, &secret, rng)?)?;
         Ok(id)
@@ -475,9 +497,31 @@ impl<P: HardwareKeyProvider> Vault<P> {
         let row = self.live_row(id)?;
         // 画面から編集しても、パスキーは消えない。
         let passkeys = self.keys().open_secret(&row, &Opener::Vault(self.secret()?))?.passkeys.clone();
-        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty(), has_passkey: !passkeys.is_empty() };
+        // アイコンは、サイトが変わらない限り持ち越す。
+        let old = self.keys().open_meta(&row, &Opener::Vault(self.secret()?))?;
+        let icon = if same_site(&old.url, &input.url) { old.icon.clone() } else { Vec::new() };
+        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty(), has_passkey: !passkeys.is_empty(), icon };
         let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone(), passkeys };
         self.store.put_record(&self.keys().seal_row(id, row.version + 1, row.key_epoch, &meta, &secret, rng)?)?;
+        Ok(())
+    }
+
+    /// 項目にサイトのアイコンを付ける（空なら外す）。site-icon で作り直した PNG だけを受け取る。
+    pub fn set_icon(&mut self, id: &str, png: &[u8], rng: &mut (impl RngCore + CryptoRng)) -> Result<(), VaultError> {
+        if !png.is_empty() && (png.len() > MAX_ICON_BYTES || !png.starts_with(b"\x89PNG\r\n\x1a\n")) {
+            return Err(VaultError::InvalidIcon);
+        }
+        let opener = Opener::Vault(self.secret()?);
+        let row = self.live_row(id)?;
+        let keys = self.keys();
+        let old = keys.open_meta(&row, &opener)?;
+        if old.icon == png {
+            return Ok(());
+        }
+        let secret = keys.open_secret(&row, &opener)?;
+        let meta = MetaPart { title: old.title.clone(), username: old.username.clone(), url: old.url.clone(), has_totp: old.has_totp, has_passkey: old.has_passkey, icon: png.to_vec() };
+        let sealed = keys.seal_row(id, row.version + 1, row.key_epoch, &meta, &secret, rng)?;
+        self.store.put_record(&sealed)?;
         Ok(())
     }
 
@@ -510,6 +554,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
                 url: meta.url.clone(),
                 has_totp: meta.has_totp,
                 has_passkey: meta.has_passkey,
+                icon: meta.icon.clone(),
                 updated_at: row.updated_at,
             });
         }
@@ -821,7 +866,7 @@ pub mod records {
         input: &ItemInput,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<RecordRow, VaultError> {
-        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty(), has_passkey: false };
+        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty(), has_passkey: false, icon: Vec::new() };
         let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone(), passkeys: Vec::new() };
         keys.keys().seal_row(id, version, key_epoch, &meta, &secret, rng)
     }
@@ -835,7 +880,8 @@ pub mod records {
             username: meta.username.clone(),
             url: meta.url.clone(),
             has_totp: meta.has_totp,
-                has_passkey: meta.has_passkey,
+            has_passkey: meta.has_passkey,
+            icon: meta.icon.clone(),
             updated_at: row.updated_at,
         })
     }
@@ -899,6 +945,36 @@ mod tests {
             notes: "note".into(),
             totp: String::new(),
         }
+    }
+
+    #[test]
+    fn site_icons_are_kept_until_the_site_changes() {
+        let Some(provider) = se() else { return };
+        let dir = TempDir::new("icons");
+        let (mut vault, _shares) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
+        let mut input = item("example", "pw");
+        input.url = "https://example.com/login".into();
+        let id = vault.add(&input, &mut OsRng).unwrap();
+        assert!(vault.list().unwrap()[0].icon.is_empty());
+
+        let png = b"\x89PNG\r\n\x1a\nfake-but-shaped-like-png".to_vec();
+        vault.set_icon(&id, &png, &mut OsRng).unwrap();
+        assert_eq!(vault.list().unwrap()[0].icon, png);
+        // PNG でないもの・大きすぎるものは受け取らない
+        assert!(matches!(vault.set_icon(&id, b"<svg/>", &mut OsRng), Err(VaultError::InvalidIcon)));
+        assert!(matches!(vault.set_icon(&id, &[0x89; MAX_ICON_BYTES + 1], &mut OsRng), Err(VaultError::InvalidIcon)));
+
+        // 同じサイトのまま編集しても残る。パスワードも変わらない。
+        input.title = "renamed".into();
+        input.url = "https://www.example.com/other".into();
+        vault.update(&id, &input, &mut OsRng).unwrap();
+        assert_eq!(vault.list().unwrap()[0].icon, png);
+        assert_eq!(vault.reveal(&id).unwrap().password, "pw");
+
+        // サイトを変えたら外れる
+        input.url = "https://another.example".into();
+        vault.update(&id, &input, &mut OsRng).unwrap();
+        assert!(vault.list().unwrap()[0].icon.is_empty());
     }
 
     #[test]
@@ -1120,7 +1196,7 @@ mod tests {
         let genuine = vault.export_backup().unwrap();
         // クラウドに書き込める攻撃者は公開鍵を知っているので、正しく暗号化された偽の項目を作れる。
         let keys = vault.keys();
-        let meta = MetaPart { title: "bank".into(), username: "victim".into(), url: "https://bank.example".into(), has_totp: false, has_passkey: false };
+        let meta = MetaPart { title: "bank".into(), username: "victim".into(), url: "https://bank.example".into(), has_totp: false, has_passkey: false, icon: Vec::new() };
         let secret = ItemSecret { password: "attacker-chosen".into(), notes: String::new(), totp: String::new(), passkeys: Vec::new() };
         let planted = keys.seal_row("planted", 1, 1, &meta, &secret, &mut OsRng).unwrap();
         let mut body = backup::parse(&genuine).unwrap();

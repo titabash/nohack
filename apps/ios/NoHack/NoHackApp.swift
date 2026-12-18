@@ -8,11 +8,17 @@ struct NoHackApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        // コアの知らせ（失敗の文など）を、画面と同じ言語にする。
+        setLanguage(tag: AppLanguage.tag)
         #if DEBUG
         if CommandLine.arguments.contains("-nohack-dumplog") { let dir = VaultLocation.dataDirectory(); let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []; let exists = (try? MobileVault(dataDir: dir.path).status().exists).map { String($0) } ?? "?"; print("AUTOFILLLOG-BEGIN\nvault dir=\(dir.lastPathComponent) exists=\(exists) files=\(files)\n" + AutofillLog.read() + "AUTOFILLLOG-END"); fflush(stdout) }
         // 検証用: 起動引数で、Mac のペアリングコードを渡す（シミュレーターにはカメラがない）。
         if CommandLine.arguments.contains("-nohack-p2p-direct") { setenv("NOHACK_P2P", "direct", 1) }
         if SelfTest.requested { DispatchQueue.global().async { SelfTest.run() } }
+        if CommandLine.arguments.contains("-nohack-pathcheck") {
+            let failures = SVGPathCheck.run()
+            print(failures.isEmpty ? "PATHCHECK OK" : "PATHCHECK FAILED \(failures)"); fflush(stdout)
+        }
         #endif
     }
 

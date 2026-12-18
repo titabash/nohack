@@ -40,6 +40,10 @@ pub struct PendingApproval {
     pub summary: String,
     /// 対象のオリジン。なければ空。
     pub origin: String,
+    /// AI エージェントの依頼なら、エージェントが名乗った名前。なければ空。
+    pub agent: String,
+    /// AI エージェントが申告した作業の説明（ハッシュに含まれる）。なければ空。
+    pub purpose: String,
     /// 期限（Unix 時刻、ミリ秒）。
     pub expires_at_ms: u64,
 }
@@ -67,24 +71,24 @@ fn failed(message: &str) -> MobileError {
 
 fn link_error(e: LinkError) -> MobileError {
     failed(match e {
-        LinkError::Unreachable => "パソコンに接続できません。パソコンで NoHack が起動しているか確かめてください。",
-        LinkError::Refused(Refusal::NotPaired) => "この端末は パソコンに登録されていません（失効された可能性があります）。",
-        LinkError::Refused(Refusal::BadSecret | Refusal::NoSession) => "この QR は使えません。パソコンで登録をやり直してください。",
-        LinkError::Refused(Refusal::BadRequest) | LinkError::Protocol => "パソコンからの応答を解釈できません。",
-        _ => "通信に失敗しました。",
+        LinkError::Unreachable => i18n::tr!("パソコンに接続できません。パソコンで NoHack が起動しているか確かめてください。", "Cannot reach your computer. Check that NoHack is running on it."),
+        LinkError::Refused(Refusal::NotPaired) => i18n::tr!("この端末は パソコンに登録されていません（失効された可能性があります）。", "This device is not registered with your computer (it may have been revoked)."),
+        LinkError::Refused(Refusal::BadSecret | Refusal::NoSession) => i18n::tr!("この QR は使えません。パソコンで登録をやり直してください。", "This QR code cannot be used. Start the registration again on your computer."),
+        LinkError::Refused(Refusal::BadRequest) | LinkError::Protocol => i18n::tr!("パソコンからの応答を解釈できません。", "Could not understand the reply from your computer."),
+        _ => i18n::tr!("通信に失敗しました。", "The connection failed."),
     })
 }
 
 fn hw_error(e: HardwareError) -> MobileError {
     match e {
         HardwareError::UserVerification => MobileError::Cancelled,
-        _ => failed(crate::KEY_STORE_FAILED),
+        _ => failed(crate::key_store_failed()),
     }
 }
 
 /// DER 形式の署名を、端末と Mac の取り決めの `r||s`（64 バイト）にする。
 fn raw_signature(der: &[u8]) -> Result<Vec<u8>, MobileError> {
-    let sig = Signature::from_der(der).map_err(|_| failed("署名の形式が正しくありません。"))?;
+    let sig = Signature::from_der(der).map_err(|_| failed(i18n::tr!("署名の形式が正しくありません。", "The signature is not valid.")))?;
     Ok(sig.to_bytes().to_vec())
 }
 
@@ -112,7 +116,7 @@ impl ApprovalDevice {
         }
         let mut seed = [0u8; 32];
         OsRng.fill_bytes(&mut seed);
-        store.put(SEED, 0, &hex::encode(seed)).map_err(|_| failed("接続鍵を保存できません。"))?;
+        store.put(SEED, 0, &hex::encode(seed)).map_err(|_| failed(i18n::tr!("接続鍵を保存できません。", "Could not save the connection key.")))?;
         Ok(seed)
     }
 
@@ -135,7 +139,7 @@ impl ApprovalDevice {
         if let Some(link) = slot.as_ref() {
             return Ok(Arc::clone(link));
         }
-        let addr = self.mac_addr().ok_or_else(|| failed("パソコンとペアリングしていません。"))?;
+        let addr = self.mac_addr().ok_or_else(|| failed(i18n::tr!("パソコンとペアリングしていません。", "Not paired with a computer.")))?;
         let seed = self.seed()?;
         let offer = Offer { addr, secret: vec![0; 16] };
         let link = self.rt.block_on(PhoneLink::from_offer(&seed, &offer, Self::connectivity())).map_err(link_error)?;
@@ -154,8 +158,8 @@ impl ApprovalDevice {
     #[uniffi::constructor]
     pub fn new(data_dir: String) -> Result<Arc<Self>, MobileError> {
         let dir = Path::new(&data_dir).to_owned();
-        std::fs::create_dir_all(&dir).map_err(|_| failed("データ置き場を作れません。"))?;
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|_| failed("通信を始められません。"))?;
+        std::fs::create_dir_all(&dir).map_err(|_| failed(i18n::tr!("データ置き場を作れません。", "Could not create the data folder.")))?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|_| failed(i18n::tr!("通信を始められません。", "Could not start the connection.")))?;
         Ok(Arc::new(Self { dir, rt, link: Mutex::new(None) }))
     }
 
@@ -167,7 +171,7 @@ impl ApprovalDevice {
     /// Mac の QR（またはコード）を受けて、ペアリングに参加する。
     /// 返す 6 桁を、Mac の画面のものと見比べてもらう。署名鍵は、ここで新しく作る。
     pub fn begin_pairing(&self, code: String, device_name: String) -> Result<String, MobileError> {
-        let offer = Offer::parse(&code).ok_or_else(|| failed("これは NoHack のペアリングの QR ではありません。"))?;
+        let offer = Offer::parse(&code).ok_or_else(|| failed(i18n::tr!("これは NoHack のペアリングの QR ではありません。", "This is not a NoHack pairing QR code.")))?;
         let provider = platform()?;
         let key = provider.generate(KeyPurpose::Signing, PROTECTION).map_err(hw_error)?;
         let public = provider.public_key(&key).map_err(hw_error)?;
@@ -177,13 +181,13 @@ impl ApprovalDevice {
         self.call(link.pair(&offer, &name, &public))?;
         let sas = link.sas(&offer, &public);
         // 参加できたので、新しい鍵と接続先を保存する（古いペアリングは置き換わる）。
-        std::fs::write(self.key_path(), key.as_bytes()).map_err(|_| failed("鍵の参照を保存できません。"))?;
+        std::fs::write(self.key_path(), key.as_bytes()).map_err(|_| failed(i18n::tr!("鍵の参照を保存できません。", "Could not save the key reference.")))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(self.key_path(), std::fs::Permissions::from_mode(0o600));
         }
-        self.store()?.put(MAC, 0, &hex::encode(&offer.addr)).map_err(|_| failed("接続先を保存できません。"))?;
+        self.store()?.put(MAC, 0, &hex::encode(&offer.addr)).map_err(|_| failed(i18n::tr!("接続先を保存できません。", "Could not save the connection address.")))?;
         *self.slot() = Some(link);
         Ok(sas)
     }
@@ -215,6 +219,15 @@ impl ApprovalDevice {
                 op: v.operation.op,
                 summary: v.operation.summary,
                 origin: v.operation.origin.unwrap_or_default(),
+                agent: v.operation.agent_id.clone().unwrap_or_default(),
+                purpose: v
+                    .operation
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("purpose"))
+                    .and_then(|p| p.as_str())
+                    .map(browser_protocol::tidy_purpose)
+                    .unwrap_or_default(),
                 expires_at_ms: v.expires_at,
             })
             .collect())
@@ -225,18 +238,18 @@ impl ApprovalDevice {
         let link = self.connected()?;
         // 署名するのは、いま Mac に問い合わせて、自分で H を確かめた要求だけ。
         let (views, _) = self.call(link.list())?;
-        let view = views.into_iter().find(|v| v.request_id == request_id).ok_or_else(|| failed("この要求は、もう有効ではありません。"))?;
-        let key = self.load_key().ok_or_else(|| failed("署名鍵がありません。ペアリングし直してください。"))?;
+        let view = views.into_iter().find(|v| v.request_id == request_id).ok_or_else(|| failed(i18n::tr!("この要求は、もう有効ではありません。", "This request is no longer valid.")))?;
+        let key = self.load_key().ok_or_else(|| failed(i18n::tr!("署名鍵がありません。ペアリングし直してください。", "No signing key. Pair this device again.")))?;
         let der = platform()?
-            .sign(&key, &signed_message(&view.hash), "パソコンへの操作を承認")
+            .sign(&key, &signed_message(&view.hash), i18n::tr!("パソコンへの操作を承認", "Approve the action on your computer"))
             .map_err(hw_error)?;
         let result = self.call(link.submit(&request_id, &raw_signature(&der)?))?;
         match result {
             SubmitResult::Ok => Ok(()),
-            SubmitResult::Expired => Err(failed("期限が切れました。")),
-            SubmitResult::NotPending | SubmitResult::Unknown => Err(failed("この要求は、もう有効ではありません。")),
-            SubmitResult::BadDevice => Err(failed("この端末は パソコンに登録されていません。")),
-            SubmitResult::BadSignature => Err(failed("署名が受け付けられませんでした。")),
+            SubmitResult::Expired => Err(failed(i18n::tr!("期限が切れました。", "The request expired."))),
+            SubmitResult::NotPending | SubmitResult::Unknown => Err(failed(i18n::tr!("この要求は、もう有効ではありません。", "This request is no longer valid."))),
+            SubmitResult::BadDevice => Err(failed(i18n::tr!("この端末は パソコンに登録されていません。", "This device is not registered with your computer."))),
+            SubmitResult::BadSignature => Err(failed(i18n::tr!("署名が受け付けられませんでした。", "The signature was not accepted."))),
         }
     }
 

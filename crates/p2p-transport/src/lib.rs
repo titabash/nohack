@@ -350,7 +350,7 @@ mod tests {
         let envelope = computer.node().lock().unwrap().wrap(&record("github"), b"dek", &mut OsRng).unwrap();
         let phone_id = phone.device_id();
         let node_c = computer.node();
-        let purpose = |origin: &str| sync_engine::Purpose { kind: "agent_fill".into(), agent: "claude".into(), origin: origin.into() };
+        let purpose = |origin: &str| sync_engine::Purpose { kind: "agent_fill".into(), agent: "claude".into(), origin: origin.into(), note: String::new() };
         let (ok, other, none) = (purpose("https://github.com"), purpose("https://evil.example"), None);
         tokio::task::spawn_blocking(move || {
             // 利用者が認めた依頼だけ、シェアが返る

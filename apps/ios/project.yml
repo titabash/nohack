@@ -4,6 +4,8 @@ options:
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
+  # 文言の元は日本語（String Catalog の元の言語）。英語の訳は Shared/Localizable.xcstrings に置く。
+  developmentLanguage: ja
 settings:
   base:
     SWIFT_VERSION: "5.9"
@@ -12,6 +14,9 @@ settings:
     ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
     MARKETING_VERSION: "0.0.0"
     CURRENT_PROJECT_VERSION: "7"
+    # 画面の文言は String Catalog（Shared/Localizable.xcstrings・InfoPlist.xcstrings）。アプリと拡張の両方に入る。
+    LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+    SWIFT_EMIT_LOC_STRINGS: YES
 targets:
   NoHack:
     type: application
@@ -31,6 +36,10 @@ targets:
       path: NoHack/Info.plist
       properties:
         CFBundleDisplayName: NoHack
+        # 画面の言語は利用者の言語に従う（日本語・英語）。どちらでもない言語の人には英語を出す。
+        # 日本語のときは字形も日本語になる（言語が ja なので、中国語の字形にならない）。
+        CFBundleDevelopmentRegion: en
+        CFBundleLocalizations: [ja, en]
         # 「暗い金庫」: 常に暗い表示。
         UIUserInterfaceStyle: Dark
         UILaunchScreen:
@@ -77,6 +86,10 @@ targets:
       path: AutofillExtension/Info.plist
       properties:
         CFBundleDisplayName: NoHack
+        # 画面の言語は利用者の言語に従う（日本語・英語）。どちらでもない言語の人には英語を出す。
+        # 日本語のときは字形も日本語になる（言語が ja なので、中国語の字形にならない）。
+        CFBundleDevelopmentRegion: en
+        CFBundleLocalizations: [ja, en]
         NSFaceIDUsageDescription: Face ID で Vault のロックを解除します。
         UIUserInterfaceStyle: Dark
         NSExtension:

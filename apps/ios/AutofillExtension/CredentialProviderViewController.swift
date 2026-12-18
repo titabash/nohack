@@ -35,7 +35,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             unlock: { [weak self] in await self?.unlock() ?? false },
             list: { [weak self] in await self?.list() ?? [] },
             pick: { [weak self] id in await self?.complete(id: id) },
-            title: wantsCode ? "確認コードを入れる項目" : nil,
+            title: wantsCode ? LocalizedStringKey("確認コードを入れる項目") : nil,
             cancel: { [weak self] in self?.cancel(.userCanceled) }
         ))
     }
@@ -92,6 +92,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        // コアの知らせ（失敗の文など）を、画面と同じ言語にする。
+        setLanguage(tag: AppLanguage.tag)
         AutofillLog.write("viewDidLoad")
         // どの入口も来なかったときの保険: 少し待って、一覧（または Vault が無い案内）に進む。
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -109,25 +111,25 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         received = true
         Task {
             guard await vaultExists() else { return showNoVault() }
-            status.text = "確認しています…"
+            status.text = String(localized: "確認しています…")
             let opened = await Task.detached { () -> Result<MobileVault, Error> in
                 Result { try MobileVault(dataDir: VaultLocation.dataDirectory().path) }
             }.value
             guard case .success(let vault) = opened else {
-                if case .failure(let error) = opened { status.text = "Vault を開けませんでした: \(error)" }
+                if case .failure(let error) = opened { status.text = String(localized: "Vault を開けませんでした: \(error.localizedDescription)") }
                 return
             }
             self.vault = vault
-            status.text = "Face ID で確認してください"
+            status.text = String(localized: "Face ID で確認してください")
             do {
                 try await Task.detached { try vault.unlock() }.value
                 AutofillLog.write("unlock ok")
             } catch {
                 AutofillLog.write("unlock error \(error)")
-                status.text = "ロックを解除できませんでした"; AutofillLog.write("unlock error \(error)")
+                status.text = String(localized: "ロックを解除できませんでした"); AutofillLog.write("unlock error \(error)")
                 return
             }
-            status.text = "入力しています…"
+            status.text = String(localized: "入力しています…")
             await complete(id: id)
         }
     }
@@ -179,8 +181,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         show(AutofillWorkingView(status: status, cancel: { [weak self] in self?.cancel(.userCanceled) }))
         Task {
             guard await vaultExists() else { return showNoVault() }
-            status.text = "Face ID で確認してください"
-            guard await unlock(), let vault = openVault() else { status.text = "ロックを解除できませんでした"; return }
+            status.text = String(localized: "Face ID で確認してください")
+            guard await unlock(), let vault = openVault() else { status.text = String(localized: "ロックを解除できませんでした"); return }
             let assertion = try? await Task.detached {
                 try vault.passkeyAssert(rpId: rpId, credentialId: credentialID, clientDataHash: clientDataHash)
             }.value

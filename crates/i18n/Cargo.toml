@@ -1,0 +1,8 @@
+[package]
+name = "i18n"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "NoHack の表示言語（日本語・英語）。文言は呼ぶ場所で対にして書く。"
+
+[dependencies]

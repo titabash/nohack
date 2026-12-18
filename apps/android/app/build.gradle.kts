@@ -1,7 +1,18 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// 版は、リリースの CI が scripts/set-version.py で apps/android/version.properties に書く。
+// 手元のビルドは 0.0.0（アプリ内の更新を確かめない）。
+val versionProps = Properties().apply {
+    rootProject.file("version.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+}
+
+// 配布用の署名。リリースの CI が環境変数で渡す。なければ署名しない（手元のビルド）。
+val releaseKeystore = System.getenv("NOHACK_KEYSTORE")?.let { file(it) }?.takeIf { it.exists() }
 
 android {
     namespace = "com.moontechnica.nohack"
@@ -12,13 +23,26 @@ android {
         // Keystore の鍵合意（ECDH）は Android 12 から。
         minSdk = 31
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = versionProps.getProperty("versionCode", "1").toInt()
+        versionName = versionProps.getProperty("versionName", "0.0.0")
         // コア（Rust）は scripts/build-android-core.sh が jniLibs に置く。
         ndk { abiFilters += listOf("arm64-v8a") }
     }
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = System.getenv("NOHACK_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("NOHACK_KEY_ALIAS")
+                keyPassword = System.getenv("NOHACK_KEY_PASSWORD")
+            }
+        }
+    }
     buildTypes {
-        release { isMinifyEnabled = false }
+        release {
+            isMinifyEnabled = false
+            if (releaseKeystore != null) signingConfig = signingConfigs.getByName("release")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

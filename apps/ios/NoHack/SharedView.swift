@@ -37,9 +37,9 @@ final class SharedModel: ObservableObject {
     private func text(_ error: Error) -> String? {
         switch error as? MobileError {
         case .Cancelled: return nil
-        case .Locked: return "ロックを解除してください。"
+        case .Locked: return String(localized: "ロックを解除してください。")
         case .Failed(let message): return message
-        default: return "操作に失敗しました。"
+        default: return String(localized: "操作に失敗しました。")
         }
     }
 
@@ -152,32 +152,36 @@ struct SharedRequestCard: View {
     let request: DecryptRequest
     var hero = false
 
-    private var fromAgent: Bool { ["agent_fill", "passkey_get", "passkey_create"].contains(request.kind) }
-    private var site: String { URL(string: request.origin)?.host ?? request.origin }
+    /// サイトへのログイン・パスキーの依頼か（見出しにサイトを出す）。
+    private var forSite: Bool { ["agent_fill", "passkey_get", "passkey_create"].contains(request.kind) }
+    /// AI エージェントの依頼か（ログイン・パスキーの依頼か、エージェントが名乗った名前があるか）。
+    private var fromAgent: Bool { forSite || !request.agent.isEmpty }
+    /// 見出しは登録ドメインだけ（全体はカードの「サイト」に出す）。
+    private var site: String { siteName(url: request.origin) }
 
-    private var action: String {
+    /// 見出し（「github.com に / ログインしようとしています」）。サイトが分からなければ、操作の種類だけ。
+    private var headline: String {
+        guard forSite, !site.isEmpty else {
+            switch request.kind {
+            case "agent_fill": return String(localized: "ログイン")
+            case "passkey_get": return String(localized: "パスキーでログイン")
+            case "passkey_create": return String(localized: "パスキーを作成")
+            default: return String(localized: "項目を開く")
+            }
+        }
         switch request.kind {
-        case "agent_fill": return "ログインしようとしています"
-        case "passkey_get": return "パスキーでログインしようとしています"
-        case "passkey_create": return "パスキーを作ろうとしています"
-        default: return "項目を開こうとしています"
+        case "agent_fill": return String(localized: "\(site) に\nログインしようとしています")
+        case "passkey_get": return String(localized: "\(site) に\nパスキーでログインしようとしています")
+        default: return String(localized: "\(site) に\nパスキーを作ろうとしています")
         }
     }
 
-    private var fallback: String {
-        switch request.kind {
-        case "agent_fill": return "ログイン"
-        case "passkey_get": return "パスキーでログイン"
-        case "passkey_create": return "パスキーを作成"
-        default: return "項目を開く"
-        }
-    }
+    /// AI の説明。AI エージェント（名乗った名前がある）の依頼のときだけ出す。
+    private var purpose: String { fromAgent ? request.purpose : "" }
 
     var body: some View {
         RequestCard(
-            hero: hero, fromAgent: fromAgent,
-            site: ["agent_fill", "passkey_get", "passkey_create"].contains(request.kind) ? site : "",
-            action: action, fallback: fallback,
+            hero: hero, fromAgent: fromAgent, headline: headline, purpose: purpose,
             secondsLeft: request.secondsLeft, busy: shared.busy,
             deny: { shared.deny(request) }, approve: { shared.approve(request) },
             rows: {
@@ -187,7 +191,7 @@ struct SharedRequestCard: View {
                         Text("ロック解除後に表示されます").font(.subheadline).foregroundStyle(Brand.muted)
                     }
                 } else {
-                    RequestRow(label: "項目", icon: LetterAvatar(title: request.title, size: 30)) {
+                    RequestRow(label: "項目", icon: ItemMark(title: request.title, brand: BrandLookup.icon(for: request.url.isEmpty ? request.origin : request.url), size: 30)) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(request.title).font(.subheadline.weight(.semibold)).foregroundStyle(Brand.text).lineLimit(2)
                             if !request.username.isEmpty {
@@ -233,7 +237,7 @@ struct SharedSections: View {
     @EnvironmentObject var shared: SharedModel
     @State private var copied = false
 
-    private let title = "パソコンと鍵を分けて持つ"
+    private let title: LocalizedStringKey = "パソコンと鍵を分けて持つ"
 
     var body: some View {
         switch shared.stage {
@@ -248,7 +252,7 @@ struct SharedSections: View {
         }
     }
 
-    private func point(_ icon: String, _ text: String) -> some View {
+    private func point(_ icon: String, _ text: LocalizedStringKey) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: icon).font(.footnote.weight(.semibold)).foregroundStyle(Brand.brandText).frame(width: 20)
                 .accessibilityHidden(true)

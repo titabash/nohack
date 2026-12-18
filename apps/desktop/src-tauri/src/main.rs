@@ -15,6 +15,8 @@ mod bridge;
 mod link;
 mod platform;
 mod shared;
+mod site_icons;
+mod updates;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,7 +38,8 @@ use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Runtime, State, WindowEvent};
-use vault_core::{ItemInput, ItemSummary, Vault, VaultError};
+use vault_core::{ItemInput, Vault, VaultError};
+use i18n::tr;
 use zeroize::Zeroizing;
 
 /// 操作がないまま施錠するまでの時間。
@@ -91,7 +94,7 @@ impl AppState {
     }
 
     fn shared_or_err(&self) -> Result<Arc<shared::SharedMode>, String> {
-        self.shared().ok_or_else(|| "分散モードが開始されていません。".to_string())
+        self.shared().ok_or_else(|| tr!("分散モードが開始されていません。", "Multi-device mode hasn't been started.").to_string())
     }
 
     fn link(&self) -> Option<Arc<link::Link>> {
@@ -104,7 +107,7 @@ impl AppState {
         if let Some(link) = slot.as_ref() {
             return Ok(Arc::clone(link));
         }
-        let dir = self.vault_path.parent().ok_or("データ置き場が見つかりません。")?;
+        let dir = self.vault_path.parent().ok_or(tr!("データ置き場が見つかりません。", "Couldn't find the data folder."))?;
         let connectivity = match self.connectivity {
             p2p_transport::Connectivity::DirectOnly => approval_link::Connectivity::DirectOnly,
             p2p_transport::Connectivity::PublicRelays => approval_link::Connectivity::PublicRelays,
@@ -140,22 +143,23 @@ fn provider() -> Result<PlatformKeys, String> {
 fn message(e: VaultError) -> String {
     match e {
         VaultError::Locked => "locked".into(),
-        VaultError::AlreadyExists => "Vault は既に作成されています。".into(),
-        VaultError::NoVault => "Vault がまだありません。".into(),
-        VaultError::UserVerification => "本人確認が完了しませんでした。もう一度お試しください。".into(),
-        VaultError::Unlock => "この端末の鍵ではこの Vault を開けません。復旧断片で復旧してください。".into(),
-        VaultError::NotFound => "項目が見つかりません。".into(),
+        VaultError::AlreadyExists => tr!("Vault は既に作成されています。", "A vault already exists.").into(),
+        VaultError::NoVault => tr!("Vault がまだありません。", "There's no vault yet.").into(),
+        VaultError::UserVerification => tr!("本人確認が完了しませんでした。もう一度お試しください。", "Verification wasn't completed. Please try again.").into(),
+        VaultError::Unlock => tr!("この端末の鍵ではこの Vault を開けません。復旧断片で復旧してください。", "This device's key can't open this vault. Restore it with your recovery shares.").into(),
+        VaultError::NotFound => tr!("項目が見つかりません。", "Item not found.").into(),
+        VaultError::InvalidIcon => tr!("サイトのアイコンを読み込めませんでした。", "Couldn't load the site icon.").into(),
         VaultError::Recovery(RecoveryError::MalformedShare) => {
-            "復旧断片の形式が正しくありません。書き写しの誤りがないか確かめてください。".into()
+            tr!("復旧断片の形式が正しくありません。書き写しの誤りがないか確かめてください。", "This recovery share isn't in the right format. Check it for typos.").into()
         }
         VaultError::Recovery(RecoveryError::NotEnoughShares { .. }) => {
-            "復旧断片が足りません。異なる断片が 2 個必要です。".into()
+            tr!("復旧断片が足りません。異なる断片が 2 個必要です。", "Not enough recovery shares. You need 2 different shares.").into()
         }
-        VaultError::Recovery(_) => "この断片ではこの Vault を復旧できません。".into(),
-        VaultError::Corrupt(what) => format!("Vault のデータを検証できません（{what}）。"),
-        VaultError::Storage(_) => "データベースの読み書きに失敗しました。".into(),
+        VaultError::Recovery(_) => tr!("この断片ではこの Vault を復旧できません。", "These shares can't restore this vault.").into(),
+        VaultError::Corrupt(what) => tr!("Vault のデータを検証できません（{what}）。", "Couldn't verify the vault data ({what}).", what = what),
+        VaultError::Storage(_) => tr!("データベースの読み書きに失敗しました。", "Couldn't read or write the database.").into(),
         VaultError::Hardware(e) => platform::key_store_failed(e == hardware_security::HardwareError::Unavailable),
-        VaultError::Passkey(_) => "パスキーの処理に失敗しました。".into(),
+        VaultError::Passkey(_) => tr!("パスキーの処理に失敗しました。", "Something went wrong with the passkey.").into(),
     }
 }
 
@@ -266,7 +270,11 @@ fn status(state: State<'_, AppState>) -> Status {
 fn shared_start(state: State<'_, AppState>, unattended: Option<bool>) -> Result<(), String> {
     drop(state.lock());
     if DeviceVault::exists(&state.vault_path) {
-        return Err(format!("この {} には既に単独の Vault があります。分散モードへの移行はまだできません。", platform::DEVICE));
+        return Err(tr!(
+            "この {device} には既に単独の Vault があります。分散モードへの移行はまだできません。",
+            "This {device} already has a single-device vault. Moving it to multi-device mode isn't supported yet.",
+            device = platform::DEVICE
+        ));
     }
     let mut slot = state.shared.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
@@ -286,7 +294,7 @@ fn shared_start(state: State<'_, AppState>, unattended: Option<bool>) -> Result<
 fn shared_cancel(state: State<'_, AppState>) -> Result<(), String> {
     let mut slot = state.shared.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_some_and(|s| s.is_ready()) {
-        return Err("鍵の作成後は取りやめられません。".into());
+        return Err(tr!("鍵の作成後は取りやめられません。", "You can't cancel after the keys have been created.").into());
     }
     *slot = None;
     let path = state.shared_path();
@@ -321,7 +329,7 @@ fn shared_create(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
     drop(state.lock());
     let shared = state.shared_or_err()?;
     let shares = shared.create_keys()?.into_iter().map(Zeroizing::new).collect();
-    let vault_id = shared.vault_id().ok_or("鍵の作成が完了していません。")?;
+    let vault_id = shared.vault_id().ok_or(tr!("鍵の作成が完了していません。", "Key creation hasn't finished."))?;
     place_shares(&state, &vault_id, shares)
 }
 
@@ -411,19 +419,20 @@ fn link_confirm(state: State<'_, AppState>) -> Result<(), String> {
     if !state.user_present() {
         return Err("locked".into());
     }
-    let link = state.link().ok_or("ペアリングが始まっていません。")?;
-    let view = link.host().pairing_view().ok_or("ペアリングが始まっていません。")?;
+    let not_started = || tr!("ペアリングが始まっていません。", "Pairing hasn't started.");
+    let link = state.link().ok_or_else(not_started)?;
+    let view = link.host().pairing_view().ok_or_else(not_started)?;
     let (Some(name), Some(sas)) = (view.phone_name, view.sas) else {
-        return Err("端末がまだ参加していません。".into());
+        return Err(tr!("端末がまだ参加していません。", "The device hasn't joined yet.").into());
     };
     if link.host().strict() {
         let op = link::admin_operation(
             "device.enroll",
-            &format!("新しい端末「{name}」を登録する（確認コード {sas}）"),
+            &tr!("新しい端末「{name}」を登録する（確認コード {sas}）", "Add new device \"{name}\" (code {sas})", name = name, sas = sas),
             serde_json::json!({ "name": name, "sas": sas }),
         );
         if !link.approve(op) {
-            return Err("登録済みの端末の承認が得られませんでした。".into());
+            return Err(tr!("登録済みの端末の承認が得られませんでした。", "Your registered device didn't approve.").into());
         }
     }
     link.host().confirm_pairing().map(|_| ()).map_err(|e| e.to_string())
@@ -444,8 +453,8 @@ fn link_revoke(state: State<'_, AppState>, id: String) -> Result<(), String> {
     if !state.user_present() {
         return Err("locked".into());
     }
-    let link = state.link().ok_or("端末が登録されていません。")?;
-    link.host().revoke(&id).then_some(()).ok_or_else(|| "その端末は登録されていません。".into())
+    let link = state.link().ok_or(tr!("端末が登録されていません。", "No devices are registered."))?;
+    link.host().revoke(&id).then_some(()).ok_or_else(|| tr!("その端末は登録されていません。", "That device isn't registered.").into())
 }
 
 /// 拡張への入力に端末の署名を求めるか。求めない側へ変えるのは承認を弱めるので、端末の署名を要する。
@@ -455,15 +464,18 @@ fn link_set_fill_mode(state: State<'_, AppState>, needs_device: bool) -> Result<
     if !state.user_present() {
         return Err("locked".into());
     }
-    let link = state.link().ok_or("端末が登録されていません。")?;
+    let link = state.link().ok_or(tr!("端末が登録されていません。", "No devices are registered."))?;
     if !needs_device && link.host().strict() {
         let op = link::admin_operation(
             "setting.fill_screen",
-            "ブラウザ拡張への入力を、端末の署名なし（画面の確認だけ）で許可するように変える",
+            tr!(
+                "ブラウザ拡張への入力を、端末の署名なし（画面の確認だけ）で許可するように変える",
+                "Allow browser extension autofill without device approval (on-screen confirmation only)"
+            ),
             serde_json::json!({ "fill_needs_device": false }),
         );
         if !link.approve(op) {
-            return Err("登録済みの端末の承認が得られませんでした。".into());
+            return Err(tr!("登録済みの端末の承認が得られませんでした。", "Your registered device didn't approve.").into());
         }
     }
     link.set_fill_needs_device(needs_device);
@@ -482,7 +494,7 @@ struct RecoveryInfo {
 }
 
 fn device_store(state: &AppState) -> Result<DeviceShareStore<PlatformKeys>, String> {
-    let dir = state.vault_path.parent().ok_or("データ置き場が見つかりません。")?;
+    let dir = state.vault_path.parent().ok_or(tr!("データ置き場が見つかりません。", "Couldn't find the data folder."))?;
     Ok(DeviceShareStore::new(provider()?, dir))
 }
 
@@ -499,8 +511,8 @@ impl Account {
 
     fn name(self) -> &'static str {
         match self {
-            Account::Google => "Google アカウント",
-            Account::Microsoft => "Microsoft アカウント",
+            Account::Google => tr!("Google アカウント", "Google account"),
+            Account::Microsoft => tr!("Microsoft アカウント", "Microsoft account"),
         }
     }
 
@@ -608,13 +620,26 @@ fn place_shares(state: &AppState, vault_id: &str, shares: Vec<Zeroizing<String>>
     });
     Ok(RecoveryInfo {
         manual: placed.manual.iter().map(|s| s.to_string()).collect(),
-        stored_in: placed.stored_in,
+        stored_in: placed.stored_in.iter().map(|label| store_label(label)).collect(),
         tier: match placed.tier {
             Tier::Manual => "manual",
             Tier::SingleCloud => "single_cloud",
             Tier::TwoClouds => "two_clouds",
         },
     })
+}
+
+/// 置き場所の名前（共通の部品が日本語で返す）を、画面の言語にする。
+fn store_label(label: &str) -> String {
+    let english = match label {
+        "この端末" => "This device",
+        "iCloud キーチェーン" => "iCloud Keychain",
+        "この端末のキーチェーン" => "This device's keychain",
+        "Google アカウント" | "google" => "Google account",
+        "Microsoft アカウント" | "microsoft" => "Microsoft account",
+        _ => label,
+    };
+    if i18n::is_ja() { label.to_owned() } else { english.to_owned() }
 }
 
 /// 預けてある復旧断片を集める。
@@ -693,9 +718,19 @@ fn cloud_status(state: State<'_, AppState>) -> CloudStatus {
 /// 同意を行う。
 #[tauri::command(async)]
 fn cloud_connect(state: State<'_, AppState>, account: Account) -> Result<RecoveryInfo, String> {
-    let unconfigured = || format!("このビルドでは {} への接続が設定されていません。", account.name());
+    let unconfigured = || {
+        tr!(
+            "このビルドでは {name} への接続が設定されていません。",
+            "This build isn't set up to connect to a {name}.",
+            name = account.name()
+        )
+    };
     if state.shared().is_some() {
-        return Err("複数の端末で使うモードでは、クラウドのアカウントへの接続は使いません。".into());
+        return Err(tr!(
+            "複数の端末で使うモードでは、クラウドのアカウントへの接続は使いません。",
+            "Cloud accounts aren't used in multi-device mode."
+        )
+        .into());
     }
     // 先に解錠を確かめる（サインインの後で失敗させない）。
     with_vault(&state, |_| Ok(()))?;
@@ -703,13 +738,17 @@ fn cloud_connect(state: State<'_, AppState>, account: Account) -> Result<Recover
         Account::Google => cloud_google::sign_in(&google_client().ok_or_else(unconfigured)?, &Default::default()),
         Account::Microsoft => cloud_microsoft::sign_in(&microsoft_client_id().ok_or_else(unconfigured)?, &Default::default()),
     }
-    .map_err(|_| "サインインを始められませんでした。".to_string())?;
+    .map_err(|_| tr!("サインインを始められませんでした。", "Couldn't start signing in.").to_string())?;
     let token = off_runtime(|| finish_in_browser(sign_in)).map_err(|_| {
-        format!("{} への接続が完了しませんでした。ブラウザでサインインと同意を行ってください。", account.name())
+        tr!(
+            "{name} への接続が完了しませんでした。ブラウザでサインインと同意を行ってください。",
+            "Couldn't connect your {name}. Sign in and give permission in your browser.",
+            name = account.name()
+        )
     })?;
     device_store(&state)?
         .put(account.token_name(), 0, &token)
-        .map_err(|_| "接続の情報を保存できませんでした。".to_string())?;
+        .map_err(|_| tr!("接続の情報を保存できませんでした。", "Couldn't save the connection.").to_string())?;
     drop(state.lock());
     replace_recovery(&state)
 }
@@ -749,11 +788,11 @@ fn backup_now(state: &AppState) {
 #[tauri::command(async, rename_all = "snake_case")]
 fn restore_backup(state: State<'_, AppState>, shares: Vec<String>) -> Result<RecoveryInfo, String> {
     if state.shared().is_some() || DeviceVault::exists(&state.vault_path) {
-        return Err(format!("この {} には既に Vault があります。", platform::DEVICE));
+        return Err(tr!("この {device} には既に Vault があります。", "This {device} already has a vault.", device = platform::DEVICE));
     }
     let found = state.backup_dir.as_deref().and_then(backup::newest_in_dir);
-    let (path, vault_id) = found.ok_or("バックアップが見つかりません。")?;
-    let bytes = std::fs::read(&path).map_err(|_| "バックアップを読めませんでした。".to_string())?;
+    let (path, vault_id) = found.ok_or(tr!("バックアップが見つかりません。", "No backup found."))?;
+    let bytes = std::fs::read(&path).map_err(|_| tr!("バックアップを読めませんでした。", "Couldn't read the backup.").to_string())?;
     let mut shares: Vec<Zeroizing<String>> =
         shares.into_iter().filter(|s| !s.trim().is_empty()).map(Zeroizing::new).collect();
     shares.extend(collect_shares(&state, &vault_id)?);
@@ -771,12 +810,14 @@ fn restore_backup(state: State<'_, AppState>, shares: Vec<String>) -> Result<Rec
 }
 
 /// 本人確認の画面に出す説明（macOS は「NoHack が〜しようとしています」の形で表示する）。
-const UNLOCK_REASON: &str = "Vault のロックを解除";
+fn unlock_reason() -> &'static str {
+    tr!("Vault のロックを解除", "unlock your vault")
+}
 
 #[tauri::command(async)]
 fn create_vault(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
     if state.shared().is_some() {
-        return Err("分散モードの準備中です。先に取りやめてください。".into());
+        return Err(tr!("分散モードの準備中です。先に取りやめてください。", "Multi-device setup is in progress. Cancel it first.").into());
     }
     let mut inner = state.lock();
     let (vault, shares) =
@@ -790,15 +831,16 @@ fn create_vault(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
 }
 
 #[tauri::command(async)]
-fn unlock(state: State<'_, AppState>) -> Result<(), String> {
+fn unlock<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> Result<(), String> {
     if let Some(shared) = state.shared_ready() {
         drop(state.lock());
         return shared.unlock();
     }
     // 本人確認の画面が出ている間は状態の鍵を握らない（画面の更新や拡張への応答を止めないため）。
     let mut vault = Vault::open(&state.vault_path, provider()?).map_err(message)?;
-    vault.unlock(UNLOCK_REASON).map_err(message)?;
+    vault.unlock(unlock_reason()).map_err(message)?;
     state.lock().vault = Some(vault);
+    fetch_missing_icons(&app);
     Ok(())
 }
 
@@ -825,7 +867,7 @@ fn lock(state: State<'_, AppState>) {
 #[tauri::command(async, rename_all = "snake_case")]
 fn recover(state: State<'_, AppState>, shares: Vec<String>) -> Result<RecoveryInfo, String> {
     if state.shared().is_some() {
-        return Err("分散モードの復旧にはまだ対応していません。".into());
+        return Err(tr!("分散モードの復旧にはまだ対応していません。", "Restoring a multi-device vault isn't supported yet.").into());
     }
     let mut shares: Vec<Zeroizing<String>> =
         shares.into_iter().filter(|s| !s.trim().is_empty()).map(Zeroizing::new).collect();
@@ -846,18 +888,37 @@ fn recover(state: State<'_, AppState>, shares: Vec<String>) -> Result<RecoveryIn
 }
 
 #[tauri::command(async)]
-fn list_items(state: State<'_, AppState>) -> Result<Vec<ItemSummary>, String> {
+fn list_items(state: State<'_, AppState>) -> Result<Vec<site_icons::ItemView>, String> {
     if let Some(shared) = state.shared_ready() {
         drop(state.lock());
-        return shared.list();
+        return Ok(shared.list()?.into_iter().map(site_icons::view).collect());
     }
-    with_vault(&state, |v| v.list())
+    Ok(with_vault(&state, |v| v.list())?.into_iter().map(site_icons::view).collect())
+}
+
+/// ロゴもアイコンもない項目について、そのサイトからアイコンを取りに行く（裏で、1 サイト 1 回）。
+fn fetch_missing_icons<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let Ok(items) = with_vault(&state, |v| v.list()) else { return };
+        for item in items.into_iter().filter(site_icons::wants_icon) {
+            let Some(home) = site_icon::home_page(&item.url) else { continue };
+            if !site_icons::first_try(&home) {
+                continue;
+            }
+            if let Some(png) = site_icons::fetch(&item.url) {
+                // 取っている間に施錠・削除されていたら、何もしない。
+                let _ = with_vault(&state, |v| v.set_icon(&item.id, &png, &mut OsRng));
+            }
+        }
+    });
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-fn save_item(state: State<'_, AppState>, id: Option<String>, form: ItemForm) -> Result<(), String> {
+fn save_item<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, id: Option<String>, form: ItemForm) -> Result<(), String> {
     if form.title.trim().is_empty() {
-        return Err("題名を入力してください。".into());
+        return Err(tr!("題名を入力してください。", "Enter a title.").into());
     }
     if let Some(shared) = state.shared_ready() {
         drop(state.lock());
@@ -906,6 +967,7 @@ fn save_item(state: State<'_, AppState>, id: Option<String>, form: ItemForm) -> 
     });
     if saved.is_ok() {
         backup_now(&state);
+        fetch_missing_icons(&app);
     }
     saved
 }
@@ -936,7 +998,7 @@ fn reveal_item(state: State<'_, AppState>, id: String) -> Result<(String, String
 fn set_clipboard(text: &str) -> Result<(), String> {
     arboard::Clipboard::new()
         .and_then(|mut c| c.set_text(text))
-        .map_err(|_| "クリップボードに書き込めませんでした。".to_string())
+        .map_err(|_| tr!("クリップボードに書き込めませんでした。", "Couldn't copy to the clipboard.").to_string())
 }
 
 /// パスワードをクリップボードへ書き込む。画面には渡さない。一定時間後、まだ同じ内容なら消す。
@@ -1006,12 +1068,12 @@ fn handle_passkey<R: Runtime>(
 }
 
 /// パスキーの作成・ログイン 1 件。判断は `passkey_bridge`、確認は利用者。
-/// `agent` は、AI エージェントの依頼のときの、エージェントが名乗った名前。
+/// `agent` は、AI エージェントの依頼のときの、エージェントが名乗った名前と、申告した作業の説明。
 fn passkey_request<R: Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
     request: &browser_protocol::Request,
-    agent: Option<&str>,
+    agent: Option<(&str, &str)>,
 ) -> browser_protocol::Response {
     use browser_protocol::{ErrorCode, Response};
     // 分散モードの Vault はパスキーを保てないので、ブラウザ標準の動作に任せる。
@@ -1041,12 +1103,13 @@ fn passkey_request<R: Runtime>(
     let ok = match state.device_guard() {
         // 端末が登録されていれば、画面の確認では許可しない。端末の署名だけが許可になる。
         Some(link) => link.approve(match agent {
-            Some(agent) => link::agent_operation(kind, agent, &parsed.origin, None, &described.title, &described.username),
+            Some((agent, purpose)) => link::agent_operation(kind, agent, purpose, &parsed.origin, None, &described.title, &described.username),
             None => link::use_operation(kind, &parsed.origin, None, &described.title, &described.username),
         }),
         None => state.approvals.request_from(
             kind,
-            agent.unwrap_or(""),
+            agent.map_or("", |a| a.0),
+            agent.map_or("", |a| a.1),
             &parsed.origin,
             &described.title,
             &described.username,
@@ -1129,11 +1192,50 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         copy_password,
         copy_text,
         generate_password,
+        set_language,
+        updates::update_status,
+        updates::check_update,
+        updates::install_update,
     ])
+}
+
+/// 配布版では、拡張の中継（nohack-native-host）がアプリと同じ場所にある。起動のたびに Chrome への
+/// 登録を書き直す（アプリを動かした・更新したときに、登録が古い場所を指したままにならないように）。
+fn register_native_host() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(dir) = exe.parent() else { return };
+    let host = dir.join(if cfg!(windows) { "nohack-native-host.exe" } else { "nohack-native-host" });
+    if !host.is_file() {
+        return;
+    }
+    std::thread::spawn(move || match std::process::Command::new(&host).arg("install").output() {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => eprintln!("native host install failed: {}", String::from_utf8_lossy(&out.stderr)),
+        Err(e) => eprintln!("native host install failed: {e}"),
+    });
+}
+
+/// 画面が決めた表示言語（"ja" | "en" など）。以後の文言（エラー、メニュー、端末に出す説明）をそろえる。
+#[tauri::command(rename_all = "snake_case")]
+fn set_language<R: Runtime>(app: AppHandle<R>, tag: String) {
+    i18n::set_language(&tag);
+    if let (Some(tray), Ok(menu)) = (app.tray_by_id("main"), tray_menu(&app)) {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
+
+/// メニューバーのアイコンのメニュー。
+fn tray_menu<R: Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Menu<R>> {
+    let open = MenuItem::with_id(app, "open", tr!("NoHack を開く", "Open NoHack"), true, None::<&str>)?;
+    let lock = MenuItem::with_id(app, "lock", tr!("今すぐロック", "Lock now"), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", tr!("終了", "Quit NoHack"), true, None::<&str>)?;
+    Menu::with_items(app, &[&open, &lock, &quit])
 }
 
 fn main() {
     with_commands(tauri::Builder::default())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Updates::default())
         .setup(|app| {
             // Dock には出さず、メニューバーにだけ常駐する。
             // 検証で通常のアプリとして扱いたいときは NOHACK_SHOW_IN_DOCK で Dock にも出す。
@@ -1161,18 +1263,14 @@ fn main() {
             };
             app.manage(state);
 
-            let open = MenuItem::with_id(app, "open", "NoHack を開く", true, None::<&str>)?;
-            let lock = MenuItem::with_id(app, "lock", "今すぐロック", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "終了", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &lock, &quit])?;
+            let menu = tray_menu(app)?;
             TrayIconBuilder::with_id("main")
                 // macOS は単色の型（メニューバーの色に合わせて描かれる）。ほかの OS はアプリのアイコン。
-                .icon(tauri::image::Image::from_bytes(if cfg!(target_os = "macos") {
+                .icon_templated(tauri::image::Image::from_bytes(if cfg!(target_os = "macos") {
                     include_bytes!("../icons/tray.png").as_slice()
                 } else {
                     include_bytes!("../icons/icon.png").as_slice()
                 })?)
-                .icon_as_template(true)
                 .tooltip("NoHack")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -1191,6 +1289,11 @@ fn main() {
                     }
                 })
                 .build(app)?;
+
+            // 新しい版を確かめる（開発中のビルドでは確かめない）。
+            updates::start(app.handle());
+            // 同梱した拡張の中継を、Chrome に登録する（配布版だけ。開発中は手で登録する）。
+            register_native_host();
 
             // 保存済みの分散モードがあれば再開する。
             {
@@ -1320,6 +1423,8 @@ mod tests {
     use tauri::WebviewWindow;
 
     fn call<T: DeserializeOwned>(window: &WebviewWindow<MockRuntime>, cmd: &str, args: Value) -> Result<T, String> {
+        // 文言を確かめる検査は日本語で書いている。
+        i18n::set(i18n::Lang::Ja);
         let request = InvokeRequest {
             cmd: cmd.into(),
             callback: CallbackFn(0),
@@ -1646,12 +1751,12 @@ mod tests {
 
         // スマートフォンで断ると、何も渡らない
         screen.allow.store(false, Ordering::SeqCst);
-        assert!(!host.approve("claude", "https://github.com", &item));
+        assert!(!host.approve("claude", "", "https://github.com", &item));
         assert_eq!(host.password(&item), None);
 
         // 認めると、そのログインの分だけ渡る（パスワードと確認コードを 1 回ずつ）
         screen.allow.store(true, Ordering::SeqCst);
-        assert!(host.approve("claude", "https://github.com", &item));
+        assert!(host.approve("claude", "", "https://github.com", &item));
         assert_eq!(host.password(&item).as_deref(), Some("hunter2"));
         assert_eq!(host.password(&item), None);
         let code = host.code(&item).unwrap();

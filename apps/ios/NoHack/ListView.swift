@@ -159,19 +159,19 @@ struct Row: View {
 
     @ViewBuilder
     private var tags: some View {
-        if item.hasPasskey { ItemTag(text: "PASSKEY").accessibilityLabel("パスキーあり") }
+        if item.hasPasskey { ItemTag(text: String(localized: "PASSKEY", comment: "Small all-caps badge on a list row")).accessibilityLabel("パスキーあり") }
         if item.hasTotp { ItemTag(text: "2FA").accessibilityLabel("確認コードあり") }
     }
 
     var body: some View {
         HStack(spacing: 13) {
-            LetterAvatar(title: item.title, size: 40)
+            ItemMark(item: item, size: 40)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(item.title).font(.body.weight(.semibold)).foregroundStyle(Brand.text).lineLimit(1)
                     if !typeSize.isAccessibilitySize { tags }
                 }
-                Text(item.username.isEmpty ? "ユーザー名なし" : item.username).lineLimit(1).truncationMode(.middle)
+                Text(item.username.isEmpty ? String(localized: "ユーザー名なし") : item.username).lineLimit(1).truncationMode(.middle)
                     .font(.footnote).foregroundStyle(Color(red: 0.455, green: 0.514, blue: 0.541))
                 if typeSize.isAccessibilitySize, item.hasPasskey || item.hasTotp {
                     HStack(spacing: 6) { tags }
@@ -193,7 +193,7 @@ struct Row: View {
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
         .contextMenu {
-            Button("ユーザー名をコピー") { model.copy(item.username, label: "ユーザー名", clearAfter: 60) }
+            Button("ユーザー名をコピー") { model.copy(item.username, label: String(localized: "ユーザー名"), clearAfter: 60) }
                 .disabled(item.username.isEmpty)
             Button("パスワードをコピー") { Task { await model.copyPassword(item.id) } }
             if item.hasTotp { Button("確認コードをコピー") { Task { await model.copyCode(item.id) } } }
@@ -263,7 +263,7 @@ struct EditView: View {
                         ForEach(passkeys, id: \.credentialId) { info in
                             HStack {
                                 Label {
-                                    Text(info.userName.isEmpty ? info.rpId : "\(info.rpId)（\(info.userName)）")
+                                    Text(info.userName.isEmpty ? info.rpId : String(localized: "\(info.rpId)（\(info.userName)）"))
                                 } icon: { Image(systemName: "person.badge.key.fill").foregroundStyle(Brand.brandText) }
                                     .lineLimit(1).truncationMode(.middle)
                                 Spacer()
@@ -346,7 +346,7 @@ struct EditView: View {
     }
 
     /// 入力欄の 1 行。左に見出しを置き、入力した後でも何の欄か分かるようにする。
-    private func field<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+    private func field<Content: View>(_ label: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
         Group {
             if typeSize.isAccessibilitySize {
                 // 文字を大きくしているときは、見出しを上に置く（横に並べると見出しが縦に折れる）。
@@ -423,7 +423,7 @@ struct TotpSection: View {
 
     private func accept(_ text: String) {
         if (try? totpPreview(secret: text)) != nil { problem = nil; adopt(text) }
-        else { problem = "2FA のセットアップキーではないようです。サイトの「セットアップキー」をコピーしてください。" }
+        else { problem = String(localized: "2FA のセットアップキーではないようです。サイトの「セットアップキー」をコピーしてください。") }
     }
 }
 
@@ -436,7 +436,7 @@ struct TotpCard: View {
         TimelineView(.periodic(from: .now, by: 1)) { _ in
             if let code = try? totpPreview(secret: secret) {
                 let low = code.secondsLeft <= 5
-                Button { model.copy(code.code, label: "確認コード", clearAfter: 30) } label: {
+                Button { model.copy(code.code, label: String(localized: "確認コード"), clearAfter: 30) } label: {
                     HStack(spacing: 14) {
                         Text(spaced(code.code))
                             .font(.system(size: 34, weight: .semibold, design: .monospaced))
@@ -449,7 +449,7 @@ struct TotpCard: View {
                                 .stroke(low ? Brand.danger : Brand.brand, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                                 .rotationEffect(.degrees(-90))
                                 .animation(.linear(duration: 1), value: code.secondsLeft)
-                            Text("\(code.secondsLeft)").font(.caption.monospacedDigit()).foregroundStyle(Brand.muted)
+                            Text(code.secondsLeft, format: .number).font(.caption.monospacedDigit()).foregroundStyle(Brand.muted)
                         }
                         .frame(width: 34, height: 34)
                     }

@@ -1,0 +1,303 @@
+# リリース: `v1.2.3` の形のタグを push すると、配布物を作って GitHub の Releases に載せる。
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# 版はタグから決める（ファイルの版の欄は 0.0.0 のままでよい。ビルドの前に書き換える）。
+# 版に `-`（`v0.2.0-beta.1` など）が入っていれば、プレリリースとして出す。
+#
+# 作るもの:
+#   - Windows: インストーラー（NSIS）と、自動更新用の署名付きの更新ファイル
+#   - macOS: Apple の署名と公証の材料（シークレット）があるときだけ。Secure Enclave の鍵を
+#     使うには署名とプロビジョニングプロファイルが要るので、署名のない版は出さない
+#   - Android: 署名した APK。アプリの中から更新を確かめて入れられる
+#   - ブラウザ拡張: 展開して読み込む ZIP
+#   - AI 向けの窓口（nohack-mcp）と拡張の中継（nohack-native-host）: デスクトップアプリに同梱する。
+#     単体でも置く
+#   - latest.json: デスクトップアプリの自動更新が読む目録
+#
+# シークレット（Settings → Secrets and variables → Actions）:
+#   TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD  … 自動更新の署名（必須）
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD … APK の署名
+#   APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY, APPLE_TEAM_ID,
+#   APPLE_PROVISIONING_PROFILE, APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_P8 … macOS の署名と公証
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "作り直すリリースのタグ（例: v0.1.0）"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # 配布版の識別子。AI の窓口と拡張の中継が、アプリのデータ置き場を探すのに使う。
+  NOHACK_APP_IDENTIFIER: com.moontechnica.nohack
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      android_code: ${{ steps.v.outputs.android_code }}
+      mac: ${{ steps.s.outputs.mac }}
+      android: ${{ steps.s.outputs.android }}
+    steps:
+      - id: v
+        shell: bash
+        run: |
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          version="${tag#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "タグの形が違います: $tag（v1.2.3 の形にしてください）"; exit 1
+          fi
+          core="${version%%-*}"; IFS=. read -r a b c <<< "$core"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$([[ "$version" == *-* ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          # Android の versionCode は増え続ける整数。1.2.3 → 10203xx（プレリリースは xx < 99）。
+          pre=99; [[ "$version" == *-* ]] && pre=$(( $(echo "${version#*-}" | tr -cd '0-9' | head -c 2 | sed 's/^$/0/') ))
+          echo "android_code=$(( a * 1000000 + b * 10000 + c * 100 + pre ))" >> "$GITHUB_OUTPUT"
+      - id: s
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_PROVISIONING_PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY がありません。自動更新の署名ができないので止めます。"; exit 1
+          fi
+          echo "mac=$([ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_PROVISIONING_PROFILE" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "android=$([ -n "$ANDROID_KEYSTORE_BASE64" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  # デスクトップアプリ（Windows・macOS）。AI の窓口と拡張の中継を同梱する。
+  desktop:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - os: macos-latest
+            target: universal-apple-darwin
+            bundles: app,dmg
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - name: macOS は署名の材料がなければ飛ばす
+        id: skip
+        shell: bash
+        run: |
+          if [ "${{ matrix.os }}" = "macos-latest" ] && [ "${{ needs.meta.outputs.mac }}" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Apple の署名の材料がないので、macOS 版は作りません。"
+          fi
+
+      - if: steps.skip.outputs.skip != 'true'
+        uses: actions/checkout@v4
+
+      - if: steps.skip.outputs.skip != 'true'
+        name: Rust
+        shell: bash
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add wasm32-unknown-unknown
+          if [ "${{ matrix.target }}" = "universal-apple-darwin" ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
+
+      - if: steps.skip.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/bin
+            target
+            apps/desktop/ui/target
+          key: release-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'apps/desktop/ui/Cargo.lock') }}
+          restore-keys: release-${{ matrix.target }}-
+
+      - if: steps.skip.outputs.skip != 'true'
+        name: trunk と tauri-cli
+        shell: bash
+        run: |
+          command -v trunk || cargo install trunk --version "^0.21" --locked
+          command -v cargo-tauri || cargo install tauri-cli --version "^2" --locked
+
+      - if: steps.skip.outputs.skip != 'true'
+        name: 版をタグに合わせる
+        shell: bash
+        run: python3 scripts/set-version.py "${{ needs.meta.outputs.version }}"
+
+      - if: steps.skip.outputs.skip != 'true'
+        name: 同梱するプログラム（AI の窓口・拡張の中継）
+        shell: bash
+        run: scripts/build-sidecars.sh "${{ matrix.target }}"
+
+      - if: steps.skip.outputs.skip != 'true' && matrix.os == 'macos-latest'
+        name: macOS の署名の準備
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_PROVISIONING_PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          echo "$APPLE_PROVISIONING_PROFILE" | base64 --decode > apps/desktop/src-tauri/embedded.provisionprofile
+          # Secure Enclave の鍵をデータ保護キーチェーンに置くための権限。チーム ID はシークレットから。
+          cat > apps/desktop/src-tauri/entitlements.release.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>com.apple.application-identifier</key><string>${APPLE_TEAM_ID}.com.moontechnica.nohack</string>
+          <key>com.apple.developer.team-identifier</key><string>${APPLE_TEAM_ID}</string>
+          <key>keychain-access-groups</key><array><string>${APPLE_TEAM_ID}.com.moontechnica.nohack</string></array>
+          </dict></plist>
+          PLIST
+          mkdir -p ~/private_keys
+          echo "$APPLE_API_KEY_P8" > ~/private_keys/AuthKey_${APPLE_API_KEY}.p8
+          echo "APPLE_API_KEY_PATH=$HOME/private_keys/AuthKey_${APPLE_API_KEY}.p8" >> "$GITHUB_ENV"
+
+      - if: steps.skip.outputs.skip != 'true'
+        name: ビルドと署名
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        working-directory: apps/desktop/src-tauri
+        run: >
+          cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          --config tauri.release.conf.json
+          ${{ matrix.os == 'macos-latest' && '--config tauri.macos.release.conf.json' || '' }}
+
+      - if: steps.skip.outputs.skip != 'true'
+        name: 配布物を集める
+        shell: bash
+        run: python3 scripts/collect-release.py desktop "${{ matrix.target }}" "${{ needs.meta.outputs.version }}" dist-release
+
+      - if: steps.skip.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: dist-release/*
+          if-no-files-found: error
+
+  # Android: 署名した APK。
+  android:
+    needs: meta
+    if: needs.meta.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: NDK と Rust
+        shell: bash
+        run: |
+          sdkmanager --install "ndk;27.2.12479018" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add aarch64-linux-android
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            ~/.gradle/caches
+          key: release-android-${{ hashFiles('Cargo.lock', 'apps/android/**/*.kts') }}
+          restore-keys: release-android-
+      - name: 版をタグに合わせる
+        run: python3 scripts/set-version.py "${{ needs.meta.outputs.version }}" --android-code "${{ needs.meta.outputs.android_code }}"
+      - name: パスキーで信じるブラウザの一覧（Google が公開しているもの）
+        run: scripts/update-passkey-browsers.sh
+      - name: 共通コア
+        run: scripts/build-android-core.sh release
+      - name: 署名した APK
+        working-directory: apps/android
+        env:
+          NOHACK_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          NOHACK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          NOHACK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NOHACK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          echo "$NOHACK_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          export NOHACK_KEYSTORE="$RUNNER_TEMP/release.jks"
+          ./gradlew --no-daemon :app:assembleRelease
+      - run: python3 scripts/collect-release.py android - "${{ needs.meta.outputs.version }}" dist-release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist-release/*
+          if-no-files-found: error
+
+  # ブラウザ拡張（展開して読み込む ZIP）。
+  extension:
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/set-version.py "${{ needs.meta.outputs.version }}"
+      - run: python3 scripts/collect-release.py extension - "${{ needs.meta.outputs.version }}" dist-release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension
+          path: dist-release/*
+          if-no-files-found: error
+
+  # Linux 版はない（端末の鍵ストアの実装がまだない）。AI の窓口だけは Linux でも使えるよう単体で置く。
+  publish:
+    needs: [meta, desktop, android, extension]
+    if: always() && needs.meta.result == 'success' && needs.desktop.result == 'success' && needs.extension.result == 'success' && (needs.android.result == 'success' || needs.android.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: 自動更新の目録（latest.json）と、確認用のハッシュ
+        run: python3 scripts/collect-release.py manifest - "${{ needs.meta.outputs.version }}" artifacts --repo "${{ github.repository }}" --tag "${{ needs.meta.outputs.tag }}"
+      - name: リリースを作る
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag="${{ needs.meta.outputs.tag }}"
+          flags=(); [ "${{ needs.meta.outputs.prerelease }}" = "true" ] && flags+=(--prerelease)
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" artifacts/* --clobber
+          else
+            gh release create "$tag" artifacts/* --title "NoHack $tag" --generate-notes --notes-file scripts/release-notes.md "${flags[@]}"
+          fi
