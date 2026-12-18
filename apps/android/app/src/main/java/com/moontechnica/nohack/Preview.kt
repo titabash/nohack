@@ -9,6 +9,7 @@ import uniffi.mobile_core.DecryptRequest
 import uniffi.mobile_core.Item
 import uniffi.mobile_core.PendingApproval
 import uniffi.mobile_core.RecoveryInfo
+import uniffi.mobile_core.TotpCode
 import uniffi.mobile_core.brandIcon
 
 /**
@@ -52,6 +53,27 @@ internal fun showPreview(context: Context, name: String, model: AppModel, approv
                 item("s4", "example.com", "octo-dev@example.com", "https://example.com", passkey = true),
             ),
         )
+        // パソコンと共有の項目（解錠済み・施錠中・詳細・失敗）。
+        "list-shared" -> {
+            model.preview(Screen.List, previewItems(context).take(4))
+            shared.preview(SharedStage.Ready, open = true, sample = previewSharedItems(context))
+        }
+        "list-shared-locked" -> {
+            model.preview(Screen.List, previewItems(context).take(4))
+            shared.preview(SharedStage.Ready)
+        }
+        "shared-detail" -> {
+            val sample = previewSharedItems(context)
+            model.preview(Screen.List, previewItems(context).take(4))
+            shared.preview(SharedStage.Ready, open = true, sample = sample)
+            shared.previewDetail(sample[0], shownCode = TotpCode("482913", 21uL, 30uL))
+        }
+        "shared-detail-error" -> {
+            val sample = previewSharedItems(context)
+            model.preview(Screen.List, previewItems(context).take(4))
+            shared.preview(SharedStage.Ready, open = true, sample = sample)
+            shared.previewDetail(sample[0], fail = SharedFailure("password:${sample[0].id}", context.getString(R.string.preview_shared_offline)))
+        }
         "setup" -> model.preview(Screen.Setup)
         "locked" -> model.preview(Screen.Locked)
         "recover" -> model.preview(Screen.Recover)
@@ -141,6 +163,17 @@ internal fun previewItems(context: Context): List<Item> {
         item("s6", context.getString(R.string.preview_item_library), "A-1029384", "https://library.example.jp", icon = sampleIcon()),
         item("s7", context.getString(R.string.preview_item_portal), "taro.yamada@example-company.co.jp", "https://portal.example-company.co.jp"),
         item("s8", context.getString(R.string.preview_item_bank), "", ""),
+    )
+}
+
+/** 見本の、パソコンと共有の項目。 */
+internal fun previewSharedItems(context: Context): List<Item> {
+    fun item(id: String, title: String, user: String, url: String, totp: Boolean = false, passkey: Boolean = false) =
+        Item(id, title, user, url, totp, passkey, brandIcon(url), ByteArray(0))
+    return listOf(
+        item("c1", "AWS", "octo-admin", "https://signin.aws.amazon.com", totp = true),
+        item("c2", "Slack", "octo@example.com", "https://example.slack.com"),
+        item("c3", context.getString(R.string.preview_item_wiki), "octo", "https://wiki.example-company.co.jp"),
     )
 }
 

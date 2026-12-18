@@ -27,6 +27,14 @@ enum Preview {
         sample("9", "AWS", "octo-dev", "https://aws.amazon.com", totp: true),
     ]
 
+    /// パソコンと共有している項目の見本。
+    static let sharedItems: [Item] = [
+        sample("s1", "AWS（本番）", "octo-admin", "https://console.aws.amazon.com", totp: true),
+        sample("s2", "Figma", "sample.user@example.com", "https://figma.com"),
+        sample("s3", "Example Bank（法人口座）", "corp-0042", "https://bank.example.com", totp: true, icon: sampleIcon()),
+        sample("s4", "オフィスの Wi-Fi", "", ""),
+    ]
+
     private static func sample(_ id: String, _ title: String, _ user: String, _ url: String,
                                totp: Bool = false, passkey: Bool = false, icon: Data = Data()) -> Item {
         Item(id: id, title: title, username: user, url: url, hasTotp: totp, hasPasskey: passkey,
@@ -105,6 +113,13 @@ enum Preview {
         case "shared-request-locked": model.screen = .locked; approval.state = .paired; shared.stage = .ready; shared.requests = [request(locked: true)]; approval.sheet = true
         case "shared-request-long": model.screen = .locked; approval.state = .paired; shared.stage = .ready; shared.unlocked = true; shared.itemCount = 6; shared.requests = [request(long: true)]; approval.sheet = true
         case "badge": model.screen = .list; model.items = items; approval.state = .paired; approval.pending = pending()
+        // パソコンと共有している項目（一覧の区画・詳細・編集）。通信はしない。
+        // 共有の区画が 1 画面に収まるよう、この iPhone の項目は少なめにする。
+        case "shared-list", "shared-item", "shared-item-error", "shared-edit":
+            model.screen = .list; model.items = Array(items.prefix(3)); approval.state = .paired
+            shared.stage = .ready; shared.unlocked = true; shared.items = sharedItems; shared.itemCount = sharedItems.count
+        case "shared-list-locked":
+            model.screen = .list; model.items = Array(items.prefix(3)); approval.state = .paired; shared.stage = .ready
         default:
             // list / edit / edit-new / scanner など: 一覧を土台にする。
             model.screen = .list; model.items = items

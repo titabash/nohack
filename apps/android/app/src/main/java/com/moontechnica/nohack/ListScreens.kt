@@ -54,6 +54,7 @@ import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -199,22 +200,37 @@ private fun UpdateCard() {
     }
 }
 
+/** 題名・ユーザー名・URL のどれかに検索語を含む項目。 */
+private fun List<Item>.matching(query: String): List<Item> {
+    val q = query.trim().lowercase()
+    if (q.isEmpty()) return this
+    return filter { it.title.lowercase().contains(q) || it.username.lowercase().contains(q) || it.url.lowercase().contains(q) }
+}
+
 @Composable
-fun ListScreen(model: AppModel, approval: ApprovalModel) {
+fun ListScreen(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
     val p = LocalPalette.current
     var query by remember { mutableStateOf("") }
 
     // 書きかけは AppModel が持つ（裏に回って施錠されても残り、解錠するとここへ戻る）。
     model.draft?.let { draft ->
-        EditScreen(model, draft) { model.endDraft() }
+        EditScreen(model, remember(model) { LocalEditStore(model) }, draft) { model.endDraft() }
+        return
+    }
+    // パソコンと共有の項目の編集と詳細。
+    shared.draft?.let { draft ->
+        EditScreen(model, remember(shared) { SharedEditStore(shared) }, draft, sharedWithComputer = true) { shared.endDraft() }
+        return
+    }
+    shared.opened?.let { item ->
+        SharedDetailScreen(model, shared, item)
         return
     }
 
-    val filtered = remember(query, model.items) {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) model.items
-        else model.items.filter { it.title.lowercase().contains(q) || it.username.lowercase().contains(q) || it.url.lowercase().contains(q) }
-    }
+    val filtered = remember(query, model.items) { model.items.matching(query) }
+    // 共有の区画は、共有の準備ができているときだけ出す。
+    val sharedReady = shared.stage == SharedStage.Ready
+    val sharedFiltered = remember(query, shared.items) { shared.items.matching(query) }
 
     Column(Modifier.fillMaxSize().topGlow(380.dp, 0.75f).safeDrawingPadding()) {
         // 印と「NoHack」、右にアイコンのボタン（承認・ロック・緑の追加）。
@@ -225,13 +241,16 @@ fun ListScreen(model: AppModel, approval: ApprovalModel) {
                 fontSize = 21.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             ApprovalButton(approval)
-            BoxIconButton(Icons.Outlined.Lock, stringResource(R.string.lock_now)) { model.lockNow(manual = true) }
+            BoxIconButton(Icons.Outlined.Lock, stringResource(R.string.lock_now)) {
+                model.lockNow(manual = true)
+                shared.lock()
+            }
             BoxIconButton(Icons.Outlined.Add, stringResource(R.string.add_item), filled = true) { model.startDraft(null) }
         }
         AutofillSetupCard()
         UpdateCard()
 
-        if (model.items.isEmpty()) {
+        if (model.items.isEmpty() && !sharedReady) {
             StatusChips(approval, Modifier.padding(horizontal = 20.dp).padding(top = 10.dp))
             Column(Modifier.fillMaxSize().padding(bottom = 72.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                 GlowRing(96.dp) { Icon(Icons.Filled.Key, null, tint = p.accent, modifier = Modifier.size(40.dp)) }
@@ -242,17 +261,25 @@ fun ListScreen(model: AppModel, approval: ApprovalModel) {
         } else {
             SearchField(query, { query = it }, Modifier.padding(horizontal = 20.dp).padding(top = 6.dp))
             StatusChips(approval, Modifier.padding(horizontal = 20.dp).padding(top = 12.dp))
+            val usernameLabel = stringResource(R.string.label_username)
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = 88.dp)) {
-                item(key = "label") {
-                    SectionLabel(
-                        if (query.isBlank()) stringResource(R.string.all_items_count, model.items.size) else stringResource(R.string.search_results_count, filtered.size),
-                        Modifier.padding(start = 12.dp, top = 20.dp, bottom = 8.dp),
-                    )
+                if (model.items.isNotEmpty()) {
+                    item(key = "label") {
+                        SectionLabel(
+                            if (query.isBlank()) stringResource(R.string.all_items_count, model.items.size) else stringResource(R.string.search_results_count, filtered.size),
+                            Modifier.padding(start = 12.dp, top = 20.dp, bottom = 8.dp),
+                        )
+                    }
+                    itemsIndexed(filtered, key = { _, it -> it.id }) { _, item ->
+                        ItemRow(
+                            item, open = { model.startDraft(item) },
+                            copyUsername = { model.copy(item.username, usernameLabel, 60) },
+                            copyPassword = { model.copyPassword(item.id) }, copyCode = { model.copyCode(item.id) },
+                        )
+                    }
                 }
-                itemsIndexed(filtered, key = { _, it -> it.id }) { _, item ->
-                    ItemRow(model, item) { model.startDraft(item) }
-                }
-                if (filtered.isEmpty()) {
+                if (sharedReady) sharedSection(model, shared, sharedFiltered, query.isNotBlank())
+                if (query.isNotBlank() && filtered.isEmpty() && (!sharedReady || sharedFiltered.isEmpty())) {
                     item {
                         Column(Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                             Icon(Icons.Outlined.Search, null, tint = p.muted, modifier = Modifier.size(28.dp))
@@ -284,13 +311,18 @@ fun BarButton(icon: ImageVector, label: String, tint: Color = LocalPalette.curre
     }
 }
 
+/**
+ * 一覧の 1 行。この端末の項目と、パソコンと共有の項目で同じ見た目にする。
+ * `working` の間は、パスワードのボタンの代わりに回る輪を出す（パソコンに頼んでいる間など）。
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ItemRow(model: AppModel, item: Item, open: () -> Unit) {
+internal fun ItemRow(
+    item: Item, open: () -> Unit, copyUsername: () -> Unit, copyPassword: () -> Unit, copyCode: () -> Unit, working: Boolean = false,
+) {
     val p = LocalPalette.current
     var menu by remember { mutableStateOf(false) }
     val haptics = rememberHaptics()
-    val usernameLabel = stringResource(R.string.label_username)
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
             .combinedClickable(onClick = open, onLongClick = { haptics.tick(); menu = true }, onLongClickLabel = stringResource(R.string.open_copy_menu))
@@ -306,20 +338,50 @@ private fun ItemRow(model: AppModel, item: Item, open: () -> Unit) {
             }
             Text(item.username.ifEmpty { stringResource(R.string.no_username) }, color = Color(0xFF74838A), style = Type.foot, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (item.hasTotp) BarButton(Icons.Outlined.Pin, stringResource(R.string.copy_2fa_code), p.faint) { haptics.tick(); model.copyCode(item.id) }
-        BarButton(Icons.Outlined.Key, stringResource(R.string.copy_password), p.faint) { haptics.tick(); model.copyPassword(item.id) }
+        if (working) {
+            val asking = stringResource(R.string.shared_asking)
+            Box(Modifier.size(48.dp).semantics { contentDescription = asking }, contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(20.dp), color = p.muted, strokeWidth = 2.dp)
+            }
+        } else {
+            if (item.hasTotp) BarButton(Icons.Outlined.Pin, stringResource(R.string.copy_2fa_code), p.faint) { haptics.tick(); copyCode() }
+            BarButton(Icons.Outlined.Key, stringResource(R.string.copy_password), p.faint) { haptics.tick(); copyPassword() }
+        }
         DropdownMenu(menu, { menu = false }, containerColor = p.fill, shape = RoundedCornerShape(14.dp)) {
-            DropdownMenuItem({ Text(stringResource(R.string.copy_username)) }, enabled = item.username.isNotEmpty(), onClick = { menu = false; model.copy(item.username, usernameLabel, 60) })
-            DropdownMenuItem({ Text(stringResource(R.string.copy_password)) }, onClick = { menu = false; model.copyPassword(item.id) })
-            if (item.hasTotp) DropdownMenuItem({ Text(stringResource(R.string.copy_2fa_code)) }, onClick = { menu = false; model.copyCode(item.id) })
+            DropdownMenuItem({ Text(stringResource(R.string.copy_username)) }, enabled = item.username.isNotEmpty(), onClick = { menu = false; copyUsername() })
+            DropdownMenuItem({ Text(stringResource(R.string.copy_password)) }, enabled = !working, onClick = { menu = false; copyPassword() })
+            if (item.hasTotp) DropdownMenuItem({ Text(stringResource(R.string.copy_2fa_code)) }, enabled = !working, onClick = { menu = false; copyCode() })
         }
     }
 }
 
 // 編集
 
+/** 編集画面の読み書きの先。この端末の Vault か、パソコンと共有の Vault。 */
+internal interface EditStore {
+    val busy: Boolean
+
+    /** 既存の項目の秘密を書きかけに読み込み、項目のパスキーを返す。 */
+    suspend fun load(draft: Draft): List<PasskeyInfo>
+    suspend fun save(id: String?, form: ItemForm): Boolean
+    suspend fun delete(id: String): Boolean
+
+    /** パスキーを消して、残りを返す。消せなければ null。 */
+    suspend fun removePasskey(itemId: String, credentialId: ByteArray): List<PasskeyInfo>?
+}
+
+/** この端末の Vault（AppModel）。 */
+private class LocalEditStore(private val model: AppModel) : EditStore {
+    override val busy get() = model.busy
+    override suspend fun load(draft: Draft) = model.loadDraft()
+    override suspend fun save(id: String?, form: ItemForm) = model.save(id, form)
+    override suspend fun delete(id: String) = model.delete(id)
+    override suspend fun removePasskey(itemId: String, credentialId: ByteArray) =
+        if (model.removePasskey(itemId, credentialId)) model.passkeys(itemId) else null
+}
+
 @Composable
-private fun EditScreen(model: AppModel, draft: Draft, close: () -> Unit) {
+internal fun EditScreen(model: AppModel, store: EditStore, draft: Draft, sharedWithComputer: Boolean = false, close: () -> Unit) {
     val p = LocalPalette.current
     val scope = rememberCoroutineScope()
     val item = draft.item
@@ -339,7 +401,7 @@ private fun EditScreen(model: AppModel, draft: Draft, close: () -> Unit) {
     }
 
     // 既存の項目は、編集画面を開いたときにだけ秘密を読み込む。
-    LaunchedEffect(draft) { passkeys = model.loadDraft() }
+    LaunchedEffect(draft) { passkeys = store.load(draft) }
 
     if (scanning) {
         QrScannerScreen(onScan = { adopt(it); scanning = false }, cancel = { scanning = false })
@@ -353,8 +415,8 @@ private fun EditScreen(model: AppModel, draft: Draft, close: () -> Unit) {
             leading = { LinkButton(stringResource(R.string.cancel), onClick = close) },
             trailing = {
                 // 既存の項目は、秘密を読み込めるまで保存させない（空のパスワード・メモ・2FA で上書きしないため）。
-                LinkButton(stringResource(R.string.save), color = p.accent, enabled = !model.busy && draft.title.isNotBlank() && draft.loaded) {
-                    scope.launch { if (model.save(item?.id, ItemForm(draft.title, draft.username, draft.url, draft.password, draft.notes, draft.totp))) close() }
+                LinkButton(stringResource(R.string.save), color = p.accent, enabled = !store.busy && draft.title.isNotBlank() && draft.loaded) {
+                    scope.launch { if (store.save(item?.id, ItemForm(draft.title, draft.username, draft.url, draft.password, draft.notes, draft.totp))) close() }
                 }
             },
         )
@@ -362,10 +424,15 @@ private fun EditScreen(model: AppModel, draft: Draft, close: () -> Unit) {
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(22.dp),
         ) {
+            if (sharedWithComputer) {
+                // 共有の項目は、パソコンにも同じ変更が届く。秘密の読み込みにはパソコンの協力が要る。
+                StatusChip(Icons.Outlined.Laptop, stringResource(R.string.shared_section))
+                if (!draft.loaded && !draft.loadFailed) WaitingRow(stringResource(R.string.shared_asking))
+            }
             if (draft.loadFailed) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Notice(stringResource(R.string.secret_load_failed))
-                    LinkButton(stringResource(R.string.load_again), color = p.accent, enabled = !model.busy) { scope.launch { passkeys = model.loadDraft() } }
+                    Notice(draft.loadError ?: stringResource(R.string.secret_load_failed))
+                    LinkButton(stringResource(R.string.load_again), color = p.accent, enabled = !store.busy) { scope.launch { passkeys = store.load(draft) } }
                 }
             }
             Group {
@@ -405,12 +472,12 @@ private fun EditScreen(model: AppModel, draft: Draft, close: () -> Unit) {
 
     if (confirmDelete && item != null) {
         Confirm(stringResource(R.string.confirm_delete_item), null, stringResource(R.string.delete), { confirmDelete = false }) {
-            scope.launch { if (model.delete(item.id)) close() }
+            scope.launch { if (store.delete(item.id)) close() }
         }
     }
     removing?.let { info ->
         Confirm(stringResource(R.string.confirm_delete_passkey), stringResource(R.string.confirm_delete_passkey_text), stringResource(R.string.delete), { removing = null }) {
-            scope.launch { if (item != null && model.removePasskey(item.id, info.credentialId)) passkeys = model.passkeys(item.id) }
+            scope.launch { if (item != null) store.removePasskey(item.id, info.credentialId)?.let { passkeys = it } }
         }
     }
 }
@@ -431,7 +498,7 @@ fun Confirm(title: String, text: String?, action: String, dismiss: () -> Unit, a
 
 /** 入力欄をまとめる枠。 */
 @Composable
-private fun Group(header: String? = null, footer: String? = null, content: @Composable () -> Unit) {
+internal fun Group(header: String? = null, footer: String? = null, content: @Composable () -> Unit) {
     val p = LocalPalette.current
     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
         if (header != null) Text(header, Modifier.padding(start = 6.dp).semantics { heading() }, color = p.faint, style = Type.label)
@@ -441,7 +508,7 @@ private fun Group(header: String? = null, footer: String? = null, content: @Comp
 }
 
 @Composable
-private fun Line() = HorizontalDivider(Modifier.padding(start = 14.dp), color = LocalPalette.current.line)
+internal fun Line() = HorizontalDivider(Modifier.padding(start = 14.dp), color = LocalPalette.current.line)
 
 @Composable
 private fun Field(
@@ -473,7 +540,7 @@ private fun Field(
 
 /** 枠の中の、押せる行。 */
 @Composable
-private fun Action(text: String, icon: ImageVector, color: Color = LocalPalette.current.text, strong: Boolean = false, onClick: () -> Unit) {
+internal fun Action(text: String, icon: ImageVector, color: Color = LocalPalette.current.text, strong: Boolean = false, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).heightIn(min = 52.dp).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(icon, null, tint = if (color == LocalPalette.current.text) LocalPalette.current.accent else color, modifier = Modifier.size(20.dp))
         Text(text, Modifier.padding(start = 12.dp, top = 12.dp, bottom = 12.dp), color = color, style = Type.body, fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal)

@@ -267,7 +267,25 @@
     <string name="app_signature">Couldn\'t verify the app\'s signature.</string>
     <string name="app_not_vouched">%1$s doesn\'t list this app (%2$s) as its own.</string>
 
+    <!-- パソコンと共有の項目 -->
+    <string name="edit">Edit</string>
+    <string name="shared_section">Shared with your computer</string>
+    <string name="shared_section_count">Shared with your computer · %1$d</string>
+    <string name="shared_add">Add</string>
+    <string name="shared_add_desc">Add an item shared with your computer</string>
+    <string name="shared_unlock_title">Open shared passwords</string>
+    <string name="shared_unlock_text">Verify it\'s you to see the items shared with your computer.</string>
+    <string name="shared_empty">No shared items yet. Items you add here also appear on your computer.</string>
+    <string name="shared_asking">Asking your computer…</string>
+    <string name="shared_show_code">Show 2FA code</string>
+    <string name="shared_code_left">%1$ds left</string>
+    <string name="shared_open_site">Open website</string>
+    <string name="shared_detail_note">Passwords and 2FA codes open with your computer\'s help, so NoHack needs to be running on it. Changes also appear on your computer right away.</string>
+    <string name="shared_delete_text">It will also be deleted from your computer.</string>
+
     <!-- 検証用の見本（確認用のビルドだけで出る） -->
+    <string name="preview_shared_offline">Cannot reach your computer. Check that NoHack is running on it.</string>
+    <string name="preview_item_wiki">Team wiki</string>
     <string name="preview_fill_summary">Fill GitHub (octo-dev) on https://github.com</string>
     <string name="preview_agent_summary">AI agent (claude-code) request: sign in to https://github.com as GitHub (octo-dev) (fill username, password, and 2FA code)</string>
     <string name="preview_admin_summary">Register new device “Pixel 9” as an approver</string>

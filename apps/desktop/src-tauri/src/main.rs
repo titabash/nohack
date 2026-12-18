@@ -185,6 +185,8 @@ struct Status {
     /// 施錠中に、AI エージェントがログインを頼んで解錠を待っている。エージェントが名乗った名前。
     #[serde(skip_serializing_if = "Option::is_none")]
     unlock_wanted: Option<String>,
+    /// 項目が変わった回数。増えたら、画面は一覧を読み直す（他の端末からの取り込みを含む）。
+    items_rev: u64,
 }
 
 #[derive(Serialize)]
@@ -246,6 +248,7 @@ fn status(state: State<'_, AppState>) -> Status {
             link: link_brief(&state),
             unlock_wanted: state.unlock_wanted.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             mode: if ready { "shared" } else { "pairing" },
+            items_rev: shared.changes(),
             // 分散モードでは、他の端末がバックアップの役割を持つ。
             backup: "off",
             backup_found: false,
@@ -265,6 +268,8 @@ fn status(state: State<'_, AppState>) -> Status {
         link: link_brief(&state),
         unlock_wanted: state.unlock_wanted.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         mode: if exists { "standard" } else { "none" },
+        // 1 台だけの Vault は、この画面からしか変わらない（画面が自分で読み直す）。
+        items_rev: 0,
         pairing: None,
         backup: *state.backup_state.lock().unwrap_or_else(|e| e.into_inner()),
         backup_found: !exists && state.backup_dir.as_deref().is_some_and(|dir| backup::newest_in_dir(dir).is_some()),
@@ -1541,6 +1546,17 @@ fn main() {
                 }
             });
 
+            // 他の端末から「項目が変わった」が届いたら、すぐ取り込む（定期の取り込みは上の見回りが続ける）。
+            let handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                match handle.state::<AppState>().shared_ready() {
+                    Some(shared) => {
+                        shared.wait_and_pull(Duration::from_secs(2));
+                    }
+                    None => std::thread::sleep(Duration::from_secs(2)),
+                }
+            });
+
             // ブラウザ拡張からの要求の受け口。作れなくてもアプリ本体は動かす。
             let handle = app.handle().clone();
             let allowed = vec![browser_protocol::extension_origin(browser_protocol::DEV_EXTENSION_ID)];
@@ -1680,7 +1696,7 @@ mod tests {
 
         // 初回: Vault がない
         let status: Value = call(&w, "status", json!({})).unwrap();
-        assert_eq!(status, json!({ "exists": false, "unlocked": false, "approval": null, "link": { "strict": false, "devices": 0 }, "mode": "none", "pairing": null, "backup": "off", "backup_found": false }));
+        assert_eq!(status, json!({ "exists": false, "unlocked": false, "approval": null, "link": { "strict": false, "devices": 0 }, "mode": "none", "pairing": null, "backup": "off", "backup_found": false, "items_rev": 0 }));
 
         // 作成すると復旧断片が 3 個返り、解錠済みになる
         // 作成すると、復旧断片 3 個のうち 1 個は端末に預けられ、控えるのは 2 個になる
@@ -1689,7 +1705,7 @@ mod tests {
         let shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
         assert_eq!(shares.len(), 2);
         let status: Value = call(&w, "status", json!({})).unwrap();
-        assert_eq!(status, json!({ "exists": true, "unlocked": true, "approval": null, "link": { "strict": false, "devices": 0 }, "mode": "standard", "pairing": null, "backup": "off", "backup_found": false }));
+        assert_eq!(status, json!({ "exists": true, "unlocked": true, "approval": null, "link": { "strict": false, "devices": 0 }, "mode": "standard", "pairing": null, "backup": "off", "backup_found": false, "items_rev": 0 }));
 
         // 追加 → 一覧（一覧にパスワードは含まれない）
         let form = json!({ "title": " GitHub ", "username": "tester", "url": "https://github.com", "password": "first-password", "notes": "memo" });
@@ -1888,7 +1904,7 @@ mod tests {
         drop(b);
         drop(app_b);
         let (_app_b, b) = device(&root.join("b"));
-        assert_eq!(status(&b), json!({ "exists": true, "unlocked": false, "approval": null, "link": { "strict": false, "devices": 0 }, "mode": "shared", "pairing": null, "backup": "off", "backup_found": false }));
+        assert_eq!(status(&b), json!({ "exists": true, "unlocked": false, "approval": null, "link": { "strict": false, "devices": 0 }, "mode": "shared", "pairing": null, "backup": "off", "backup_found": false, "items_rev": 0 }));
         call::<()>(&b, "unlock", json!({})).unwrap();
         let (password, _): (String, String) = call(&b, "reveal_item", json!({ "id": id })).unwrap();
         assert_eq!(password, "hunter2");

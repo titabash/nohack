@@ -168,7 +168,12 @@ pub struct SharedDevice {
     rt: tokio::runtime::Runtime,
     running: Mutex<Option<Arc<Running>>>,
     queue: Arc<Queue>,
+    /// 最後に全部の端末から取り込んだ時刻。変更は知らせで届くので、定期の取り込みは間を空ける。
+    last_pull: Mutex<Option<Instant>>,
 }
+
+/// 定期の取り込みの間隔。知らせが届かなかったときの取りこぼしを、この間隔で拾う。
+const PULL_INTERVAL: Duration = Duration::from_secs(15);
 
 impl SharedDevice {
     fn db(&self) -> PathBuf {
@@ -197,6 +202,12 @@ impl SharedDevice {
         }
     }
 
+    /// 項目を変えたことを他の端末に知らせる。待たない（届かなければ、相手の定期の取り込みで伝わる）。
+    fn announce_change(&self, running: &Running, peers: Vec<DeviceId>) {
+        let mut network = self.network(running);
+        std::thread::spawn(move || sync_engine::notify_peers(&mut network, &peers));
+    }
+
     fn persist(&self, running: &Running) {
         let mut node = lock(&running.node);
         node.ensure_default_grants(&default_grant());
@@ -223,7 +234,7 @@ impl SharedDevice {
             .enable_all()
             .build()
             .map_err(|_| failed(i18n::tr!("通信の準備に失敗しました。", "Could not prepare the connection.")))?;
-        Ok(Arc::new(Self { dir, rt, running: Mutex::new(None), queue: Arc::new(Queue::default()) }))
+        Ok(Arc::new(Self { dir, rt, running: Mutex::new(None), queue: Arc::new(Queue::default()), last_pull: Mutex::new(None) }))
     }
 
     /// この端末の鍵が保存されているか（アプリの起動時に、続きから始めるかの判断に使う）。
@@ -326,13 +337,23 @@ impl SharedDevice {
         }
     }
 
-    /// 定期的に呼ぶ: 状態の保存と、パソコンからの項目の取り込み。取り込んだ件数を返す。
+    /// 定期的に呼ぶ: 状態の保存と、他の端末からの項目の取り込み。取り込んだ件数を返す。
+    /// 取り込みは、解錠して最初の 1 回と、その後は約 15 秒ごと（変更は知らせで先に届く）。
     pub fn tick(&self) -> u32 {
         let Some(running) = lock(&self.running).clone() else { return 0 };
         self.persist(&running);
         let Ok(ctx) = self.context(&running) else { return 0 };
         if !lock(&running.vault).is_unlocked() {
+            // 施錠中は取り込まない。次に解錠したら、すぐ取り込む。
+            *lock(&self.last_pull) = None;
             return 0;
+        }
+        {
+            let mut last = lock(&self.last_pull);
+            if last.is_some_and(|at| at.elapsed() < PULL_INTERVAL) {
+                return 0;
+            }
+            *last = Some(Instant::now());
         }
         let mut network = self.network(&running);
         let mut imported = 0;
@@ -382,21 +403,73 @@ impl SharedDevice {
         Ok(ItemSecret { password: secret.password.clone(), notes: secret.notes.clone(), totp: secret.totp.clone() })
     }
 
-    /// 項目を追加（`id` なし）または置き換える。パソコンには、次の取り込みで伝わる。
+    /// 項目の確認コード（2FA）。設定の秘密は、パスワードと同じく他の端末の協力で開き、
+    /// コードはこの端末で計算する。
+    pub fn totp_code(&self, id: String) -> Result<crate::TotpCode, MobileError> {
+        let secret = self.reveal(id)?;
+        if secret.totp.is_empty() {
+            return Err(failed(i18n::tr!("この項目には 2FA が設定されていません。", "This item has no 2FA set up.")));
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let code = totp::Totp::parse(&secret.totp)
+            .map_err(|_| failed(i18n::tr!("2FA の設定を読めません。", "Could not read the 2FA setup.")))?
+            .at(now);
+        Ok(crate::TotpCode { code: code.code, seconds_left: code.seconds_left, period: code.period })
+    }
+
+    /// 項目を追加（`id` なし）または置き換える。他の端末にはすぐ知らせる（届かなければ、相手の
+    /// 定期の取り込みで伝わる）。
     pub fn save(&self, id: Option<String>, form: ItemForm) -> Result<(), MobileError> {
         let running = self.running()?;
         let ctx = self.context(&running)?;
         let input = input(form)?;
-        let vault = lock(&running.vault);
-        match id {
-            Some(id) => vault.update(&ctx, &id, &input, &mut OsRng),
-            None => vault.add(&ctx, &input, &mut OsRng).map(|_| ()),
+        {
+            let vault = lock(&running.vault);
+            match id {
+                Some(id) => vault.update(&ctx, &id, &input, &mut OsRng),
+                None => vault.add(&ctx, &input, &mut OsRng).map(|_| ()),
+            }
+            .map_err(sync_error)?;
         }
-        .map_err(sync_error)
+        self.announce_change(&running, ctx.peers);
+        Ok(())
     }
 
     pub fn delete(&self, id: String) -> Result<(), MobileError> {
-        lock(&self.running()?.vault).delete(&id).map_err(sync_error)
+        let running = self.running()?;
+        let ctx = self.context(&running)?;
+        lock(&running.vault).delete(&id).map_err(sync_error)?;
+        self.announce_change(&running, ctx.peers);
+        Ok(())
+    }
+
+
+    /// 他の端末から「項目が変わった」が届くまで最大 `timeout_ms` 待ち、届いたら知らせてきた端末から
+    /// すぐ取り込む。取り込んだ件数を返す。画面を開いている間、裏のスレッドで繰り返し呼ぶ。
+    /// 施錠中や、まだ始めていないときは、待つだけで取り込まない。
+    pub fn wait_for_changes(&self, timeout_ms: u64) -> u32 {
+        let timeout = std::time::Duration::from_millis(timeout_ms.min(60_000));
+        let Some(running) = lock(&self.running).clone() else {
+            std::thread::sleep(timeout);
+            return 0;
+        };
+        let from = running.p2p.wait_for_changes(timeout);
+        if from.is_empty() || !lock(&running.vault).is_unlocked() {
+            return 0;
+        }
+        let Ok(ctx) = self.context(&running) else { return 0 };
+        let mut network = self.network(&running);
+        let imported: usize = from
+            .iter()
+            .filter(|peer| ctx.peers.contains(peer))
+            .map(|peer| sync_engine::shared::pull_shared(&running.vault, &ctx, &mut network, peer).unwrap_or(0))
+            .sum();
+        imported as u32
+    }
+
+    /// 項目が変わった回数（この端末での変更と、取り込み）。増えていたら一覧を読み直す。
+    pub fn changes(&self) -> u64 {
+        lock(&self.running).clone().map_or(0, |running| lock(&running.vault).changes())
     }
 
     /// 確認を待っている依頼。

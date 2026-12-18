@@ -10,6 +10,7 @@
 //! 他の端末が応じた項目しか取り出せない。
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use rand_core::{CryptoRng, RngCore};
@@ -59,6 +60,9 @@ pub struct SharedVault {
     index_secret: Option<Zeroizing<Scalar>>,
     /// 施錠した回数。通信を待つ間に施錠されたことを、後から確かめるために使う。
     locks: u64,
+    /// 項目が変わった回数（この端末での書き込みと、他の端末からの取り込み）。画面の一覧を
+    /// 読み直すかどうかを決めるためだけに使う。保存はしない。
+    changes: AtomicU64,
 }
 
 /// 相手の一覧の 1 件。`rank` は、古い版の相手からは得られない。
@@ -100,7 +104,18 @@ impl Access for Mutex<SharedVault> {
 
 impl SharedVault {
     pub fn new(store: Store) -> Self {
-        Self { store, index_secret: None, locks: 0 }
+        Self { store, index_secret: None, locks: 0, changes: AtomicU64::new(0) }
+    }
+
+    /// 項目が変わった回数。増えていたら、一覧を読み直す。
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
+    fn changed(&self, by: u64) {
+        if by > 0 {
+            self.changes.fetch_add(by, Ordering::Relaxed);
+        }
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -152,6 +167,7 @@ impl SharedVault {
         let id = records::new_id(rng);
         let row = records::seal(&keys(ctx), &id, 1, ctx.key_epoch, input, rng).map_err(vault_error)?;
         self.store.put_record(&row).map_err(storage_error)?;
+        self.changed(1);
         Ok(id)
     }
 
@@ -167,7 +183,9 @@ impl SharedVault {
         let current = self.live_row(id)?;
         let version = next_version(current.version)?;
         let row = records::seal(&keys(ctx), id, version, ctx.key_epoch, input, rng).map_err(vault_error)?;
-        self.store.put_record(&row).map_err(storage_error)
+        self.store.put_record(&row).map_err(storage_error)?;
+        self.changed(1);
+        Ok(())
     }
 
     /// 項目を削除する。削除の印を残し、同期で他の端末にも伝わる。
@@ -176,7 +194,9 @@ impl SharedVault {
         let row = self.live_row(id)?;
         let tombstone =
             RecordRow { version: next_version(row.version)?, deleted: true, meta: Vec::new(), secret: Vec::new(), ..row };
-        self.store.put_record(&tombstone).map_err(storage_error)
+        self.store.put_record(&tombstone).map_err(storage_error)?;
+        self.changed(1);
+        Ok(())
     }
 
     /// 一覧。端末単独で開ける。
@@ -304,6 +324,7 @@ impl SharedVault {
                 imported += 1;
             }
         }
+        self.changed(imported as u64);
         Ok(imported)
     }
 }

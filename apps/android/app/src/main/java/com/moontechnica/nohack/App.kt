@@ -94,6 +94,17 @@ class MainActivity : FragmentActivity() {
         model.becameActive()
     }
 
+    override fun onResume() {
+        super.onResume()
+        // 前面にいる間だけ、パソコンでの変更をすぐ受け取る。
+        shared.resume()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        shared.pause()
+    }
+
     override fun onStop() {
         super.onStop()
         // 裏に回ったら、すぐ施錠する（画面の回転などでは施錠しない）。

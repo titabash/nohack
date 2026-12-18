@@ -83,7 +83,7 @@ fun Root(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
             is Screen.Shares -> SharesScreen(model, screen.info)
             Screen.Locked -> LockedScreen(model, approval)
             Screen.Recover -> RecoverScreen(model)
-            Screen.List -> ListScreen(model, approval)
+            Screen.List -> ListScreen(model, approval, shared)
         }
         // パソコンの承認。Vault を解錠していなくても使える。下からそっと出す。
         AnimatedVisibility(
@@ -97,6 +97,9 @@ fun Root(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ToastSlot(model.error) { Toast(it, isError = true) { model.error = null } }
+            // 共有の項目の失敗。詳細の画面では、その操作の下に出すので、ここには出さない。
+            val sharedInline = shared.draft == null && shared.opened != null
+            ToastSlot(shared.failure?.text?.takeIf { model.screen == Screen.List && !sharedInline }) { Toast(it, isError = true) { shared.failure = null } }
             // コピーの知らせは、OS が左下に出すクリップボードの小窓に隠れないように、少し上に出す。
             ToastSlot(model.notice) { Box(Modifier.padding(bottom = 84.dp)) { Toast(it, isError = false) } }
         }

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use hardware_security::{KeyProtection, PlatformKeys};
 use i18n::tr;
@@ -415,16 +416,49 @@ impl SharedMode {
 
     pub fn save_item(&self, id: Option<&str>, input: &ItemInput) -> Result<(), String> {
         let ctx = self.context()?;
-        let vault = lock(&self.vault);
-        match id {
-            Some(id) => vault.update(&ctx, id, input, &mut OsRng),
-            None => vault.add(&ctx, input, &mut OsRng).map(|_| ()),
+        {
+            let vault = lock(&self.vault);
+            match id {
+                Some(id) => vault.update(&ctx, id, input, &mut OsRng),
+                None => vault.add(&ctx, input, &mut OsRng).map(|_| ()),
+            }
+            .map_err(message)?;
         }
-        .map_err(message)
+        self.announce_change(ctx.peers);
+        Ok(())
     }
 
     pub fn delete_item(&self, id: &str) -> Result<(), String> {
-        lock(&self.vault).delete(id).map_err(message)
+        let ctx = self.context()?;
+        lock(&self.vault).delete(id).map_err(message)?;
+        self.announce_change(ctx.peers);
+        Ok(())
+    }
+
+    /// 項目を変えたことを他の端末に知らせる。待たない（届かなくても、相手の定期の取り込みで追いつく）。
+    fn announce_change(&self, peers: Vec<DeviceId>) {
+        let mut network = self.network();
+        std::thread::spawn(move || sync_engine::notify_peers(&mut network, &peers));
+    }
+
+    /// 他の端末から「項目が変わった」が届くまで最大 `timeout` 待ち、届いたら知らせてきた端末から
+    /// すぐ取り込む。取り込んだ件数を返す。非同期ランタイムの外のスレッドから呼ぶこと。
+    pub fn wait_and_pull(&self, timeout: Duration) -> usize {
+        let from = self.p2p.wait_for_changes(timeout);
+        if from.is_empty() || !self.is_unlocked() {
+            return 0;
+        }
+        let Ok(ctx) = self.context() else { return 0 };
+        let mut network = self.network();
+        from.iter()
+            .filter(|peer| ctx.peers.contains(peer))
+            .map(|peer| pull_shared(&self.vault, &ctx, &mut network, peer).unwrap_or(0))
+            .sum()
+    }
+
+    /// 項目が変わった回数（この端末での変更と、取り込み）。画面が一覧を読み直すために使う。
+    pub fn changes(&self) -> u64 {
+        lock(&self.vault).changes()
     }
 
     /// パスワードとメモを開く。他の端末 1 台の協力が要る。
@@ -617,6 +651,55 @@ mod tests {
         drop(stalled);
         assert_eq!(syncing.join().unwrap(), 2);
         assert_eq!(b.list().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_change_on_one_device_reaches_the_other_right_away() {
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
+            return;
+        }
+        let root = PathBuf::from(format!("/tmp/nh-shared-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b) = (device(&root, "a"), device(&root, "b"));
+        a.propose(&[b.pairing_code()]).unwrap();
+        b.accept_proposal().unwrap();
+        a.create_keys().unwrap();
+        wait_until("b has the keys", || b.is_ready());
+        b.unlock().unwrap();
+
+        // a で保存すると、b の待ちがすぐ起きて取り込む（定期の取り込みは待たない）。
+        let before = b.changes();
+        let waiting = {
+            let b = Arc::clone(&b);
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                (b.wait_and_pull(Duration::from_secs(10)), started.elapsed())
+            })
+        };
+        let item = ItemInput { title: "GitHub".into(), username: "tester".into(), url: "https://github.com".into(), password: "hunter2".into(), notes: String::new(), totp: String::new() };
+        a.save_item(None, &item).unwrap();
+        let (imported, waited) = waiting.join().unwrap();
+        assert_eq!(imported, 1);
+        assert!(waited < Duration::from_secs(3), "{waited:?}");
+        assert_eq!(b.list().unwrap()[0].title, "GitHub");
+        assert!(b.changes() > before);
+
+        // 逆向き（b で消す → a に届く）も同じ。
+        let id = b.list().unwrap()[0].id.clone();
+        let waiting = {
+            let a = Arc::clone(&a);
+            std::thread::spawn(move || a.wait_and_pull(Duration::from_secs(10)))
+        };
+        b.delete_item(&id).unwrap();
+        assert_eq!(waiting.join().unwrap(), 1);
+        assert!(a.list().unwrap().is_empty());
+
+        // 知らせが来なければ、待ちは時間どおりに終わり、何も取り込まない。
+        let started = Instant::now();
+        assert_eq!(a.wait_and_pull(Duration::from_millis(300)), 0);
+        assert!(started.elapsed() >= Duration::from_millis(250));
         let _ = std::fs::remove_dir_all(&root);
     }
 

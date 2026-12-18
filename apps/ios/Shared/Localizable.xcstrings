@@ -664,6 +664,22 @@
         }
       }
     },
+    "この iPhone": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This iPhone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この iPhone"
+          }
+        }
+      }
+    },
     "この iPhone のコードの QR": {
       "localizations": {
         "en": {
@@ -1272,6 +1288,22 @@
         }
       }
     },
+    "サイトを開く": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Website"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サイトを開く"
+          }
+        }
+      }
+    },
     "セットアップキーを入力する": {
       "localizations": {
         "en": {
@@ -1544,6 +1576,38 @@
         }
       }
     },
+    "パソコンからも削除されます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "It will also be deleted from your computer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンからも削除されます。"
+          }
+        }
+      }
+    },
+    "パソコンから読み込んでいます": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading from your computer"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンから読み込んでいます"
+          }
+        }
+      }
+    },
     "パソコンでの確認を待っています": {
       "localizations": {
         "en": {
@@ -1556,6 +1620,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "パソコンでの確認を待っています"
+          }
+        }
+      }
+    },
+    "パソコンでも使えるようになります。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can also use it on your computer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンでも使えるようになります。"
           }
         }
       }
@@ -1636,6 +1716,70 @@
           "stringUnit": {
             "state": "translated",
             "value": "パソコンとの登録が完了しました。"
+          }
+        }
+      }
+    },
+    "パソコンと共有": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared with Computer"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンと共有"
+          }
+        }
+      }
+    },
+    "パソコンと共有している項目を、Face ID で開きます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open the items shared with your computer with Face ID."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンと共有している項目を、Face ID で開きます。"
+          }
+        }
+      }
+    },
+    "パソコンと共有する項目です。保存すると、パソコンにもすぐ反映されます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This item is shared with your computer. When you save, the change appears there right away."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンと共有する項目です。保存すると、パソコンにもすぐ反映されます。"
+          }
+        }
+      }
+    },
+    "パソコンと共有する項目を追加します": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adds an item shared with your computer"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンと共有する項目を追加します"
           }
         }
       }
@@ -1844,6 +1988,38 @@
         }
       }
     },
+    "パソコンの返事を待っています": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for your computer"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンの返事を待っています"
+          }
+        }
+      }
+    },
+    "パソコンの返事を待っています…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for your computer…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンの返事を待っています…"
+          }
+        }
+      }
+    },
     "パソコン側の登録は、パソコンの設定で失効してください。": {
       "localizations": {
         "en": {
@@ -1988,6 +2164,22 @@
         }
       }
     },
+    "ログイン情報": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-In Details"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ログイン情報"
+          }
+        }
+      }
+    },
     "ログイン情報を追加すると、ここに並びます。": {
       "localizations": {
         "en": {
@@ -2048,6 +2240,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "ロックを解除してください。"
+          }
+        }
+      }
+    },
+    "ロックを解除して表示": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock to Show"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ロックを解除して表示"
           }
         }
       }
@@ -2300,6 +2508,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "共有している項目: %lld 件"
+          }
+        }
+      }
+    },
+    "共有の項目を編集": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Shared Item"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有の項目を編集"
+          }
+        }
+      }
+    },
+    "共有の項目を追加": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Shared Item"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有の項目を追加"
           }
         }
       }
@@ -2998,6 +3238,22 @@
         }
       }
     },
+    "確認コードを表示": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Verification Code"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認コードを表示"
+          }
+        }
+      }
+    },
     "確認コードを見比べてください": {
       "localizations": {
         "en": {
@@ -3074,6 +3330,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "続ける"
+          }
+        }
+      }
+    },
+    "編集": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編集"
           }
         }
       }
@@ -3314,6 +3586,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "隠す"
+          }
+        }
+      }
+    },
+    "非表示": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hidden"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "非表示"
           }
         }
       }

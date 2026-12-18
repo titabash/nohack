@@ -6,19 +6,30 @@ struct ListView: View {
     @EnvironmentObject var shared: SharedModel
     @State private var query = ""
     @FocusState private var searching: Bool
+    /// 開いている共有の項目（詳細の画面）。
+    @State private var openShared: String?
 
-    private var filtered: [Item] {
+    private func matching(_ items: [Item]) -> [Item] {
         let q = query.lowercased()
-        guard !q.isEmpty else { return model.items }
-        return model.items.filter {
+        guard !q.isEmpty else { return items }
+        return items.filter {
             $0.title.lowercased().contains(q) || $0.username.lowercased().contains(q) || $0.url.lowercased().contains(q)
         }
+    }
+
+    private var filtered: [Item] { matching(model.items) }
+    private var sharedFiltered: [Item] { matching(shared.items) }
+    /// パソコンと共有している項目の区画を出すか（パソコンと鍵を分けて持っているとき）。
+    private var showShared: Bool { shared.stage == .ready }
+    /// 検索して、どちらの区画にも一致する項目がない。
+    private var noMatch: Bool {
+        !query.isEmpty && filtered.isEmpty && (!showShared || (shared.unlocked && sharedFiltered.isEmpty))
     }
 
     var body: some View {
         NavigationStack {
             Group {
-                if model.items.isEmpty {
+                if model.items.isEmpty && !showShared {
                     VStack(spacing: 0) {
                         header.padding(.horizontal, 20).padding(.top, 8)
                         Spacer()
@@ -54,18 +65,21 @@ struct ListView: View {
                             }
                         } header: {
                             if !filtered.isEmpty {
-                                SectionLabel(text: query.isEmpty ? "すべての項目" : "検索結果", count: filtered.count)
+                                SectionLabel(text: showShared ? "この iPhone" : (query.isEmpty ? "すべての項目" : "検索結果"), count: filtered.count)
                                     .padding(.leading, 4).padding(.top, 10)
                             }
                         }
                         .listSectionSeparator(.hidden)
+                        if showShared && !(shared.unlocked && !query.isEmpty && sharedFiltered.isEmpty) {
+                            SharedListSection(items: sharedFiltered, searching: !query.isEmpty) { openShared = $0.id }
+                        }
                     }
                     .listStyle(.plain)
                     .environment(\.defaultMinListHeaderHeight, 1)
                     .scrollContentBackground(.hidden)
                     .scrollDismissesKeyboard(.immediately)
                     .overlay {
-                        if filtered.isEmpty {
+                        if noMatch {
                             VStack(spacing: 6) {
                                 Image(systemName: "magnifyingglass").font(.title2).foregroundStyle(Brand.faint)
                                 Text("一致する項目がありません").font(.subheadline.weight(.medium)).foregroundStyle(Brand.text).padding(.top, 6)
@@ -84,9 +98,12 @@ struct ListView: View {
             // 書きかけは AppModel が持つ（裏に回って施錠されても残り、解錠するとここへ戻る）。
             // 閉じるのは、編集画面が `endDraft()` を呼んだときだけ。
             .sheet(item: Binding(get: { model.draft }, set: { _ in })) { draft in EditView(draft: draft) }
-            .refreshable { await model.reload() }
+            .navigationDestination(item: $openShared) { id in SharedItemView(id: id) }
+            .refreshable { await model.reload(); await shared.reloadIfChanged() }
             #if DEBUG
             .task {
+                if Preview.name == "shared-item" || Preview.name == "shared-item-error" { openShared = Preview.sharedItems[0].id }
+                if Preview.name == "shared-edit" { model.startDraft(Preview.sharedItems[0], shared: true) }
                 if Preview.name == "edit" { model.startDraft(Preview.items[0]) }
                 if Preview.name == "edit-new" || Preview.name == "scanner" { model.startDraft(nil) }
             }
@@ -149,7 +166,10 @@ struct ListView: View {
 
 struct Row: View {
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject var sharedModel: SharedModel
     let item: Item
+    /// パソコンと共有している項目か（秘密はパソコンの協力を得て開く）。
+    var shared = false
     let open: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -174,16 +194,22 @@ struct Row: View {
                 }
             }
             Spacer(minLength: 4)
-            if item.hasTotp {
-                Button {
-                    Task { await model.copyCode(item.id) }
-                } label: { Image(systemName: "number").font(.system(size: 16, weight: .semibold)).frame(width: 44, height: 44).contentShape(Rectangle()) }
+            if working {
+                // 共有の項目は、パソコンの返事を待つ間（数秒かかることがある）、進み具合を出す。
+                ProgressView().tint(Brand.brandText).frame(width: 44, height: 44)
+                    .accessibilityLabel("パソコンの返事を待っています")
+            } else {
+                if item.hasTotp {
+                    Button(action: copyCode) {
+                        Image(systemName: "number").font(.system(size: 16, weight: .semibold)).frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
                     .buttonStyle(.borderless).foregroundStyle(Brand.muted).accessibilityLabel("確認コードをコピー")
-            }
-            Button {
-                Task { await model.copyPassword(item.id) }
-            } label: { Image(systemName: "key").font(.system(size: 16, weight: .semibold)).frame(width: 44, height: 44).contentShape(Rectangle()) }
+                }
+                Button(action: copyPassword) {
+                    Image(systemName: "key").font(.system(size: 16, weight: .semibold)).frame(width: 44, height: 44).contentShape(Rectangle())
+                }
                 .buttonStyle(.borderless).foregroundStyle(Brand.muted).accessibilityLabel("パスワードをコピー")
+            }
         }
         .padding(.vertical, 7).padding(.leading, 8)
         .contentShape(Rectangle())
@@ -191,14 +217,37 @@ struct Row: View {
         .contextMenu {
             Button("ユーザー名をコピー") { model.copy(item.username, label: String(localized: "ユーザー名"), clearAfter: 60) }
                 .disabled(item.username.isEmpty)
-            Button("パスワードをコピー") { Task { await model.copyPassword(item.id) } }
-            if item.hasTotp { Button("確認コードをコピー") { Task { await model.copyCode(item.id) } } }
+            Button("パスワードをコピー", action: copyPassword).disabled(working)
+            if item.hasTotp { Button("確認コードをコピー", action: copyCode).disabled(working) }
+        }
+    }
+
+    private var working: Bool { shared && sharedModel.working.contains(item.id) }
+
+    private func copyPassword() {
+        Task {
+            if shared {
+                if let message = await sharedModel.copyPassword(item.id, model: model) { model.error = message }
+            } else {
+                await model.copyPassword(item.id)
+            }
+        }
+    }
+
+    private func copyCode() {
+        Task {
+            if shared {
+                if let message = await sharedModel.copyCode(item.id, model: model) { model.error = message }
+            } else {
+                await model.copyCode(item.id)
+            }
         }
     }
 }
 
 struct EditView: View {
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject var shared: SharedModel
     @ObservedObject var draft: Draft
 
     private var item: Item? { draft.item }
@@ -208,7 +257,11 @@ struct EditView: View {
     @State private var removing: PasskeyInfo?
     @State private var showPassword = false
     @State private var confirmDelete = false
+    /// 共有の項目を保存・削除している（パソコンに知らせるまで待つ）。
+    @State private var saving = false
     @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var busy: Bool { draft.shared ? saving : model.busy }
 
     /// 読み取った（貼り付けた）秘密鍵を取り込み、空欄なら題名とユーザー名も補う。
     private func adopt(_ text: String) {
@@ -225,9 +278,15 @@ struct EditView: View {
                 if draft.loadFailed {
                     Section {
                         Text("この項目のパスワードを読み込めませんでした。読み込めると、保存できます。").font(.footnote).foregroundStyle(Brand.danger)
-                        Button("もう一度読み込む") { Task { passkeys = await model.loadDraft() } }
-                            .foregroundStyle(Brand.brandText).disabled(model.busy)
+                        if let problem = draft.problem { Text(problem).font(.footnote).foregroundStyle(Brand.muted) }
+                        Button("もう一度読み込む") { Task { await load() } }
+                            .foregroundStyle(Brand.brandText).disabled(busy || (item.map { shared.working.contains($0.id) } ?? false))
                     }
+                } else if let problem = draft.problem {
+                    Section { Text(problem).font(.footnote).foregroundStyle(Brand.danger) }
+                }
+                if draft.shared && !draft.loaded && !draft.loadFailed {
+                    Section { WaitingRow(text: "パソコンから読み込んでいます") }
                 }
                 Section {
                     field("題名") { TextField("例: GitHub", text: $draft.title) }
@@ -237,6 +296,8 @@ struct EditView: View {
                     field("URL") {
                         TextField("https://", text: $draft.url).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
+                } footer: {
+                    if draft.shared { Text("パソコンと共有する項目です。保存すると、パソコンにもすぐ反映されます。").foregroundStyle(Brand.faint) }
                 }
                 Section {
                     HStack(spacing: 4) {
@@ -255,7 +316,7 @@ struct EditView: View {
                         .foregroundStyle(Brand.brandText)
                 } header: { FormHeader(text: "パスワード") }
                 TotpSection(totp: $draft.totp, scanning: $scanning, typing: $typingSecret, adopt: adopt)
-                if let item, !passkeys.isEmpty {
+                if let item, !draft.shared, !passkeys.isEmpty {
                     Section {
                         ForEach(passkeys, id: \.credentialId) { info in
                             HStack {
@@ -297,21 +358,27 @@ struct EditView: View {
                 .foregroundStyle(Brand.text)
             }
             .vaultList()
-            .navigationTitle(item == nil ? "項目を追加" : "項目を編集")
+            .navigationTitle(draft.shared ? (item == nil ? "共有の項目を追加" : "共有の項目を編集") : (item == nil ? "項目を追加" : "項目を編集"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { model.endDraft() }.foregroundStyle(Brand.muted) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
+                    Button {
                         Task {
                             let form = ItemForm(title: draft.title, username: draft.username, url: draft.url, password: draft.password, notes: draft.notes, totp: draft.totp)
-                            if await model.save(id: item?.id, form: form) { model.endDraft() }
+                            if draft.shared {
+                                await finish { await shared.save(id: item?.id, form: form) }
+                            } else if await model.save(id: item?.id, form: form) {
+                                model.endDraft()
+                            }
                         }
+                    } label: {
+                        if saving { ProgressView().tint(Brand.brandText) } else { Text("保存") }
                     }
                     .fontWeight(.semibold)
                     .foregroundStyle(draft.title.isEmpty || !draft.loaded ? Brand.faint : Brand.brandText)
                     // 既存の項目は、秘密を読み込めるまで保存させない（空のパスワード・メモ・2FA で上書きしないため）。
-                    .disabled(model.busy || draft.title.isEmpty || !draft.loaded)
+                    .disabled(busy || draft.title.isEmpty || !draft.loaded)
                 }
             }
             .fullScreenCover(isPresented: $scanning) {
@@ -320,7 +387,11 @@ struct EditView: View {
             .confirmationDialog("この項目を削除しますか？", isPresented: $confirmDelete, titleVisibility: .visible) {
                 Button("削除", role: .destructive) {
                     guard let item else { return }
-                    Task { if await model.delete(item.id) { model.endDraft() } }
+                    if draft.shared {
+                        Task { await finish { await shared.delete(item.id) } }
+                    } else {
+                        Task { if await model.delete(item.id) { model.endDraft() } }
+                    }
                 }
             }
             .task {
@@ -333,10 +404,40 @@ struct EditView: View {
                 }
                 #endif
                 // 既存の項目は、編集画面を開いたときにだけ秘密を読み込む（書きかけに戻ったときは、読み直さない）。
-                passkeys = await model.loadDraft()
+                await load()
             }
         }
         .interactiveDismissDisabled()
+    }
+
+    /// 既存の項目の秘密（とパスキー）を読み込む。共有の項目は、パソコンの協力を得て開く。
+    private func load() async {
+        guard draft.shared else { passkeys = await model.loadDraft(); return }
+        guard let item, !draft.loaded else { return }
+        draft.loadFailed = false
+        draft.problem = nil
+        switch await shared.secret(item.id) {
+        case .success(let secret):
+            draft.password = secret.password
+            draft.notes = secret.notes
+            draft.totp = secret.totp
+            draft.loaded = true
+        case .failure(let failure):
+            draft.loadFailed = true
+            draft.problem = failure.message
+        }
+    }
+
+    /// 共有の項目の保存・削除。うまくいけば閉じ、失敗したらコアの知らせをこの画面に出す。
+    private func finish(_ work: () async -> Result<Void, SharedModel.Failure>) async {
+        saving = true
+        draft.problem = nil
+        let result = await work()
+        saving = false
+        switch result {
+        case .success: model.endDraft()
+        case .failure(let failure): draft.problem = failure.message
+        }
     }
 
     /// 入力欄の 1 行。左に見出しを置き、入力した後でも何の欄か分かるようにする。

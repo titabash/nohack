@@ -6,11 +6,13 @@
 //!   「誰からの要求か」は相手の自己申告ではなく、通信路が保証した値になる。
 //! - 通信は端末間で暗号化される（QUIC / TLS 1.3）。リレーを経由しても中身は見えない。
 //! - 1 つの要求につき双方向ストリームを 1 本使う。
+//! - 他の端末から「項目が変わった」（`Request::SyncNotify`）が届いたら、[`P2pNode::wait_for_changes`]
+//!   で待っている同期の処理をすぐ起こす。知らせには中身がなく、取り込みはいつもの手順で行う。
 //!
 //! 未監査。接続の再利用、再接続、バックグラウンド動作、自前のリレーは未対応。
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iroh::endpoint::{presets, Connection};
@@ -29,6 +31,75 @@ const MAX_MESSAGE_BYTES: usize = sync_engine::MAX_MESSAGE_BYTES;
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// 復号シェアの依頼の待ち時間。相手の端末で利用者が確認する時間を含む。
 const DECRYPT_TIMEOUT: Duration = Duration::from_secs(90);
+/// 「項目が変わった」の知らせの待ち時間。届かなくても定期の取り込みで追いつくので、長く待たない。
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 続けて届いた知らせを 1 回の取り込みにまとめるために、最初の知らせから待つ時間。
+const NOTIFY_COALESCE: Duration = Duration::from_millis(150);
+/// 同じ端末の知らせで取り込みを始める間隔の下限。知らせを送り続ける端末がいても、取り込みが
+/// 続けて走り続けないようにする（間に届いた知らせは捨てずに、次の回へ回す）。
+const NOTIFY_MIN_GAP: Duration = Duration::from_millis(500);
+
+/// 他の端末から届いた「項目が変わった」の知らせ。同じ端末からの知らせは 1 つにまとめる。
+#[derive(Default)]
+struct Changes {
+    state: Mutex<ChangesState>,
+    arrived: Condvar,
+}
+
+#[derive(Default)]
+struct ChangesState {
+    from: BTreeSet<DeviceId>,
+    /// 端末ごとに、最後にその端末の知らせで待ちを起こした時刻。
+    last_wake: BTreeMap<DeviceId, std::time::Instant>,
+}
+
+impl ChangesState {
+    /// 間隔の下限を過ぎた知らせ。
+    fn due(&self, now: std::time::Instant) -> Vec<DeviceId> {
+        self.from
+            .iter()
+            .filter(|d| self.last_wake.get(d).is_none_or(|at| now.duration_since(*at) >= NOTIFY_MIN_GAP))
+            .copied()
+            .collect()
+    }
+}
+
+impl Changes {
+    fn push(&self, from: DeviceId) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).from.insert(from);
+        self.arrived.notify_all();
+    }
+
+    fn wait(&self, timeout: Duration) -> Vec<DeviceId> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = std::time::Instant::now();
+            if !guard.due(now).is_empty() {
+                break;
+            }
+            if now >= deadline {
+                return Vec::new();
+            }
+            // 間隔の下限で待っている知らせがあれば、その時刻に見直す。
+            let next = guard.from.iter().filter_map(|d| guard.last_wake.get(d).map(|at| *at + NOTIFY_MIN_GAP)).min();
+            let until = next.map_or(deadline, |n| n.min(deadline));
+            guard = self.arrived.wait_timeout(guard, until.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        // 続けて届く知らせ（複数の項目の保存など）を、少しだけ待ってまとめる。
+        drop(guard);
+        std::thread::sleep(NOTIFY_COALESCE);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let due = guard.due(now);
+        for d in &due {
+            guard.from.remove(d);
+            guard.last_wake.insert(*d, now);
+        }
+        due
+    }
+}
 
 /// 復号シェアを出す前に、この端末の利用者に確認する手段。
 ///
@@ -67,6 +138,7 @@ impl<T: HardwareKeyProvider + Send + 'static> Provider for T {}
 struct Handler<P: Provider> {
     node: Arc<Mutex<Node<P>>>,
     guard: Option<Arc<dyn DecryptGuard>>,
+    changes: Arc<Changes>,
 }
 
 fn respond<P: Provider>(
@@ -92,7 +164,7 @@ fn respond<P: Provider>(
 
 impl<P: Provider> Clone for Handler<P> {
     fn clone(&self) -> Self {
-        Self { node: Arc::clone(&self.node), guard: self.guard.clone() }
+        Self { node: Arc::clone(&self.node), guard: self.guard.clone(), changes: Arc::clone(&self.changes) }
     }
 }
 
@@ -110,9 +182,18 @@ impl<P: Provider> ProtocolHandler for Handler<P> {
             let Ok(bytes) = recv.read_to_end(MAX_MESSAGE_BYTES).await else { break };
             let node = Arc::clone(&self.node);
             let guard = self.guard.clone();
+            let changes = Arc::clone(&self.changes);
             // ハードウェア鍵の操作と利用者の確認は待ちが出るので、通信のスレッドを塞がない。
             let response = tokio::task::spawn_blocking(move || match decode::<Request>(&bytes) {
-                Some(request) => respond(&node, guard.as_ref(), &from, request),
+                Some(request) => {
+                    let notice = matches!(request, Request::SyncNotify);
+                    let response = respond(&node, guard.as_ref(), &from, request);
+                    // 名簿の端末からの知らせだけを渡す（`Node` が名簿を確かめて受け付けたもの）。
+                    if notice && response == Response::Accepted {
+                        changes.push(from);
+                    }
+                    response
+                }
                 None => Response::Refused(Refusal::BadRequest),
             })
             .await
@@ -129,6 +210,7 @@ impl<P: Provider> ProtocolHandler for Handler<P> {
 pub struct P2pNode<P: Provider> {
     router: Router,
     node: Arc<Mutex<Node<P>>>,
+    changes: Arc<Changes>,
 }
 
 impl<P: Provider> P2pNode<P> {
@@ -154,8 +236,16 @@ impl<P: Provider> P2pNode<P> {
         };
         let endpoint = builder.secret_key(secret).bind().await.map_err(|e| TransportError::Bind(e.to_string()))?;
         let node = Arc::new(Mutex::new(node));
-        let router = Router::builder(endpoint).accept(ALPN, Handler { node: Arc::clone(&node), guard }).spawn();
-        Ok(Self { router, node })
+        let changes = Arc::new(Changes::default());
+        let handler = Handler { node: Arc::clone(&node), guard, changes: Arc::clone(&changes) };
+        let router = Router::builder(endpoint).accept(ALPN, handler).spawn();
+        Ok(Self { router, node, changes })
+    }
+
+    /// 他の端末から「項目が変わった」が届くまで、最大 `timeout` 待つ。知らせてきた端末を返す
+    /// （届かなければ空）。非同期ランタイムのスレッドの外から呼ぶこと。
+    pub fn wait_for_changes(&self, timeout: Duration) -> Vec<DeviceId> {
+        self.changes.wait(timeout)
     }
 
     /// 他の端末に伝える接続先（識別子と、分かっているアドレス）。
@@ -264,7 +354,11 @@ impl Network for IrohNetwork {
         if PublicKey::from_bytes(&to.0).ok() != Some(addr.id) {
             return Err(unreachable());
         }
-        let limit = if matches!(request, Request::Decrypt { .. }) { DECRYPT_TIMEOUT } else { CALL_TIMEOUT };
+        let limit = match request {
+            Request::Decrypt { .. } => DECRYPT_TIMEOUT,
+            Request::SyncNotify => NOTIFY_TIMEOUT,
+            _ => CALL_TIMEOUT,
+        };
         let bytes = self
             .runtime
             .block_on(async { tokio::time::timeout(limit, Self::exchange(&self.endpoint, addr, encode(&request))).await })
@@ -537,6 +631,48 @@ mod tests {
         })
         .await
         .unwrap();
+
+        // a が項目を変えて知らせると、b の待ちがすぐ起き、知らせた a から取り込める。
+        let (node_a, mut net_a, db_a, peers) = (a.node(), a.network([b.addr(), c.addr()]), db(0), [b.device_id(), c.device_id()]);
+        let b = Arc::new(b);
+        let waiter = {
+            let b = Arc::clone(&b);
+            tokio::task::spawn_blocking(move || {
+                let started = std::time::Instant::now();
+                (b.wait_for_changes(Duration::from_secs(10)), started.elapsed())
+            })
+        };
+        tokio::task::spawn_blocking(move || {
+            let me = node_a.lock().unwrap();
+            let mut vault = SharedVault::new(Store::open(&db_a).unwrap());
+            vault.unlock(&me, "test").unwrap();
+            let ctx = me.vault_context().unwrap();
+            let id = vault.list(&ctx).unwrap()[0].id.clone();
+            let mut input = vault_core::ItemInput::default();
+            input.title = "github".into();
+            input.password = "changed".into();
+            vault.update(&ctx, &id, &input, &mut OsRng).unwrap();
+            assert_eq!(sync_engine::notify_peers(&mut net_a, &peers), 2);
+        })
+        .await
+        .unwrap();
+        let (from, waited) = waiter.await.unwrap();
+        assert_eq!(from, vec![a.device_id()]);
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+        // 知らせを受け取ったら、待ちは空に戻る（同じ知らせで二度起きない）。
+        assert!(b.wait_for_changes(Duration::from_millis(50)).is_empty());
+        let (node_b, mut net_b, a_id, db_b) = (b.node(), b.network([a.addr(), c.addr()]), a.device_id(), db(1));
+        tokio::task::spawn_blocking(move || {
+            let me = node_b.lock().unwrap();
+            let mut vault = SharedVault::new(Store::open(&db_b).unwrap());
+            vault.unlock(&me, "test").unwrap();
+            let before = vault.changes();
+            assert_eq!(vault.pull(&me.vault_context().unwrap(), &mut net_b, &a_id), Ok(1));
+            assert_eq!(vault.changes(), before + 1);
+        })
+        .await
+        .unwrap();
+        let b = Arc::into_inner(b).expect("no other handles");
 
         for d in [a, b, c] {
             d.shutdown().await;

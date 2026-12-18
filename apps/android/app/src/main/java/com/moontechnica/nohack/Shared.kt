@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.zxing.BarcodeFormat
@@ -50,11 +51,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.mobile_core.siteName
 import uniffi.mobile_core.DecryptRequest
+import uniffi.mobile_core.Item
+import uniffi.mobile_core.ItemForm
+import uniffi.mobile_core.ItemSecret
 import uniffi.mobile_core.MobileException
 import uniffi.mobile_core.SharedDevice
+import uniffi.mobile_core.TotpCode
 import uniffi.mobile_core.brandIcon
 import java.io.File
 
@@ -67,6 +74,14 @@ sealed interface SharedStage {
     /** 承認済み。パソコンが鍵を作るのを待っている。 */
     data object WaitingKeys : SharedStage
     data object Ready : SharedStage
+}
+
+/** 共有の項目の操作の失敗。`key` はどの操作か（"password:<id>" など）。`text` はコアの文言。 */
+data class SharedFailure(val key: String, val text: String)
+
+/** 詳細の画面に出している確認コード。`at` は受け取った時刻（端末の起動からの経過時間）。 */
+data class SharedCode(val id: String, val code: TotpCode, val at: Long) {
+    fun secondsLeft(now: Long = SystemClock.elapsedRealtime()): Int = code.secondsLeft.toInt() - ((now - at) / 1000).toInt()
 }
 
 /**
@@ -87,8 +102,29 @@ class SharedModel(app: Application) : AndroidViewModel(app) {
     var busy by mutableStateOf(false)
         private set
 
+    /** パソコンと共有の項目（共有の Vault を解錠している間だけ）。 */
+    var items by mutableStateOf(listOf<Item>())
+        private set
+    /** 詳細の画面で開いている共有の項目。 */
+    var opened by mutableStateOf<Item?>(null)
+        private set
+    /** 共有の項目の書きかけ。施錠したら捨てる（共有の Vault は、裏に回るとすぐ施錠する）。 */
+    var draft by mutableStateOf<Draft?>(null)
+        private set
+    /** パソコンに頼んでいる最中の操作（"password:<id>" など）。同時には 1 つだけ。 */
+    var working by mutableStateOf<String?>(null)
+        private set
+    var failure by mutableStateOf<SharedFailure?>(null)
+    var code by mutableStateOf<SharedCode?>(null)
+        private set
+
     private val device: SharedDevice? = try { SharedDevice(File(dataDir(app), "shared").path) } catch (e: Exception) { null }
     private var poller: Job? = null
+    /** 他の端末からの変更を待つ仕事（前面にいて、解錠している間だけ回す）。 */
+    private var watcher: Job? = null
+    /** 一覧を最後に読んだときの変更の回数。違っていたら読み直す。 */
+    @Volatile private var seenChanges: ULong? = null
+    private val itemsLock = Mutex()
     /** 検証用: 中継を使わず、同じネットワークの中だけでつなぐ。 */
     var directOnly = false
 
@@ -96,15 +132,26 @@ class SharedModel(app: Application) : AndroidViewModel(app) {
     private var previewing = false
 
     /** 検証用: 見本の状態を出す。パソコンとは通信しない（確認用のビルドだけ）。 */
-    fun preview(next: SharedStage, items: List<DecryptRequest> = emptyList(), open: Boolean = false, count: Int = 0) {
+    fun preview(next: SharedStage, items: List<DecryptRequest> = emptyList(), open: Boolean = false, count: Int = 0, sample: List<Item> = emptyList()) {
         if (!BuildConfig.DEBUG) return
         previewing = true
         poller?.cancel()
         poller = null
+        watcher?.cancel()
+        watcher = null
         stage = next
         requests = items
         unlocked = open
-        itemCount = count
+        this.items = sample
+        itemCount = if (sample.isNotEmpty()) sample.size else count
+    }
+
+    /** 検証用: 共有の項目の詳細を、見本の状態で出す（確認用のビルドだけ）。 */
+    fun previewDetail(item: Item, fail: SharedFailure? = null, shownCode: TotpCode? = null) {
+        if (!BuildConfig.DEBUG || !previewing) return
+        opened = item
+        failure = fail
+        code = shownCode?.let { SharedCode(item.id, it, SystemClock.elapsedRealtime()) }
     }
 
     private fun text(e: Exception): String? = when (e) {
@@ -155,7 +202,7 @@ class SharedModel(app: Application) : AndroidViewModel(app) {
         if (previewing) return
         withContext(Dispatchers.IO) {
             val status = d.status()
-            if (!status.started) return@withContext Snapshot(SharedStage.Off, emptyList(), false, 0)
+            if (!status.started) return@withContext Snapshot(SharedStage.Off, emptyList(), false)
             runCatching { d.tick() }
             val proposal = d.proposal()
             val next = when {
@@ -164,18 +211,77 @@ class SharedModel(app: Application) : AndroidViewModel(app) {
                 status.approved -> SharedStage.WaitingKeys
                 else -> SharedStage.Code(runCatching { d.pairingCode() }.getOrDefault(""))
             }
-            Snapshot(next, d.pending(), status.unlocked, runCatching { d.list().size }.getOrDefault(0))
+            Snapshot(next, d.pending(), status.unlocked)
         }.let {
             // 検証用: エミュレーターの画面からコードを写せないので、ログに出す（コードに秘密は含まれない）。
             if (BuildConfig.DEBUG && it.stage is SharedStage.Code && stage !is SharedStage.Code) android.util.Log.d("NoHackShared", "code ${it.stage.code}")
             stage = it.stage
             requests = it.requests
             unlocked = it.unlocked
-            itemCount = it.items
+        }
+        // 一覧は、変更の回数が増えたときだけ読み直す（毎秒は読まない）。
+        if (unlocked) syncItems() else clearItems()
+    }
+
+    private class Snapshot(val stage: SharedStage, val requests: List<DecryptRequest>, val unlocked: Boolean)
+
+    /** 変更の回数が前に読んだときと違えば、一覧を読み直す。 */
+    private suspend fun syncItems() {
+        val d = device ?: return
+        if (previewing) return
+        itemsLock.withLock {
+            val list = withContext(Dispatchers.IO) {
+                val count = d.changes()
+                if (count == seenChanges) return@withContext null
+                runCatching { d.list() }.getOrNull()?.also { seenChanges = count }
+            } ?: return
+            items = list
+            itemCount = list.size
+            // 開いている項目は新しい中身に差し替える。ほかの端末で削除されていたら閉じる。
+            opened = opened?.let { o -> list.find { it.id == o.id } }
         }
     }
 
-    private class Snapshot(val stage: SharedStage, val requests: List<DecryptRequest>, val unlocked: Boolean, val items: Int)
+    private fun clearItems() {
+        seenChanges = null
+        items = emptyList()
+        itemCount = 0
+        opened = null
+        draft = null
+        code = null
+        failure = null
+    }
+
+    /**
+     * 前面にいる間、ほかの端末（パソコン）の変更の知らせを待ち、届いたら一覧を読み直す。
+     * 待つ処理（waitForChanges）は止められないので、裏のスレッドで 5 秒ずつ待つ。
+     */
+    fun resume() {
+        val d = device ?: return
+        if (previewing || watcher?.isActive == true) return
+        val previous = watcher
+        watcher = viewModelScope.launch {
+            // 前の待ちが残っていれば、終わるのを待つ（二重に待たない）。
+            previous?.join()
+            while (isActive) {
+                if (stage != SharedStage.Ready || !unlocked) {
+                    delay(1000)
+                    continue
+                }
+                val began = SystemClock.elapsedRealtime()
+                withContext(Dispatchers.IO) { runCatching { d.waitForChanges(5000u) } }
+                if (!isActive) break
+                syncItems()
+                // すぐ戻ってくる場合でも、空回りしない。
+                val spent = SystemClock.elapsedRealtime() - began
+                if (spent < 250) delay(250 - spent)
+            }
+        }
+    }
+
+    fun pause() {
+        watcher?.cancel()
+    }
 
     fun begin() = run { it.start(directOnly) }
     fun accept() = run { it.acceptProposal() }
@@ -184,6 +290,114 @@ class SharedModel(app: Application) : AndroidViewModel(app) {
     fun lock() {
         device?.lock()
         unlocked = false
+        if (!previewing) clearItems()
+    }
+
+    // 共有の項目
+
+    /** パソコンの協力が要る操作を、裏のスレッドで行う。失敗はコアの文言で返す（取り消しは null）。 */
+    private suspend fun <T> attempt(key: String, work: (SharedDevice) -> T): Result<T> {
+        val d = device ?: return Result.failure(IllegalStateException())
+        if (previewing || working != null) return Result.failure(IllegalStateException())
+        working = key
+        try {
+            return Result.success(withContext(Dispatchers.IO) { work(d) })
+        } catch (e: Exception) {
+            if (e is MobileException.Locked) refresh()
+            return Result.failure(e)
+        } finally {
+            working = null
+        }
+    }
+
+    /** 失敗を、画面に出す知らせにする。 */
+    private suspend fun <T> ask(key: String, work: (SharedDevice) -> T): T? {
+        failure = null
+        return attempt(key, work).onFailure { e -> if (e is Exception) text(e)?.let { failure = SharedFailure(key, it) } }.getOrNull()
+    }
+
+    fun open(item: Item) {
+        failure = null
+        code = null
+        opened = item
+    }
+
+    fun close() {
+        opened = null
+        code = null
+        failure = null
+    }
+
+    /** パスワードを開いて、`copy` に渡す（クリップボードの扱いは AppModel にそろえる）。 */
+    fun copyPassword(id: String, copy: (String) -> Unit) = viewModelScope.launch {
+        ask("password:$id") { it.reveal(id).password }?.let(copy)
+    }
+
+    /** 確認コードを受け取る。`copy` があれば、そのままコピーする。 */
+    fun fetchCode(id: String, copy: ((TotpCode) -> Unit)? = null) = viewModelScope.launch {
+        val got = ask("totp:$id") { it.totpCode(id) } ?: return@launch
+        code = SharedCode(id, got, SystemClock.elapsedRealtime())
+        copy?.invoke(got)
+    }
+
+    /** 期限の切れたコードを片づける。 */
+    fun dropCode() {
+        code = null
+    }
+
+    fun startDraft(item: Item?) {
+        failure = null
+        draft = Draft(item)
+    }
+
+    fun endDraft() {
+        draft = null
+    }
+
+    /** 編集する項目の秘密を、パソコンの協力で読み込む。読めるまで保存させない。 */
+    suspend fun loadDraft(d: Draft) {
+        val item = d.item ?: return
+        if (d.loaded) return
+        // 検証用の見本では、パソコンに頼まずに空の秘密で開く。
+        if (previewing) {
+            d.loaded = true
+            return
+        }
+        // ほかの操作が終わるのを待つ。
+        while (working != null) delay(40)
+        d.loadFailed = false
+        d.loadError = null
+        attempt("load:${item.id}") { it.reveal(item.id) }
+            .onSuccess { secret: ItemSecret ->
+                if (draft !== d) return
+                d.password = secret.password
+                d.notes = secret.notes
+                d.totp = secret.totp
+                d.loaded = true
+            }
+            .onFailure { e ->
+                if (draft !== d) return
+                d.loadFailed = true
+                d.loadError = (e as? Exception)?.let(::text)
+            }
+    }
+
+    suspend fun save(id: String?, form: ItemForm): Boolean {
+        val ok = ask("save") { it.save(id, form) } != null
+        if (ok) syncItems()
+        return ok
+    }
+
+    /** 詳細の画面から削除する（画面を閉じても続ける）。 */
+    fun deleteLater(id: String) = viewModelScope.launch { delete(id) }
+
+    suspend fun delete(id: String): Boolean {
+        val ok = ask("delete:$id") { it.delete(id) } != null
+        if (ok) {
+            if (opened?.id == id) close()
+            syncItems()
+        }
+        return ok
     }
 
     fun approve(request: DecryptRequest) = run { it.approve(request.id) }

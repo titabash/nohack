@@ -3,13 +3,14 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// 書きかけの追加・編集。`item` が nil なら、新しい項目。
+/// 書きかけの追加・編集。`item` が nil なら、新しい項目。`shared` なら、パソコンと共有している項目。
 ///
 /// 画面ではなく AppModel に持つ。URL を写しに Safari へ切り替えると施錠されるが、戻って解錠したら
 /// 続きから書ける。メモリの中だけに置き、保存・キャンセルしたときと、裏に回って 10 分たったときに消す。
 @MainActor
 final class Draft: ObservableObject, Identifiable {
     let item: Item?
+    let shared: Bool
     @Published var title: String
     @Published var username: String
     @Published var url: String
@@ -20,9 +21,12 @@ final class Draft: ObservableObject, Identifiable {
     @Published var loaded: Bool
     /// 読み込みに失敗した（やり直しのボタンを出す）。
     @Published var loadFailed = false
+    /// 読み込み・保存に失敗したときの、コアの知らせ（共有の項目は、パソコンに届かないと失敗する）。
+    @Published var problem: String?
 
-    init(item: Item?) {
+    init(item: Item?, shared: Bool = false) {
         self.item = item
+        self.shared = shared
         title = item?.title ?? ""
         username = item?.username ?? ""
         url = item?.url ?? ""
@@ -95,8 +99,8 @@ final class AppModel: ObservableObject {
     }
 
     /// 追加・編集を始める。
-    func startDraft(_ item: Item?) {
-        draft = Draft(item: item)
+    func startDraft(_ item: Item?, shared: Bool = false) {
+        draft = Draft(item: item, shared: shared)
     }
 
     /// 追加・編集を終える（保存した・キャンセルした・削除した）。

@@ -20,11 +20,19 @@ final class SharedModel: ObservableObject {
     @Published var requests: [DecryptRequest] = []
     @Published var unlocked = false
     @Published var itemCount = 0
+    /// パソコンと共有している項目（解錠している間だけ）。
+    @Published var items: [Item] = []
+    /// 秘密を開いている（パソコンの協力を待っている）項目。
+    @Published var working: Set<String> = []
     @Published var message: String?
     @Published var busy = false
 
     private let device: SharedDevice?
     private var poller: Task<Void, Never>?
+    /// 他の端末からの「項目が変わった」を待つ裏の処理。前面にいて、解錠している間だけ動かす。
+    private var watcher: Task<Void, Never>?
+    /// 最後に一覧を読んだときの変更の回数。nil なら、次に必ず読む。
+    private var seenChanges: UInt64?
     private var direct: Bool { ProcessInfo.processInfo.environment["NOHACK_P2P"] == "direct" || getenv("NOHACK_P2P").map { String(cString: $0) } == "direct" }
 
     init() {
@@ -87,16 +95,29 @@ final class SharedModel: ObservableObject {
 
     private func refresh() async {
         guard let device else { return }
-        let snapshot = await Task.detached { () -> (SharedStatus, SharedProposal?, String?, [DecryptRequest], Int) in
+        let seen = seenChanges
+        let snapshot = await Task.detached { () -> (SharedStatus, SharedProposal?, String?, [DecryptRequest], (UInt64, [Item])?) in
             let status = device.status()
-            guard status.started else { return (status, nil, nil, [], 0) }
+            guard status.started else { return (status, nil, nil, [], nil) }
             _ = device.tick()
-            let count = (try? device.list().count) ?? 0
-            return (status, device.proposal(), try? device.pairingCode(), device.pending(), count)
+            // 一覧は、変わったときだけ読み直す。
+            var list: (UInt64, [Item])?
+            if status.unlocked {
+                let changes = device.changes()
+                if changes != seen, let items = try? device.list() { list = (changes, items) }
+            }
+            return (status, device.proposal(), try? device.pairingCode(), device.pending(), list)
         }.value
-        let (status, proposal, code, pending, count) = snapshot
+        let (status, proposal, code, pending, list) = snapshot
         unlocked = status.unlocked
-        itemCount = count
+        if status.unlocked {
+            if let list { seenChanges = list.0; items = list.1 }
+            // 前面で問い合わせている間だけ、変更を待つ。
+            if poller != nil { watch() }
+        } else {
+            forget()
+        }
+        itemCount = items.count
         // 新しい依頼が届いたら、振動で知らせる（パソコンの承認と同じ）。
         if pending.count > requests.count { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
         requests = pending
@@ -123,7 +144,102 @@ final class SharedModel: ObservableObject {
     func accept() { run { try $0.acceptProposal() } }
     func reject() { run { $0.rejectProposal() } }
     func unlock() { run { try $0.unlock() } }
-    func lock() { device?.lock(); unlocked = false }
+    func lock() { device?.lock(); unlocked = false; forget() }
+
+    /// 施錠したとき・裏に回ったとき: 待つのをやめ、一覧を手放す。
+    private func forget() {
+        watcher?.cancel()
+        watcher = nil
+        seenChanges = nil
+        // 毎秒の問い合わせから呼ばれるので、変わるときだけ書き換える（画面を描き直さない）。
+        if !items.isEmpty { items = [] }
+        if itemCount != 0 { itemCount = 0 }
+    }
+
+    // MARK: 変更を待つ
+
+    /// 他の端末の変更を待ち、届いたら一覧を読み直す（パソコンで変えると、1 秒ほどで並ぶ）。
+    /// 待つ処理（Rust）は戻るまで止まるので、Swift の並行処理の外のスレッドで呼ぶ。
+    private func watch() {
+        guard watcher == nil, let device else { return }
+        watcher = Task { [weak self] in
+            while !Task.isCancelled {
+                let began = Date()
+                _ = await Self.blocking { device.waitForChanges(timeoutMs: 5000) }
+                guard !Task.isCancelled, let self else { break }
+                await self.reloadIfChanged()
+                // すぐ戻ってきたときは、少し間を空ける（空回りしないように）。
+                if Date().timeIntervalSince(began) < 0.5 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+            }
+        }
+    }
+
+    /// 変更の回数が前と違えば、一覧を読み直す。
+    func reloadIfChanged() async {
+        guard let device, unlocked else { return }
+        let seen = seenChanges
+        let result = await Self.blocking { () -> (UInt64, [Item])? in
+            let changes = device.changes()
+            guard changes != seen, let items = try? device.list() else { return nil }
+            return (changes, items)
+        }
+        // 待っている間に施錠されていたら、使わない。
+        guard unlocked, let result else { return }
+        seenChanges = result.0
+        items = result.1
+        itemCount = result.1.count
+    }
+
+    /// 戻るまで止まる処理を、画面のスレッドと Swift の並行処理のスレッドの外で実行する。
+    nonisolated private static func blocking<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: work()) }
+        }
+    }
+
+    // MARK: 共有の項目
+
+    /// 共有の項目の操作の失敗。`message` が nil なら取り消し（何も出さない）。
+    struct Failure: Error { let message: String? }
+
+    /// 共有の項目の操作（通信と本人確認を伴うことがある）を、画面を止めずに実行する。
+    /// `id` を渡すと、その間 `working` に入れる（行やボタンに、進み具合を出す）。
+    func perform<T: Sendable>(_ id: String? = nil, _ work: @escaping @Sendable (SharedDevice) throws -> T) async -> Result<T, Failure> {
+        #if DEBUG
+        // 見た目の確認では、通信しない。
+        if Preview.active { return .failure(Failure(message: String(localized: "パソコンに接続できません。同じネットワークにあるか確かめてください。"))) }
+        #endif
+        guard let device else { return .failure(Failure(message: String(localized: "操作に失敗しました。"))) }
+        if let id { working.insert(id) }
+        defer { if let id { working.remove(id) } }
+        let result = await Self.blocking { () -> Result<T, Error> in Result(catching: { try work(device) }) }
+        switch result {
+        case .success(let value): return .success(value)
+        case .failure(let error):
+            if case .Locked? = error as? MobileError { unlocked = false; forget() }
+            return .failure(Failure(message: text(error)))
+        }
+    }
+
+    func secret(_ id: String) async -> Result<ItemSecret, Failure> {
+        await perform(id) { try $0.reveal(id: id) }
+    }
+
+    func totpCode(_ id: String) async -> Result<TotpCode, Failure> {
+        await perform(id) { try $0.totpCode(id: id) }
+    }
+
+    func save(id: String?, form: ItemForm) async -> Result<Void, Failure> {
+        let result = await perform(id) { try $0.save(id: id, form: form) }
+        await reloadIfChanged()
+        return result
+    }
+
+    func delete(_ id: String) async -> Result<Void, Failure> {
+        let result = await perform(id) { try $0.delete(id: id) }
+        await reloadIfChanged()
+        return result
+    }
 
     func approve(_ request: DecryptRequest) {
         let id = request.id

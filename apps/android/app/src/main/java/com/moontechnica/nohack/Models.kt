@@ -66,6 +66,9 @@ class Draft(val item: Item?) {
 
     /** 読み込みに失敗した（やり直しのボタンを出す）。 */
     var loadFailed by mutableStateOf(false)
+
+    /** 読み込みに失敗した理由（コアの文言）。null なら決まった文言を出す。 */
+    var loadError by mutableStateOf<String?>(null)
 }
 
 /** 書きかけを残しておく時間。 */

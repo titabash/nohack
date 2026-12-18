@@ -255,7 +255,25 @@
     <string name="app_signature">アプリの署名を確かめられませんでした。</string>
     <string name="app_not_vouched">%1$s は、このアプリ（%2$s）を自分のアプリとして公開していません。</string>
 
+    <!-- パソコンと共有の項目 -->
+    <string name="edit">編集</string>
+    <string name="shared_section">パソコンと共有</string>
+    <string name="shared_section_count">パソコンと共有　%1$d</string>
+    <string name="shared_add">追加</string>
+    <string name="shared_add_desc">パソコンと共有する項目を追加</string>
+    <string name="shared_unlock_title">共有のパスワードを開く</string>
+    <string name="shared_unlock_text">本人確認をすると、パソコンと共有している項目が表示されます。</string>
+    <string name="shared_empty">共有している項目はまだありません。ここで追加した項目は、パソコンにも表示されます。</string>
+    <string name="shared_asking">パソコンに問い合わせています…</string>
+    <string name="shared_show_code">確認コードを表示</string>
+    <string name="shared_code_left">残り %1$d 秒</string>
+    <string name="shared_open_site">サイトを開く</string>
+    <string name="shared_detail_note">パスワードと確認コードは、パソコンの協力で開きます。パソコンで NoHack を起動しておいてください。変更はすぐパソコンにも反映されます。</string>
+    <string name="shared_delete_text">パソコンからも削除されます。</string>
+
     <!-- 検証用の見本（確認用のビルドだけで出る） -->
+    <string name="preview_shared_offline">パソコンに接続できません。パソコンで NoHack が起動しているか確かめてください。</string>
+    <string name="preview_item_wiki">チームの Wiki</string>
     <string name="preview_fill_summary">https://github.com に GitHub（octo-dev）を入力</string>
     <string name="preview_agent_summary">AI エージェント（claude-code）の依頼: https://github.com に GitHub（octo-dev）でログイン（ユーザー名・パスワード・確認コードを入力）</string>
     <string name="preview_admin_summary">新しい端末「Pixel 9」を承認する端末として登録</string>

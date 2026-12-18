@@ -151,6 +151,9 @@ struct Status {
     /// 施錠中に AI エージェントがログインを頼んできて、解錠を待っている。エージェントが名乗った名前。
     #[serde(default)]
     unlock_wanted: Option<String>,
+    /// 項目が変わった回数。増えたら一覧を読み直す（他の端末で変えた項目を、すぐ見せる）。
+    #[serde(default)]
+    items_rev: u64,
 }
 
 /// 複数端末の構成を組んでいる途中の状態。
@@ -260,6 +263,8 @@ struct Ctx {
     cloud: RwSignal<Option<CloudStatus>>,
     /// 解錠を待っている AI エージェントの名前。
     unlock_wanted: RwSignal<Option<String>>,
+    /// 項目が変わった回数（バックエンドの数え方のまま）。
+    items_rev: RwSignal<u64>,
 }
 
 impl Ctx {
@@ -1247,6 +1252,19 @@ fn List() -> impl IntoView {
         items.set(list);
         loaded.set(true);
     });
+    // 項目が変わったら（他の端末からの取り込みを含む）、操作を止めずに裏で読み直す。
+    Effect::new(move |previous: Option<u64>| {
+        let rev = ctx.items_rev.get();
+        if previous.is_some_and(|p| p != rev) {
+            spawn_local(async move {
+                if let Ok(list) = invoke::<Vec<Item>>("list_items", &NoArgs {}).await {
+                    items.set(list);
+                    loaded.set(true);
+                }
+            });
+        }
+        rev
+    });
     ctx.refresh_cloud();
     let update = update_status();
     let search = NodeRef::<leptos::html::Input>::new();
@@ -1847,6 +1865,7 @@ fn App() -> impl IntoView {
         backup_found: RwSignal::new(false),
         cloud: RwSignal::new(None),
         unlock_wanted: RwSignal::new(None),
+        items_rev: RwSignal::new(0),
     };
     provide_context(ctx);
 
@@ -1868,6 +1887,9 @@ fn App() -> impl IntoView {
                     ctx.backup_found.set(status.backup_found);
                     if ctx.unlock_wanted.get_untracked() != status.unlock_wanted {
                         ctx.unlock_wanted.set(status.unlock_wanted.clone());
+                    }
+                    if ctx.items_rev.get_untracked() != status.items_rev {
+                        ctx.items_rev.set(status.items_rev);
                     }
                     let home = || match (status.mode.as_str(), status.unlocked) {
                         ("none", _) => Screen::Setup,

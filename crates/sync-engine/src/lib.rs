@@ -217,6 +217,10 @@ pub enum Request {
     SyncGet { ids: Vec<String> },
     /// 持っている項目の一覧（識別子の順）。`after` より後の識別子から、応答に入る分だけ返す。
     SyncHeads { after: Option<String> },
+    /// 「項目が変わった」という知らせ。中身は持たない。受け取った端末は、送ってきた端末から
+    /// すぐに取り込む（`SyncHeads` から始める、いつもの取り込み）。知らせが届かなくても、
+    /// 定期の取り込みで追いつく。古い版の端末は `BadRequest` で断る。
+    SyncNotify,
 }
 
 /// 一覧用の鍵と復旧公開鍵。`sealed_index_secret` は配布時には宛先の受け取り用の鍵宛て、
@@ -1201,6 +1205,8 @@ impl<P: HardwareKeyProvider> Node<P> {
                 .is_peer(from)
                 .and_then(|()| self.sync_page(after.as_deref()))
                 .map(|(heads, more)| Response::SyncPage { heads, more }),
+            // 受け取ったことだけを返す。取り込みは、通信の層が知らせを渡した先で行う。
+            Request::SyncNotify => self.is_peer(from).map(|()| Response::Accepted),
         };
         result.unwrap_or_else(Response::Refused)
     }
@@ -1706,6 +1712,12 @@ impl<P: HardwareKeyProvider> Node<P> {
 }
 
 /// 相手に復号シェアを依頼する。
+/// 項目が変わったことを、名簿の他の端末に知らせる。届かなかった端末は、定期の取り込みで追いつく。
+/// 知らせを受け取った端末の数を返す。
+pub fn notify_peers(network: &mut impl Network, peers: &[DeviceId]) -> usize {
+    peers.iter().filter(|peer| matches!(network.call(peer, Request::SyncNotify), Ok(Response::Accepted))).count()
+}
+
 pub fn request_decryption_share(
     network: &mut impl Network,
     peer: &DeviceId,
