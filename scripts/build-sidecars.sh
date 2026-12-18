@@ -16,7 +16,10 @@ build() { cargo build --release --target "$1" -p nohack-mcp -p nohack-native-hos
 if [ "$TARGET" = "universal-apple-darwin" ]; then
   build aarch64-apple-darwin
   build x86_64-apple-darwin
+  # Tauri は universal を作るとき、アーキテクチャごとにビルドしてから束ねるので、3 つとも要る。
   for b in "${BINS[@]}"; do
+    cp -f "$ROOT/target/aarch64-apple-darwin/release/$b" "$OUT/$b-aarch64-apple-darwin"
+    cp -f "$ROOT/target/x86_64-apple-darwin/release/$b" "$OUT/$b-x86_64-apple-darwin"
     lipo -create -output "$OUT/$b-$TARGET" \
       "$ROOT/target/aarch64-apple-darwin/release/$b" "$ROOT/target/x86_64-apple-darwin/release/$b"
   done

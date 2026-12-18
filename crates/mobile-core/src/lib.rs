@@ -489,8 +489,11 @@ impl MobileVault {
     }
 
     /// 実機での自動確認の後始末。預けた復旧断片を消し、データを削除する。デバッグビルドだけ。
-    #[cfg(debug_assertions)]
+    /// UniFFI の橋渡しは常に作られるので、関数は残し、リリースビルドでは何もせず断る。
     pub fn destroy_for_testing(&self) -> Result<(), MobileError> {
+        if !cfg!(debug_assertions) {
+            return Err(MobileError::failed(i18n::tr!("デバッグビルドでだけ使えます。", "Only available in debug builds.")));
+        }
         if let Some(vault_id) = Vault::<Platform>::stored_vault_id(&self.path()) {
             let device = DeviceShareStore::new(platform()?, &self.dir);
             placement::clear(&vault_id, &everywhere(&device, &clouds()));
