@@ -41,8 +41,43 @@ uniffi::setup_scaffolding!();
 type Platform = hardware_security::InsecureSoftwareKeys;
 #[cfg(all(not(test), target_os = "android"))]
 type Platform = android_keys::AndroidKeys;
-#[cfg(not(any(test, target_os = "android", all(target_os = "ios", target_abi = "sim"))))]
+#[cfg(all(
+    not(any(test, target_os = "android", all(target_os = "ios", target_abi = "sim"))),
+    any(target_os = "macos", target_os = "ios", windows)
+))]
 type Platform = hardware_security::PlatformKeys;
+// ハードウェア鍵ストアのない OS（Linux など）。Android の結び付けコードを作るとき、ビルドする機械の上で
+// コンパイルが通るためだけにある。どの操作も「使えない」と答え、platform() も必ず断る。
+#[cfg(not(any(test, target_os = "android", target_os = "macos", target_os = "ios", windows)))]
+type Platform = NoHardwareKeys;
+
+#[cfg(not(any(test, target_os = "android", target_os = "macos", target_os = "ios", windows)))]
+struct NoHardwareKeys;
+
+#[cfg(not(any(test, target_os = "android", target_os = "macos", target_os = "ios", windows)))]
+impl hardware_security::HardwareKeyProvider for NoHardwareKeys {
+    fn generate(
+        &self,
+        _purpose: hardware_security::KeyPurpose,
+        _protection: hardware_security::KeyProtection,
+    ) -> Result<hardware_security::KeyHandle, hardware_security::HardwareError> {
+        Err(hardware_security::HardwareError::Unavailable)
+    }
+    fn public_key(&self, _key: &hardware_security::KeyHandle) -> Result<Vec<u8>, hardware_security::HardwareError> {
+        Err(hardware_security::HardwareError::Unavailable)
+    }
+    fn sign(&self, _key: &hardware_security::KeyHandle, _message: &[u8], _reason: &str) -> Result<Vec<u8>, hardware_security::HardwareError> {
+        Err(hardware_security::HardwareError::Unavailable)
+    }
+    fn key_agreement(
+        &self,
+        _key: &hardware_security::KeyHandle,
+        _peer_public_key: &[u8],
+        _reason: &str,
+    ) -> Result<Zeroizing<[u8; 32]>, hardware_security::HardwareError> {
+        Err(hardware_security::HardwareError::Unavailable)
+    }
+}
 
 // 鍵を守る仕組みについての、画面に出す文言。
 /// 直前の失敗が「鍵が無効になった」（Android で、画面ロックを外した・設定し直したなど）なら、その説明。
@@ -80,7 +115,9 @@ fn key_store_unavailable() -> &'static str {
 fn platform() -> Result<Platform, MobileError> {
     #[cfg(any(test, all(target_os = "ios", target_abi = "sim")))]
     return Ok(Platform::default());
-    #[cfg(not(any(test, all(target_os = "ios", target_abi = "sim"))))]
+    #[cfg(not(any(test, target_os = "android", target_os = "macos", target_os = "ios", windows)))]
+    return Err(MobileError::failed(key_store_unavailable()));
+    #[cfg(all(not(any(test, all(target_os = "ios", target_abi = "sim"))), any(target_os = "android", target_os = "macos", target_os = "ios", windows)))]
     Platform::new().map_err(|_| MobileError::failed(key_store_unavailable()))
 }
 
