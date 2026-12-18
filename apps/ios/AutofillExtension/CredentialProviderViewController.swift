@@ -32,7 +32,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         guard await vaultExists() else { return showNoVault() }
         show(AutofillListView(
             hosts: hosts,
-            unlock: { [weak self] in await self?.unlock() ?? false },
+            unlock: { [weak self] in await self?.unlock() ?? .cancelled },
             list: { [weak self] in await self?.list() ?? [] },
             pick: { [weak self] id in await self?.complete(id: id) },
             title: wantsCode ? LocalizedStringKey("確認コードを入れる項目") : nil,
@@ -111,23 +111,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         received = true
         Task {
             guard await vaultExists() else { return showNoVault() }
-            status.text = String(localized: "確認しています…")
-            let opened = await Task.detached { () -> Result<MobileVault, Error> in
-                Result { try MobileVault(dataDir: VaultLocation.dataDirectory().path) }
-            }.value
-            guard case .success(let vault) = opened else {
-                if case .failure(let error) = opened { status.text = String(localized: "Vault を開けませんでした: \(error.localizedDescription)") }
-                return
-            }
-            self.vault = vault
             status.text = String(localized: "Face ID で確認してください")
-            do {
-                try await Task.detached { try vault.unlock() }.value
-                AutofillLog.write("unlock ok")
-            } catch {
-                AutofillLog.write("unlock error \(error)")
-                status.text = String(localized: "ロックを解除できませんでした"); AutofillLog.write("unlock error \(error)")
-                return
+            switch await unlock() {
+            case .ok: AutofillLog.write("unlock ok")
+            case .cancelled:
+                // 取りやめた。行き止まりにせず、やり直せる画面を出す。
+                return showUnlockFailed(nil) { [weak self] in self?.provide(id: id) }
+            case .failed(let message):
+                return showUnlockFailed(message) { [weak self] in self?.provide(id: id) }
             }
             status.text = String(localized: "入力しています…")
             await complete(id: id)
@@ -148,14 +139,20 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             show(PasskeyConfirmView(
                 site: identity.relyingPartyIdentifier,
                 user: identity.userName,
-                create: { [weak self] in await self?.createPasskey(request: request, identity: identity) },
+                create: { [weak self] in await self?.createPasskey(request: request, identity: identity) ?? nil },
                 cancel: { [weak self] in self?.cancel(.userCanceled) }
             ))
         }
     }
 
-    private func createPasskey(request: ASPasskeyCredentialRequest, identity: ASPasskeyCredentialIdentity) async {
-        guard await unlock(), let vault = openVault() else { return }   // 本人確認をやめたら、確認の画面に戻る
+    /// 作れなかった理由を返す（確認の画面に出す）。本人確認をやめたときは nil で、確認の画面に戻る。
+    private func createPasskey(request: ASPasskeyCredentialRequest, identity: ASPasskeyCredentialIdentity) async -> String? {
+        switch await unlock() {
+        case .ok: break
+        case .cancelled: return nil
+        case .failed(let message): return message
+        }
+        guard let vault = openVault() else { return String(localized: "データ置き場を開けません。") }
         let created = try? await Task.detached { () -> (PasskeyRegistration, [Item], [PasskeyInfo]) in
             let registration = try vault.passkeyCreate(
                 rpId: identity.relyingPartyIdentifier, userName: identity.userName, displayName: identity.userName,
@@ -164,7 +161,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             return (registration, try vault.list(), try vault.passkeys())
         }.value
         vault.lock()
-        guard let (registration, items, passkeys) = created else { return cancel(.failed) }
+        guard let (registration, items, passkeys) = created else { cancel(.failed); return nil }
         await IdentityRegistrar.register(items, passkeys: passkeys)
         await extensionContext.completeRegistrationRequest(using: ASPasskeyRegistrationCredential(
             relyingParty: identity.relyingPartyIdentifier,
@@ -172,6 +169,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             credentialID: registration.credentialId,
             attestationObject: registration.attestationObject
         ))
+        return nil
     }
 
     /// パスキーでログインする（署名して返す）。
@@ -182,7 +180,13 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         Task {
             guard await vaultExists() else { return showNoVault() }
             status.text = String(localized: "Face ID で確認してください")
-            guard await unlock(), let vault = openVault() else { status.text = String(localized: "ロックを解除できませんでした"); return }
+            let retry: () -> Void = { [weak self] in self?.assertPasskey(rpId: rpId, credentialID: credentialID, clientDataHash: clientDataHash) }
+            switch await unlock() {
+            case .ok: break
+            case .cancelled: return showUnlockFailed(nil, retry: retry)
+            case .failed(let message): return showUnlockFailed(message, retry: retry)
+            }
+            guard let vault = openVault() else { return showUnlockFailed(String(localized: "データ置き場を開けません。"), retry: retry) }
             let assertion = try? await Task.detached {
                 try vault.passkeyAssert(rpId: rpId, credentialId: credentialID, clientDataHash: clientDataHash)
             }.value
@@ -206,7 +210,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             guard await vaultExists() else { return showNoVault() }
             show(PasskeyListView(
                 site: rp,
-                unlock: { [weak self] in await self?.unlock() ?? false },
+                unlock: { [weak self] in await self?.unlock() ?? .cancelled },
                 load: { [weak self] in
                     guard let vault = self?.openVault() else { return [] }
                     let all = (try? await Task.detached { try vault.passkeys() }.value) ?? []
@@ -253,9 +257,32 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     // MARK: Vault の操作（本人確認の画面が出るので、画面を止めない別スレッドで）
 
-    private func unlock() async -> Bool {
-        guard let vault = openVault() else { return false }
-        return (try? await Task.detached { try vault.unlock() }.value) != nil
+    /// 解錠する。失敗の理由は捨てずに返し、画面に出す。
+    private func unlock() async -> AutofillUnlock {
+        guard let vault = openVault() else { return .failed(String(localized: "データ置き場を開けません。")) }
+        do {
+            try await Task.detached { try vault.unlock() }.value
+            return .ok
+        } catch MobileError.Cancelled {
+            return .cancelled
+        } catch MobileError.Failed(let message) {
+            AutofillLog.write("unlock failed")
+            return .failed(message)
+        } catch {
+            AutofillLog.write("unlock error \(error)")
+            return .failed(String(localized: "操作に失敗しました。"))
+        }
+    }
+
+    /// 解錠できなかった。理由（あれば）と「もう一度試す」を出す。閉じるのは右上の ×。
+    private func showUnlockFailed(_ detail: String?, retry: @escaping () -> Void) {
+        show(AutofillMessageView(
+            title: "ロックを解除できませんでした",
+            message: "Face ID か、端末のパスコードで開きます。",
+            detail: detail,
+            retry: retry,
+            close: { [weak self] in self?.cancel(.userCanceled) }
+        ))
     }
 
     private func list() async -> [Item] {

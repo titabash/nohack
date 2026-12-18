@@ -24,8 +24,8 @@ use sync_engine::{
 
 /// プロトコルの識別子。互換性のない変更をしたら番号を上げる。
 const ALPN: &[u8] = b"nohack/sync/1";
-/// 1 メッセージの上限。
-const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// 1 メッセージの上限。`sync-engine` は、同期の応答がこれを超えないように分けて返す。
+const MAX_MESSAGE_BYTES: usize = sync_engine::MAX_MESSAGE_BYTES;
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// 復号シェアの依頼の待ち時間。相手の端末で利用者が確認する時間を含む。
 const DECRYPT_TIMEOUT: Duration = Duration::from_secs(90);
@@ -494,7 +494,17 @@ mod tests {
                 notes: String::new(),
                 totp: String::new(),
             };
-            vault.add(&me.vault_context().unwrap(), &input, &mut OsRng).unwrap()
+            let id = vault.add(&me.vault_context().unwrap(), &input, &mut OsRng).unwrap();
+            // 長いメモの項目。1 回の応答にまとめると、1 メッセージの上限を超える。
+            for i in 0..5 {
+                let mut large = input.clone();
+                large.title = format!("z-large-{i}");
+                large.notes = "n".repeat(150_000);
+                vault.add(&me.vault_context().unwrap(), &large, &mut OsRng).unwrap();
+            }
+            let stored: usize = Store::open(&db_a).unwrap().records(true).unwrap().iter().map(|r| r.meta.len() + r.secret.len()).sum();
+            assert!(stored > MAX_MESSAGE_BYTES / 2, "{stored}");
+            id
         })
         .await
         .unwrap();
@@ -518,7 +528,9 @@ mod tests {
             let mut vault = SharedVault::new(Store::open(&db_b).unwrap());
             vault.unlock(&me, "test").unwrap();
             let ctx = me.vault_context().unwrap();
-            assert_eq!(vault.pull(&ctx, &mut net_b, &a_id), Ok(1));
+            // 応答は上限に収まる分ずつ届き、足りない分は頼み直して、全部そろう。
+            assert_eq!(vault.pull(&ctx, &mut net_b, &a_id), Ok(6));
+            assert_eq!(vault.pull(&ctx, &mut net_b, &a_id), Ok(0));
             assert_eq!(vault.list(&ctx).unwrap()[0].title, "github");
             let unwrap = |r: &RecordRef, e: &[u8], share: Vec<u8>| me.unwrap(r, e, &[share], &mut OsRng);
             assert_eq!(vault.reveal(&ctx, &mut net_b, &unwrap, &id, None).unwrap().password, "hunter2");

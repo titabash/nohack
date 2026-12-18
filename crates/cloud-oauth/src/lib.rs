@@ -16,7 +16,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::net::{Ipv6Addr, TcpListener, TcpStream};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -181,12 +181,16 @@ impl SignIn {
         }
         let deadline = Instant::now() + timeout;
         loop {
+            // 期限は毎回確かめる。受け口を叩き続けるプログラムがいても、待ち時間は延びない。
+            if Instant::now() >= deadline {
+                return Err(OAuthError::SignIn);
+            }
             let mut idle = true;
             for listener in &self.listeners {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         idle = false;
-                        if let Some(result) = self.answer(stream) {
+                        if let Some(result) = self.answer(stream, deadline) {
                             return result;
                         }
                     }
@@ -195,20 +199,15 @@ impl SignIn {
                 }
             }
             if idle {
-                if Instant::now() >= deadline {
-                    return Err(OAuthError::SignIn);
-                }
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
     }
 
     /// 受け口に来た 1 件に答える。サインインの結果なら `Some`、無関係なら `None`（待ち続ける）。
-    fn answer(&self, mut stream: TcpStream) -> Option<Result<Zeroizing<String>, OAuthError>> {
-        stream.set_nonblocking(false).ok();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        let mut line = String::new();
-        BufReader::new(&stream).read_line(&mut line).ok();
+    fn answer(&self, mut stream: TcpStream, deadline: Instant) -> Option<Result<Zeroizing<String>, OAuthError>> {
+        // 要求を送ってこない、少しずつしか送らない、大きすぎる接続は、返事をせずに切って待ち続ける。
+        let line = read_request_line(&stream, deadline.min(Instant::now() + REQUEST_TIME))?;
         // "GET /?code=...&state=... HTTP/1.1"
         let target = line.split_whitespace().nth(1).unwrap_or("");
         let query = url::Url::parse(&format!("http://127.0.0.1{target}")).ok();
@@ -234,6 +233,36 @@ impl SignIn {
             None => None,
         }
     }
+}
+
+/// 受け口で読む要求の大きさの上限。サインインの結果は 1 行目に収まり、これよりずっと小さい。
+const MAX_REQUEST: usize = 8192;
+/// 1 件の接続が要求の 1 行目を送り終えるまでに待つ時間。
+const REQUEST_TIME: Duration = Duration::from_secs(5);
+
+/// 要求の 1 行目を読む。`until` までに届かない場合と、[`MAX_REQUEST`] を超える場合は `None`。
+///
+/// 時間の上限は 1 回の読み込みごとではなく接続全体に掛ける。そうしないと、少しずつ送り続ける
+/// 接続が、受け口をいつまでも占有できる。
+fn read_request_line(mut stream: &TcpStream, until: Instant) -> Option<String> {
+    stream.set_nonblocking(false).ok()?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !raw.contains(&b'\n') {
+        let left = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        stream.set_read_timeout(Some(left)).ok()?;
+        match stream.read(&mut buf) {
+            // 相手が送り終えて閉じた。届いた分で判断する。
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(_) => return None,
+        }
+        if raw.len() > MAX_REQUEST {
+            return None;
+        }
+    }
+    let line = raw.split(|b| *b == b'\n').next().unwrap_or_default();
+    Some(String::from_utf8_lossy(line).into_owned())
 }
 
 type Rotation = Box<dyn Fn(&str) + Send + Sync>;
@@ -315,7 +344,6 @@ impl Tokens {
 /// テストのための、ブラウザの代わり。サインインの結果を受け口へ届ける。
 #[doc(hidden)]
 pub fn browser_returns(redirect_uri: &str, query: &str) {
-    use std::io::Read;
     let port: u16 = redirect_uri.rsplit(':').next().and_then(|p| p.parse().ok()).expect("redirect port");
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to loopback");
     let _ = write!(stream, "GET /?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");

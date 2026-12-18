@@ -22,12 +22,18 @@
 //!   封印して保存する。
 //!
 //! 未監査。端末の追加・失効（鍵世代の更新）は未実装。相手への許可の使用量は再起動で 0 に戻る。
+//!
+//! 鍵の作成は途中から続けられる。確定前の結果と配りかけの鍵は、他の秘密と同じ封印で保存する
+//! （[`Node::save`]）。通信を待つ間に端末の状態を握らない形は [`run_dkg_shared`] と
+//! [`distribute_vault_keys_shared`]。
 
 #![forbid(unsafe_code)]
 
 pub mod shared;
 
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::sync::Mutex;
 
 use crypto_core::{encoding, RecordAad};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -98,9 +104,11 @@ impl Roster {
     }
 
     /// 利用者が読み合わせて確認するための短い表示（全員の端末で一致するはず）。
+    ///
+    /// 80 ビット分を、4 文字ずつ 5 組で出す（例: `3f9a-0c41-77d2-e5b8-1a6f`）。中継できる攻撃者が、
+    /// 自分の鍵を変えながら「別の名簿なのに同じ表示」を探すには 2^80 回ほどの計算が要る。
     pub fn fingerprint(&self) -> String {
-        let h = self.hash();
-        format!("{}-{}-{}", hex::encode(&h[..2]), hex::encode(&h[2..4]), hex::encode(&h[4..6]))
+        grouped(&self.hash()[..FINGERPRINT_BYTES])
     }
 
     fn participants(&self) -> Option<Vec<ParticipantId>> {
@@ -125,6 +133,14 @@ impl Roster {
             && (2..=self.members.len()).contains(&t);
         ok.then_some(()).ok_or(SyncError::InvalidRoster)
     }
+}
+
+/// 読み合わせる確認コードの長さ（80 ビット）。
+const FINGERPRINT_BYTES: usize = 10;
+
+/// 読み合わせやすいよう、16 進 4 文字ずつに区切る。
+fn grouped(bytes: &[u8]) -> String {
+    bytes.chunks(2).map(hex::encode).collect::<Vec<_>>().join("-")
 }
 
 /// 1 人のディーラーの寄与。同報する値と、宛先ごとに封印した鍵断片。
@@ -195,10 +211,12 @@ pub enum Request {
     VaultKeys { roster_hash: [u8; 32], keys: VaultKeys },
     /// 端末の構成の提案。受け取った端末は、利用者が確認して承認するまで何もしない。
     ProposeRoster { roster: Roster, address_book: Vec<(DeviceId, Vec<u8>)> },
-    /// 持っている項目の一覧（識別子と版）。
+    /// 持っている項目の一覧（識別子と版）。古い版の端末が使う。新しい端末は `SyncHeads` を使う。
     SyncList,
-    /// 項目の取得。
+    /// 項目の取得。応答が大きくなりすぎるときは、頼んだ順に入る分だけが返る。
     SyncGet { ids: Vec<String> },
+    /// 持っている項目の一覧（識別子の順）。`after` より後の識別子から、応答に入る分だけ返す。
+    SyncHeads { after: Option<String> },
 }
 
 /// 一覧用の鍵と復旧公開鍵。`sealed_index_secret` は配布時には宛先の受け取り用の鍵宛て、
@@ -237,6 +255,108 @@ impl From<WireRow> for RecordRow {
 /// 1 回の取得で返す項目数の上限。
 const MAX_ROWS_PER_REQUEST: usize = 200;
 
+/// 通信で運ぶ 1 メッセージの上限。通信層（`p2p-transport`）はこれを超えるものを受け取らない。
+pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// 同期の応答に詰める量の上限（直列化した大きさ）。メッセージの上限の半分にして余裕を持たせる。
+/// 超える分は返さず、相手が続きを頼み直す。
+const SYNC_REPLY_BUDGET: usize = MAX_MESSAGE_BYTES / 2;
+
+/// 同じ項目の 2 つの行のどちらを残すかを決める順位。大きいほうを残す。
+///
+/// どの端末も同じ規則で比べるので、2 台が同時に同じ項目を変えても（版が同じで中身が違っても）、
+/// 同期すれば全員が同じ行に落ち着く。比べる順:
+///
+/// 1. 版が大きいほう。
+/// 2. 版が同じなら、削除の印より中身のある行。消した項目が戻ることはあっても、
+///    編集した内容が削除で黙って失われることはない。
+/// 3. 更新時刻が新しいほう。
+/// 4. 暗号文のハッシュが大きいほう（時刻まで同じときの最後の決め手）。
+pub(crate) type Rank = (u64, bool, u64, [u8; 16]);
+
+/// 行の中身（暗号文）のハッシュ。中身が違うことの検出と、順位の最後の決め手に使う。
+pub(crate) fn row_digest(meta: &[u8], secret: &[u8]) -> [u8; 16] {
+    let hash = Sha256::digest(encoding::concat(&[b"nohack/sync/row/v1", meta, secret]));
+    let mut digest = [0u8; 16];
+    digest.copy_from_slice(&hash[..16]);
+    digest
+}
+
+pub(crate) fn row_rank(row: &RecordRow) -> Rank {
+    (row.version, !row.deleted, row.updated_at, row_digest(&row.meta, &row.secret))
+}
+
+/// 項目 1 件の見出し。中身を取り寄せるかどうかを、これだけで決められる。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncHead {
+    pub id: String,
+    pub version: u64,
+    pub deleted: bool,
+    pub updated_at: u64,
+    /// 行の中身（暗号文）のハッシュ。
+    pub digest: [u8; 16],
+}
+
+impl SyncHead {
+    pub(crate) fn rank(&self) -> Rank {
+        (self.version, !self.deleted, self.updated_at, self.digest)
+    }
+}
+
+/// 見出しの一覧を、`after` より後の識別子から `budget` に入る分だけ作る。続きがあれば true。
+pub(crate) fn heads_page(store: &Store, after: Option<&str>, budget: usize) -> Result<(Vec<SyncHead>, bool), Refusal> {
+    let rows = store.records(true).map_err(|_| Refusal::Internal)?;
+    let mut heads = Vec::new();
+    let mut used = 0;
+    for row in rows.into_iter().filter(|r| after.is_none_or(|a| r.id.as_str() > a)) {
+        let head = SyncHead {
+            digest: row_digest(&row.meta, &row.secret),
+            id: row.id,
+            version: row.version,
+            deleted: row.deleted,
+            updated_at: row.updated_at,
+        };
+        let size = encode(&head).len();
+        // 1 件は必ず入れる（何も返さないと、相手が先へ進めない）。
+        if !heads.is_empty() && used + size > budget {
+            return Ok((heads, true));
+        }
+        used += size;
+        heads.push(head);
+    }
+    Ok((heads, false))
+}
+
+/// 1 件でこれを超える行は運ばない（応答全体が通信の上限に収まらなくなる）。
+const MAX_ROW_BYTES: usize = MAX_MESSAGE_BYTES - 16 * 1024;
+
+/// 頼まれた項目を、頼まれた順に `budget` に入る分だけ返す。持っていない項目は飛ばす。
+///
+/// 1 件だけで通信の上限を超える項目も飛ばす（今の方式では運べない）。飛ばさずに入れると応答が
+/// 丸ごと届かず、他の項目の同期まで止まる。
+pub(crate) fn rows_reply(store: &Store, ids: &[String], budget: usize) -> Result<Vec<WireRow>, Refusal> {
+    if ids.len() > MAX_ROWS_PER_REQUEST {
+        return Err(Refusal::BadRequest);
+    }
+    let mut rows = Vec::new();
+    let mut used = 0;
+    for id in ids {
+        let Some(row) = store.record(id).map_err(|_| Refusal::Internal)? else { continue };
+        let row = WireRow::from(row);
+        let size = encode(&row).len();
+        if size > MAX_ROW_BYTES {
+            continue;
+        }
+        // 1 件は必ず入れる（何も返さないと、相手が先へ進めない）。
+        if !rows.is_empty() && used + size > budget {
+            break;
+        }
+        used += size;
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 fn index_aad(roster_hash: &[u8; 32], recipient: &DeviceId) -> Vec<u8> {
     encoding::concat(&[b"nohack/vault-keys/index/v1", roster_hash, &recipient.0])
 }
@@ -270,6 +390,8 @@ pub enum Response {
     Accepted,
     SyncHeads(Vec<(String, u64)>),
     SyncRows(Vec<WireRow>),
+    /// `Request::SyncHeads` への応答。`more` なら、最後の識別子を `after` にして続きを頼む。
+    SyncPage { heads: Vec<SyncHead>, more: bool },
     Refused(Refusal),
 }
 
@@ -314,6 +436,8 @@ pub enum SyncError {
     State,
     #[error("vault data error: {0}")]
     Vault(String),
+    #[error("key setup is already running on this device")]
+    Busy,
 }
 
 impl From<HardwareError> for SyncError {
@@ -331,6 +455,10 @@ struct Active {
     roster: Roster,
     share: Share,
     group: GroupPublic,
+    /// この鍵の作成を取りまとめた端末（この端末が検証と確定の連絡を受け入れた相手）。
+    /// 一覧用の鍵と復旧公開鍵は、この端末からだけ受け取る。
+    /// この項目ができる前に保存された状態では None（[`Node::install_vault_keys`] を参照）。
+    coordinator: Option<DeviceId>,
 }
 
 /// この端末の鍵断片の持ち方。
@@ -408,13 +536,21 @@ pub struct Node<P: HardwareKeyProvider> {
     guarded: bool,
     /// 配り終えていない一覧用の鍵と復旧断片（[`distribute_vault_keys`] のやり直し用）。
     key_setup: Option<KeySetup>,
+    /// 承認済みの名簿を提案した端末（鍵の作成を始める役）。この端末自身が作った名簿なら自分。
+    /// 分かっているときは、鍵の作成の要求をこの端末からだけ受け付ける。
+    proposer: Option<DeviceId>,
+    /// この端末が取りまとめ役として鍵の作成を進めている最中か（保存しない）。
+    setup_running: bool,
+    /// 鍵の作成の節目で、すぐに状態を書き込む先（[`Node::enable_autosave`]）。
+    autosave: Option<Store>,
 }
 
 /// 配っている途中の一覧用の鍵と復旧断片。
 ///
-/// 配布が途中で失敗したとき、やり直しで同じ鍵を配るためにメモリにだけ持つ（保存しない）。
-/// 受け取り済みの端末は別の鍵への差し替えを断るので、作り直した鍵では続きができない。
-/// 全員に配り終えたら消す。
+/// 配布が途中で失敗したとき、やり直しで同じ鍵を配るために持つ。受け取り済みの端末は別の鍵への
+/// 差し替えを断るので、作り直した鍵では続きができない。アプリを終了しても続けられるよう、
+/// 鍵断片と同じく、この端末のハードウェア鍵宛てに封印して保存する（[`Node::save`]）。
+/// 全員に配り終えたら、メモリからも保存した状態からも消す。
 struct KeySetup {
     roster_hash: [u8; 32],
     index_secret: Zeroizing<Scalar>,
@@ -499,6 +635,9 @@ impl<P: HardwareKeyProvider> Node<P> {
             revision: 0,
             guarded: false,
             key_setup: None,
+            proposer: None,
+            setup_running: false,
+            autosave: None,
             provider,
             signing: SigningKey::from_bytes(identity_seed),
             transport,
@@ -554,13 +693,70 @@ impl<P: HardwareKeyProvider> Node<P> {
         }
         self.approved = Some(roster);
         self.pending = None;
+        // 誰が提案したかは、呼び出し側が分かっているときだけ後から入れる。
+        self.proposer = None;
         self.revision += 1;
+        Ok(())
+    }
+
+    /// この端末で作った名簿を承認する。この端末が、鍵の作成を始める役になる。
+    ///
+    /// 以後、この名簿の鍵の作成はこの端末からしか始められない（他のメンバーが取りまとめ役を
+    /// 名乗っても断る）。保存されるので、アプリを起動し直しても役は変わらない。
+    pub fn approve_roster_as_creator(&mut self, roster: Roster) -> Result<(), SyncError> {
+        self.approve_roster(roster)?;
+        self.proposer = Some(self.device_id());
         Ok(())
     }
 
     /// この端末の利用者が承認した名簿。
     pub fn approved_roster(&self) -> Option<&Roster> {
         self.approved.as_ref()
+    }
+
+    /// 一覧用の鍵を配っている途中か（取りまとめ役の端末で、まだ受け取っていない端末がある）。
+    /// 真の間は、もう一度 [`distribute_vault_keys`] を呼んで続きを行う必要がある。
+    pub fn has_unfinished_key_setup(&self) -> bool {
+        let active = self.active.as_ref().map(|a| a.roster.hash());
+        self.key_setup.as_ref().is_some_and(|s| Some(s.roster_hash) == active)
+    }
+
+    /// この端末が取りまとめ役として、鍵の作成を進めている最中か。
+    pub fn setup_in_progress(&self) -> bool {
+        self.setup_running
+    }
+
+    /// 承認済みの名簿で、この端末が鍵の作成を始める役か。
+    pub fn is_creator(&self) -> bool {
+        self.approved.is_some() && self.proposer == Some(self.device_id())
+    }
+
+    /// 鍵の作成の節目（確定前の結果ができた、使い始めた、鍵を受け取った、配り始めた）で、
+    /// 応答を返す前に状態を `store` に書き込むようにする。[`Node::save`] と同じ内容を同じ場所に書く。
+    ///
+    /// 書き込む前にアプリが終了すると、取りまとめ役は先へ進んだのにこの端末だけが途中の結果を
+    /// 失い、鍵の作成を続けられなくなる。それを防ぐ。
+    pub fn enable_autosave(&mut self, store: Store) {
+        self.autosave = Some(store);
+    }
+
+    /// 節目の状態を書き込む（[`Node::enable_autosave`] を呼んでいなければ何もしない）。
+    fn checkpoint(&mut self, rng: &mut (impl RngCore + CryptoRng)) -> Result<(), SyncError> {
+        self.revision += 1;
+        match &self.autosave {
+            Some(store) => self.save(store, rng),
+            None => Ok(()),
+        }
+    }
+
+    /// 一覧用の鍵と復旧公開鍵の短い表示。鍵を受け取った後に返る。
+    ///
+    /// 全員の端末で同じになるはずの値で、同じ復旧鍵を持っていることを画面で見比べられる。
+    /// 公開鍵だけから作るので、秘密は含まない。
+    pub fn vault_keys_fingerprint(&self) -> Option<String> {
+        let keys = self.vault_keys.as_ref()?;
+        let hash = Sha256::digest(encoding::concat(&[b"nohack/vault-keys/fingerprint/v1", &keys.index_public, &keys.recovery_public]));
+        Some(grouped(&hash[..FINGERPRINT_BYTES]))
     }
 
     /// 保存が必要な変更のたびに増える番号。前回保存したときの値と比べて、保存するか決める。
@@ -577,6 +773,8 @@ impl<P: HardwareKeyProvider> Node<P> {
     pub fn accept_proposal(&mut self) -> Result<Vec<(DeviceId, Vec<u8>)>, SyncError> {
         let proposal = self.proposal.take().ok_or(SyncError::NotReady)?;
         self.approve_roster(proposal.roster)?;
+        // 利用者が承認したのは「この端末が提案した構成」。鍵の作成も、その端末にだけ任せる。
+        self.proposer = Some(proposal.from);
         Ok(proposal.address_book)
     }
 
@@ -666,21 +864,35 @@ impl<P: HardwareKeyProvider> Node<P> {
     }
 
     /// 一覧用の鍵を受け取って保存する。解錠用の鍵宛てに封印し直すので、以後は解錠しないと使えない。
+    ///
+    /// 受け取るのは、この鍵の作成を取りまとめた端末からだけ。どの項目の鍵も復旧公開鍵宛てにも
+    /// 包むので、メンバーなら誰からでも受け取ると、自分が秘密を持つ復旧鍵を先に送り付けた 1 台が、
+    /// 後で全項目を単独で開けてしまう（他の端末の協力という前提が崩れる）。
+    /// 取りまとめ役は、利用者が構成を承認したときに「鍵を作る端末」として選んだ端末で、復旧鍵を
+    /// 作る端末を信頼するのは単独モード（その端末自身が復旧鍵を作る）と同じ。
+    ///
+    /// この項目ができる前に保存された状態には、取りまとめ役の記録がない。その端末は、既に
+    /// 受け取った鍵と同じものの再送にだけ「受け取り済み」と答え、新しい鍵は誰からも受け取らない
+    /// （鍵の作成が済んだ端末はもう受け取る必要がない。作成の途中で更新した端末は、構成からやり直す）。
     fn install_vault_keys(
         &mut self,
+        from: &DeviceId,
         roster_hash: &[u8; 32],
         keys: &VaultKeys,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(), Refusal> {
-        let matches = self.active.as_ref().is_some_and(|a| &a.roster.hash() == roster_hash);
-        if !matches {
-            return Err(Refusal::NotReady);
+        let coordinator = self.active_for(roster_hash).ok_or(Refusal::NotReady)?.coordinator;
+        if coordinator.is_some_and(|c| &c != from) {
+            return Err(Refusal::Denied);
         }
         // 既にある鍵を後から差し替えさせない。同じ鍵がもう一度届いた場合（取りまとめ役が、途中で
         // 失敗した配布をやり直した）は、何も変えずに受け取り済みと答える。
         if let Some(installed) = &self.vault_keys {
             let same = installed.index_public == keys.index_public && installed.recovery_public == keys.recovery_public;
             return if same { Ok(()) } else { Err(Refusal::Denied) };
+        }
+        if coordinator.is_none() {
+            return Err(Refusal::Denied);
         }
         let sealed = DeviceSealed::from_bytes(&keys.sealed_index_secret).map_err(|_| Refusal::BadRequest)?;
         let aad = index_aad(roster_hash, &self.device_id());
@@ -700,8 +912,7 @@ impl<P: HardwareKeyProvider> Node<P> {
             recovery_public: keys.recovery_public,
             sealed_index_secret: resealed.to_bytes(),
         });
-        self.revision += 1;
-        Ok(())
+        self.checkpoint(rng).map_err(|_| Refusal::Internal)
     }
 
     fn is_peer(&self, from: &DeviceId) -> Result<(), Refusal> {
@@ -709,24 +920,19 @@ impl<P: HardwareKeyProvider> Node<P> {
         (from != &self.device_id() && active.roster.member_by_device(from).is_some()).then_some(()).ok_or(Refusal::NotAMember)
     }
 
+    /// 古い版の端末向けの一覧。続きを頼む手段がないので、応答に入る分だけを返す。
     fn sync_heads(&self) -> Result<Vec<(String, u64)>, Refusal> {
         let store = self.store.as_ref().ok_or(Refusal::NotReady)?;
-        let rows = store.records(true).map_err(|_| Refusal::Internal)?;
-        Ok(rows.into_iter().map(|r| (r.id, r.version)).collect())
+        let (heads, _) = heads_page(store, None, SYNC_REPLY_BUDGET)?;
+        Ok(heads.into_iter().map(|h| (h.id, h.version)).collect())
+    }
+
+    fn sync_page(&self, after: Option<&str>) -> Result<(Vec<SyncHead>, bool), Refusal> {
+        heads_page(self.store.as_ref().ok_or(Refusal::NotReady)?, after, SYNC_REPLY_BUDGET)
     }
 
     fn sync_rows(&self, ids: &[String]) -> Result<Vec<WireRow>, Refusal> {
-        let store = self.store.as_ref().ok_or(Refusal::NotReady)?;
-        if ids.len() > MAX_ROWS_PER_REQUEST {
-            return Err(Refusal::BadRequest);
-        }
-        let mut rows = Vec::new();
-        for id in ids {
-            if let Some(row) = store.record(id).map_err(|_| Refusal::Internal)? {
-                rows.push(row.into());
-            }
-        }
-        Ok(rows)
+        rows_reply(self.store.as_ref().ok_or(Refusal::NotReady)?, ids, SYNC_REPLY_BUDGET)
     }
 
     pub fn group(&self) -> Option<&GroupPublic> {
@@ -751,9 +957,31 @@ impl<P: HardwareKeyProvider> Node<P> {
         self.active_for(roster_hash).map_or(Ok(()), |_| Err(Refusal::Denied))
     }
 
-    fn deal(&self, roster: &Roster, rng: &mut (impl RngCore + CryptoRng)) -> Result<DkgContribution, Refusal> {
+    /// 鍵の作成の要求を、この相手から受け付けてよいか。
+    ///
+    /// - 名簿を提案した端末が分かっているなら、その端末からだけ受け付ける。利用者が承認したのは
+    ///   その端末を「鍵を作る端末」とする構成で、他のメンバーが取りまとめ役を名乗ることはできない。
+    /// - この端末自身が取りまとめ役として進めている間は、他の端末からの要求を断る。2 台が同時に
+    ///   取りまとめ役になると、それぞれが別の鍵を使い始めて、元に戻せなくなる。
+    fn accepts_setup_from(&self, from: &DeviceId) -> Result<(), Refusal> {
+        let me = self.device_id();
+        let allowed = self.proposer.is_none_or(|p| &p == from) && (!self.setup_running || from == &me);
+        allowed.then_some(()).ok_or(Refusal::Denied)
+    }
+
+    /// 取りまとめ役としての処理を始める。既に進めている最中なら断る。
+    fn begin_setup(&mut self) -> Result<(), SyncError> {
+        if self.setup_running {
+            return Err(SyncError::Busy);
+        }
+        self.setup_running = true;
+        Ok(())
+    }
+
+    fn deal(&self, from: &DeviceId, roster: &Roster, rng: &mut (impl RngCore + CryptoRng)) -> Result<DkgContribution, Refusal> {
         let roster_hash = roster.hash();
         self.refuse_if_active(&roster_hash)?;
+        self.accepts_setup_from(from)?;
         let me = roster.member_by_device(&self.device_id()).ok_or(Refusal::Internal)?;
         let my_id = ParticipantId::new(me.participant).ok_or(Refusal::Internal)?;
         let participants = roster.participants().ok_or(Refusal::Internal)?;
@@ -778,9 +1006,16 @@ impl<P: HardwareKeyProvider> Node<P> {
         Ok(DkgContribution { dealer: me.participant, broadcast, sealed_shares, signature })
     }
 
-    fn finalize(&mut self, roster: &Roster, contributions: &[DkgContribution]) -> Result<[u8; 32], Refusal> {
+    fn finalize(
+        &mut self,
+        from: &DeviceId,
+        roster: &Roster,
+        contributions: &[DkgContribution],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<[u8; 32], Refusal> {
         let roster_hash = roster.hash();
         self.refuse_if_active(&roster_hash)?;
+        self.accepts_setup_from(from)?;
         let me = roster.member_by_device(&self.device_id()).ok_or(Refusal::Internal)?;
         let my_id = ParticipantId::new(me.participant).ok_or(Refusal::Internal)?;
         let participants = roster.participants().ok_or(Refusal::Internal)?;
@@ -818,12 +1053,16 @@ impl<P: HardwareKeyProvider> Node<P> {
             dkg::finalize(&roster_hash, my_id, usize::from(roster.threshold), &participants, &broadcasts, &my_shares)
                 .map_err(|_| Refusal::InvalidDkg)?;
         let transcript = group.transcript;
-        self.pending = Some(Active { roster: roster.clone(), share: Share::Open(share), group });
+        self.pending = Some(Active { roster: roster.clone(), share: Share::Open(share), group, coordinator: Some(*from) });
+        // 返事をする前に書き込む。取りまとめ役はこの返事を見て確定へ進むので、ここで結果を失うと
+        // 続きができなくなる。
+        self.checkpoint(rng).map_err(|_| Refusal::Internal)?;
         Ok(transcript)
     }
 
     fn commit(
         &mut self,
+        from: &DeviceId,
         roster_hash: &[u8; 32],
         transcript: &[u8; 32],
         rng: &mut (impl RngCore + CryptoRng),
@@ -840,12 +1079,16 @@ impl<P: HardwareKeyProvider> Node<P> {
         if !matches {
             return Err(Refusal::InvalidDkg);
         }
+        // 確定の連絡は、検証を頼んできた端末（取りまとめ役）からだけ受け付ける。
+        self.accepts_setup_from(from)?;
+        if self.pending.as_ref().is_some_and(|p| p.coordinator != Some(*from)) {
+            return Err(Refusal::Denied);
+        }
         self.active = self.pending.take();
-        self.revision += 1;
         if self.guarded {
             self.seal_share(rng).map_err(|_| Refusal::Internal)?;
         }
-        Ok(())
+        self.checkpoint(rng).map_err(|_| Refusal::Internal)
     }
 
     fn label(roster: &Roster, record: &RecordRef) -> Vec<u8> {
@@ -929,17 +1172,17 @@ impl<P: HardwareKeyProvider> Node<P> {
             Request::DkgDeal { roster_hash } => self
                 .approved_for(&roster_hash, from)
                 .cloned()
-                .and_then(|roster| self.deal(&roster, rng))
+                .and_then(|roster| self.deal(from, &roster, rng))
                 .map(Response::DkgContribution),
             Request::DkgFinalize { roster_hash, contributions } => self
                 .approved_for(&roster_hash, from)
                 .cloned()
-                .and_then(|roster| self.finalize(&roster, &contributions))
+                .and_then(|roster| self.finalize(from, &roster, &contributions, rng))
                 .map(|transcript| Response::DkgTranscript { transcript }),
             Request::DkgCommit { roster_hash, transcript } => self
                 .approved_for(&roster_hash, from)
                 .map(|_| ())
-                .and_then(|()| self.commit(&roster_hash, &transcript, rng))
+                .and_then(|()| self.commit(from, &roster_hash, &transcript, rng))
                 .map(|()| Response::DkgCommitted),
             Request::Decrypt { record, envelope, purpose: _ } => {
                 self.decryption_share(from, &record, &envelope, now, rng).map(Response::DecryptionShare)
@@ -947,13 +1190,17 @@ impl<P: HardwareKeyProvider> Node<P> {
             Request::VaultKeys { roster_hash, keys } => self
                 .approved_for(&roster_hash, from)
                 .map(|_| ())
-                .and_then(|()| self.install_vault_keys(&roster_hash, &keys, rng))
+                .and_then(|()| self.install_vault_keys(from, &roster_hash, &keys, rng))
                 .map(|()| Response::Accepted),
             Request::ProposeRoster { roster, address_book } => {
                 self.receive_proposal(from, roster, address_book).map(|()| Response::Accepted)
             }
             Request::SyncList => self.is_peer(from).and_then(|()| self.sync_heads()).map(Response::SyncHeads),
             Request::SyncGet { ids } => self.is_peer(from).and_then(|()| self.sync_rows(&ids)).map(Response::SyncRows),
+            Request::SyncHeads { after } => self
+                .is_peer(from)
+                .and_then(|()| self.sync_page(after.as_deref()))
+                .map(|(heads, more)| Response::SyncPage { heads, more }),
         };
         result.unwrap_or_else(Response::Refused)
     }
@@ -1000,13 +1247,55 @@ fn expect<T>(peer: &DeviceId, response: Response, pick: impl FnOnce(Response) ->
     }
 }
 
+/// 端末の状態を短く借りる手段。通信を待つ間は借りない。
+///
+/// `&mut Node` はそのまま渡し、`&Mutex<Node>` は借りる間だけ握る。鍵の作成の手順を、
+/// 状態を握ったまま進める形（[`run_dkg`]）と、握らずに進める形（[`run_dkg_shared`]）で共有する。
+trait Hold<P: HardwareKeyProvider> {
+    fn with<T>(&mut self, f: impl FnOnce(&mut Node<P>) -> T) -> T;
+}
+
+impl<P: HardwareKeyProvider> Hold<P> for &mut Node<P> {
+    fn with<T>(&mut self, f: impl FnOnce(&mut Node<P>) -> T) -> T {
+        f(self)
+    }
+}
+
+impl<P: HardwareKeyProvider> Hold<P> for &Mutex<Node<P>> {
+    fn with<T>(&mut self, f: impl FnOnce(&mut Node<P>) -> T) -> T {
+        f(&mut self.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// 取りまとめ役としての処理の間だけ立てる印。途中で失敗しても、落とすときに必ず下ろす。
+struct Setup<P: HardwareKeyProvider, A: Hold<P>> {
+    me: A,
+    provider: PhantomData<P>,
+}
+
+impl<P: HardwareKeyProvider, A: Hold<P>> Setup<P, A> {
+    fn begin(mut me: A) -> Result<Self, SyncError> {
+        me.with(Node::begin_setup)?;
+        Ok(Self { me, provider: PhantomData })
+    }
+}
+
+impl<P: HardwareKeyProvider, A: Hold<P>> Drop for Setup<P, A> {
+    fn drop(&mut self) {
+        self.me.with(|node| node.setup_running = false);
+    }
+}
+
 /// 取りまとめ役として分散鍵生成を進める。全員の結果が一致したときだけ鍵を使い始める。
 ///
 /// 事前に、全メンバーがそれぞれの端末で同じ名簿を承認していること。
 ///
-/// やり直し: 確定の連絡が一部の端末に届かずに失敗した場合は、もう一度呼ぶと、同じ鍵のまま
-/// 残りの端末に確定の連絡を送り直す（鍵は作り直さない）。その端末が確定前の結果を失っていた
-/// 場合（再起動など）は `InvalidDkg` で断られ、続きはできない。
+/// やり直し: 途中で失敗した場合は、もう一度呼ぶ。自分が既に使い始めていれば、同じ鍵のまま
+/// 残りの端末に確定の連絡を送り直す（鍵は作り直さない）。各端末は確定前の結果を保存しているので、
+/// 相手やこの端末がアプリを起動し直した後でも続けられる。
+///
+/// 端末の状態を借りたまま通信する。他の端末からの要求や画面の表示を止めたくないときは
+/// [`run_dkg_shared`] を使う。
 pub fn run_dkg<P: HardwareKeyProvider>(
     me: &mut Node<P>,
     roster: &Roster,
@@ -1014,21 +1303,48 @@ pub fn run_dkg<P: HardwareKeyProvider>(
     now: u64,
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<GroupPublic, SyncError> {
+    run_dkg_on(me, roster, network, now, rng)
+}
+
+/// [`run_dkg`] と同じ処理を、通信を待つ間は端末の状態を握らずに進める。
+///
+/// 相手の応答を待つ間も、この端末は他の端末からの要求に応じ、画面の問い合わせにも答えられる。
+/// その間に他の端末が取りまとめ役を始めようとしても断る（[`Node::accepts_setup_from`]）。
+/// 同じ端末で 2 回同時に呼ぶと、後から呼んだほうは [`SyncError::Busy`] ですぐに戻る。
+pub fn run_dkg_shared<P: HardwareKeyProvider>(
+    me: &Mutex<Node<P>>,
+    roster: &Roster,
+    network: &mut impl Network,
+    now: u64,
+    rng: &mut (impl RngCore + CryptoRng),
+) -> Result<GroupPublic, SyncError> {
+    run_dkg_on(me, roster, network, now, rng)
+}
+
+fn run_dkg_on<P: HardwareKeyProvider, A: Hold<P>>(
+    mut me: A,
+    roster: &Roster,
+    network: &mut impl Network,
+    now: u64,
+    rng: &mut (impl RngCore + CryptoRng),
+) -> Result<GroupPublic, SyncError> {
     roster.validate()?;
-    let my_id = me.device_id();
+    let my_id = me.with(|node| node.device_id());
     roster.member_by_device(&my_id).ok_or(SyncError::NotInRoster)?;
     let roster_hash = roster.hash();
+    let mut setup = Setup::begin(me)?;
+    let me = &mut setup.me;
     // 自分宛ての要求は通信せずに自分で処理する。
-    let mut ask = |me: &mut Node<P>, to: &DeviceId, request: Request, rng: &mut _| -> Result<Response, SyncError> {
+    let mut ask = |me: &mut A, to: &DeviceId, request: Request, rng: &mut _| -> Result<Response, SyncError> {
         if to == &my_id {
-            Ok(me.handle(&my_id, request, now, rng))
+            Ok(me.with(|node| node.handle(&my_id, request, now, rng)))
         } else {
             network.call(to, request)
         }
     };
 
     // 自分が既にこの名簿の鍵を使い始めているなら、前回は確定の途中で止まった。同じ結果で続きを行う。
-    let resumed = me.active_for(&roster_hash).map(|a| a.group.transcript);
+    let resumed = me.with(|node| node.active_for(&roster_hash).map(|a| a.group.transcript));
 
     let mut contributions = Vec::new();
     for m in roster.members.iter().filter(|_| resumed.is_none()) {
@@ -1063,7 +1379,7 @@ pub fn run_dkg<P: HardwareKeyProvider>(
         let response = ask(me, &m.device, Request::DkgCommit { roster_hash, transcript }, rng)?;
         expect(&m.device, response, |r| matches!(r, Response::DkgCommitted).then_some(()))?;
     }
-    me.group().cloned().ok_or(SyncError::NotReady)
+    me.with(|node| node.group().cloned()).ok_or(SyncError::NotReady)
 }
 
 /// 取りまとめ役として、一覧用の鍵と復旧鍵を作って全メンバーに配る。鍵生成の直後に 1 回だけ行う。
@@ -1072,56 +1388,101 @@ pub fn run_dkg<P: HardwareKeyProvider>(
 /// 控えてもらうこと。一覧用の鍵は、作った端末をそのまま解錠済みにするために使う。
 ///
 /// やり直し: 一部の端末に届かずに失敗した場合は、もう一度呼ぶと同じ鍵を配り直す（受け取り済みの
-/// 端末はそのまま受け取り済みと答える）。配りかけの鍵と復旧断片は、それまでメモリにだけ持つ。
-/// アプリを終了するとやり直せない。
+/// 端末はそのまま受け取り済みと答える）。配りかけの鍵と復旧断片は、最初の 1 台に送る前に端末の
+/// 状態に入れ、鍵断片と同じ封印で保存するので、アプリを起動し直した後でも続けられる。
+/// 全員に配り終えたら消す。
+///
+/// 端末の状態を借りたまま通信する。止めたくないときは [`distribute_vault_keys_shared`] を使う。
 pub fn distribute_vault_keys<P: HardwareKeyProvider>(
     me: &mut Node<P>,
     network: &mut impl Network,
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<(Vec<Zeroizing<String>>, Zeroizing<Scalar>), SyncError> {
-    let roster = me.active.as_ref().map(|a| a.roster.clone()).ok_or(SyncError::NotReady)?;
-    let roster_hash = roster.hash();
-    let my_id = me.device_id();
+    distribute_on(me, network, rng)
+}
 
-    let resumed = me.key_setup.take().filter(|s| s.roster_hash == roster_hash);
-    let mut keep = resumed.is_some();
-    let setup = match resumed {
-        Some(setup) => setup,
-        None => {
-            let index_secret = Zeroizing::new(Scalar::random(rng));
-            let (recovery_secret, recovery_public) = recovery_engine::RecoverySecret::generate(rng);
-            let shares = recovery_secret
-                .split(2, 3, rng)
-                .map_err(|e| SyncError::Vault(e.to_string()))?
-                .iter()
-                .map(recovery_engine::RecoveryShare::encode)
-                .collect();
-            drop(recovery_secret);
-            KeySetup { roster_hash, index_secret, recovery_public: recovery_public.0.compress().to_bytes(), shares }
+/// [`distribute_vault_keys`] と同じ処理を、通信を待つ間は端末の状態を握らずに進める。
+pub fn distribute_vault_keys_shared<P: HardwareKeyProvider>(
+    me: &Mutex<Node<P>>,
+    network: &mut impl Network,
+    rng: &mut (impl RngCore + CryptoRng),
+) -> Result<(Vec<Zeroizing<String>>, Zeroizing<Scalar>), SyncError> {
+    distribute_on(me, network, rng)
+}
+
+fn distribute_on<P: HardwareKeyProvider, A: Hold<P>>(
+    me: A,
+    network: &mut impl Network,
+    rng: &mut (impl RngCore + CryptoRng),
+) -> Result<(Vec<Zeroizing<String>>, Zeroizing<Scalar>), SyncError> {
+    let mut setup = Setup::begin(me)?;
+    let me = &mut setup.me;
+
+    // 配る鍵を決める。前回の配りかけがあればそれを使い、なければ作って、送る前に状態へ入れる。
+    let (roster, my_id, index_secret, recovery_public, fresh) = me.with(|node| -> Result<_, SyncError> {
+        let roster = node.active.as_ref().map(|a| a.roster.clone()).ok_or(SyncError::NotReady)?;
+        let roster_hash = roster.hash();
+        let my_id = node.device_id();
+        let resumed = node.key_setup.as_ref().filter(|s| s.roster_hash == roster_hash);
+        if let Some(setup) = resumed {
+            return Ok((roster, my_id, setup.index_secret.clone(), setup.recovery_public, false));
         }
-    };
-    let index_public = RistrettoPoint::mul_base(&setup.index_secret).compress().to_bytes();
+        // 配り終えた後にもう一度呼ばれた。受け取り済みの鍵は差し替えられないので、新しい鍵は作らない。
+        if node.vault_keys.is_some() {
+            return Err(SyncError::Refused { peer: my_id.to_hex(), refusal: Refusal::Denied });
+        }
+        let index_secret = Zeroizing::new(Scalar::random(rng));
+        let (recovery_secret, recovery_public) = recovery_engine::RecoverySecret::generate(rng);
+        let shares = recovery_secret
+            .split(2, 3, rng)
+            .map_err(|e| SyncError::Vault(e.to_string()))?
+            .iter()
+            .map(recovery_engine::RecoveryShare::encode)
+            .collect();
+        drop(recovery_secret);
+        let recovery_public = recovery_public.0.compress().to_bytes();
+        node.key_setup = Some(KeySetup { roster_hash, index_secret: index_secret.clone(), recovery_public, shares });
+        // 最初の 1 台に送る前に書き込む。誰かが受け取った後でこの鍵を失うと、続きができなくなる。
+        if let Err(e) = node.checkpoint(rng) {
+            node.key_setup = None;
+            return Err(e);
+        }
+        Ok((roster, my_id, index_secret, recovery_public, true))
+    })?;
+    let roster_hash = roster.hash();
+    let index_public = RistrettoPoint::mul_base(&index_secret).compress().to_bytes();
 
+    let mut accepted = false;
     for m in &roster.members {
         let mut send = || -> Result<(), SyncError> {
             let aad = index_aad(&roster_hash, &m.device);
-            let sealed = seal_to_public_key(&m.transport_key, &[], &aad, setup.index_secret.as_bytes(), rng)?;
-            let keys = VaultKeys { index_public, recovery_public: setup.recovery_public, sealed_index_secret: sealed.to_bytes() };
+            let sealed = seal_to_public_key(&m.transport_key, &[], &aad, index_secret.as_bytes(), rng)?;
+            let keys = VaultKeys { index_public, recovery_public, sealed_index_secret: sealed.to_bytes() };
             let request = Request::VaultKeys { roster_hash, keys };
-            let response = if m.device == my_id { me.handle(&my_id, request, 0, rng) } else { network.call(&m.device, request)? };
+            let response =
+                if m.device == my_id { me.with(|node| node.handle(&my_id, request, 0, rng)) } else { network.call(&m.device, request)? };
             expect(&m.device, response, |r| matches!(r, Response::Accepted).then_some(()))
         };
         if let Err(e) = send() {
-            // 誰かが受け取った後なら、やり直しで同じ鍵を配れるように取っておく。
-            // 誰も受け取っていなければ捨てる（何にも使われていない鍵を持ち続けない）。
-            if keep {
-                me.key_setup = Some(setup);
+            // 作ったばかりの鍵を最初の相手がはっきり断ったなら、誰も受け取っていないので捨てる
+            // （何にも使われていない鍵と復旧断片を持ち続けない）。それ以外は、やり直しで同じ鍵を
+            // 配れるように取っておく。届いたかどうか分からない失敗（応答なし）も、取っておく側にする。
+            if fresh && !accepted && matches!(e, SyncError::Refused { .. }) {
+                me.with(|node| {
+                    node.key_setup = None;
+                    let _ = node.checkpoint(rng);
+                });
             }
             return Err(e);
         }
-        keep = true;
+        accepted = true;
     }
-    Ok((setup.shares, setup.index_secret))
+    // 配り終えた。配りかけの鍵と復旧断片を、メモリからも保存した状態からも消す。
+    me.with(|node| {
+        let setup = node.key_setup.take().ok_or(SyncError::State)?;
+        node.checkpoint(rng)?;
+        Ok((setup.shares, setup.index_secret))
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1142,6 +1503,33 @@ struct SavedActive {
     #[serde(default)]
     guarded_share: bool,
     group: Vec<u8>,
+    /// 鍵の作成を取りまとめた端末。この項目ができる前に保存された状態にはない。
+    #[serde(default)]
+    coordinator: Option<DeviceId>,
+}
+
+/// 配りかけの一覧用の鍵と復旧断片（保存形）。秘密は `sealed` の中だけにある。
+#[derive(Serialize, Deserialize)]
+struct SavedKeySetup {
+    roster_hash: [u8; 32],
+    recovery_public: [u8; 32],
+    /// 受け取り用のハードウェア鍵宛てに封印した [`KeySetupSecret`]。
+    sealed: Vec<u8>,
+}
+
+/// 配りかけの鍵の秘密の部分。封印してから保存する。
+#[derive(Serialize, Deserialize)]
+struct KeySetupSecret {
+    index_secret: [u8; 32],
+    shares: Vec<String>,
+}
+
+impl Drop for KeySetupSecret {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.index_secret.zeroize();
+        self.shares.iter_mut().for_each(Zeroize::zeroize);
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1156,29 +1544,59 @@ struct Saved {
     grants: Vec<SavedGrant>,
     #[serde(default)]
     guarded: bool,
+    /// 以下は後から足した項目。古い保存にはなく、読み込むと「なし」になる。
+    /// 承認済みの名簿を提案した端末。
+    #[serde(default)]
+    proposer: Option<DeviceId>,
+    /// 鍵生成の、確定前の結果。
+    #[serde(default)]
+    pending: Option<SavedActive>,
+    /// 配りかけの一覧用の鍵と復旧断片。
+    #[serde(default)]
+    key_setup: Option<SavedKeySetup>,
 }
 
 const STATE_KEY: &str = "node";
 const IDENTITY_AAD: &[u8] = b"nohack/node/identity/v1";
 const SHARE_AAD: &[u8] = b"nohack/node/key-share/v1";
 const GUARDED_SHARE_AAD: &[u8] = b"nohack/node/guarded-key-share/v1";
+const KEY_SETUP_AAD: &[u8] = b"nohack/node/key-setup/v1";
 
 impl<P: HardwareKeyProvider> Node<P> {
     /// 状態を保存する。秘密（署名鍵の種、鍵断片）はこの端末のハードウェア鍵宛てに封印する。
+    ///
+    /// 鍵の作成の途中の値（確定前の鍵断片、配りかけの一覧用の鍵と復旧断片）も、同じ封印で保存する。
+    /// 平文では書かない。利用者の確認を求める端末の鍵断片は、確定前でも解錠用の鍵宛てに封印する。
     pub fn save(&self, store: &Store, rng: &mut (impl RngCore + CryptoRng)) -> Result<(), SyncError> {
         let seal = |aad: &[u8], secret: &[u8], rng: &mut _| -> Result<Vec<u8>, SyncError> {
             Ok(seal_to_public_key(&self.transport_public, &[], aad, secret, rng)?.to_bytes())
         };
-        let active = match &self.active {
-            Some(a) => Some(SavedActive {
-                roster: a.roster.clone(),
-                sealed_share: match &a.share {
-                    Share::Open(share) => seal(SHARE_AAD, &share.to_bytes(), rng)?,
-                    Share::Guarded(sealed) => sealed.clone(),
-                },
-                guarded_share: matches!(a.share, Share::Guarded(_)),
-                group: a.group.to_bytes(),
-            }),
+        let save_active = |a: &Active, rng: &mut _| -> Result<SavedActive, SyncError> {
+            let (sealed_share, guarded_share) = match &a.share {
+                Share::Guarded(sealed) => (sealed.clone(), true),
+                Share::Open(share) if self.guarded => {
+                    let unlock_public = self.provider.public_key(&self.unlock)?;
+                    (seal_to_public_key(&unlock_public, &[], GUARDED_SHARE_AAD, &share.to_bytes(), rng)?.to_bytes(), true)
+                }
+                Share::Open(share) => (seal(SHARE_AAD, &share.to_bytes(), rng)?, false),
+            };
+            Ok(SavedActive { roster: a.roster.clone(), sealed_share, guarded_share, group: a.group.to_bytes(), coordinator: a.coordinator })
+        };
+        let active = self.active.as_ref().map(|a| save_active(a, rng)).transpose()?;
+        let pending = self.pending.as_ref().map(|a| save_active(a, rng)).transpose()?;
+        let key_setup = match &self.key_setup {
+            Some(setup) => {
+                let secret = KeySetupSecret {
+                    index_secret: *setup.index_secret.as_bytes(),
+                    shares: setup.shares.iter().map(|s| s.to_string()).collect(),
+                };
+                let plain = Zeroizing::new(encode(&secret));
+                Some(SavedKeySetup {
+                    roster_hash: setup.roster_hash,
+                    recovery_public: setup.recovery_public,
+                    sealed: seal(KEY_SETUP_AAD, &plain, rng)?,
+                })
+            }
             None => None,
         };
         let saved = Saved {
@@ -1189,6 +1607,9 @@ impl<P: HardwareKeyProvider> Node<P> {
             active,
             vault_keys: self.vault_keys.clone(),
             guarded: self.guarded,
+            proposer: self.proposer,
+            pending,
+            key_setup,
             grants: self
                 .grants
                 .iter()
@@ -1216,8 +1637,8 @@ impl<P: HardwareKeyProvider> Node<P> {
             Ok(open_on_device(&provider, &transport, &[], aad, &sealed, "端末の状態の読み込み")?)
         };
         let seed: [u8; 32] = open(IDENTITY_AAD, &saved.sealed_identity)?.as_slice().try_into().map_err(|_| SyncError::State)?;
-        let active = match saved.active {
-            Some(a) => Some(Active {
+        let load_active = |a: SavedActive| -> Result<Active, SyncError> {
+            Ok(Active {
                 share: if a.guarded_share {
                     Share::Guarded(a.sealed_share)
                 } else {
@@ -1225,7 +1646,26 @@ impl<P: HardwareKeyProvider> Node<P> {
                 },
                 group: GroupPublic::from_bytes(&a.group).ok_or(SyncError::State)?,
                 roster: a.roster,
-            }),
+                coordinator: a.coordinator,
+            })
+        };
+        let active = saved.active.map(&load_active).transpose()?;
+        // 確定前の結果は、今の承認済みの名簿のものだけを引き継ぐ。
+        let approved_hash = saved.approved.as_ref().map(Roster::hash);
+        let pending = saved.pending.filter(|p| Some(p.roster.hash()) == approved_hash).map(&load_active).transpose()?;
+        let key_setup = match saved.key_setup {
+            Some(setup) => {
+                let plain = open(KEY_SETUP_AAD, &setup.sealed)?;
+                let mut secret: KeySetupSecret = decode(&plain).ok_or(SyncError::State)?;
+                let index_secret =
+                    Option::<Scalar>::from(Scalar::from_canonical_bytes(secret.index_secret)).ok_or(SyncError::State)?;
+                Some(KeySetup {
+                    roster_hash: setup.roster_hash,
+                    index_secret: Zeroizing::new(index_secret),
+                    recovery_public: setup.recovery_public,
+                    shares: std::mem::take(&mut secret.shares).into_iter().map(Zeroizing::new).collect(),
+                })
+            }
             None => None,
         };
         let mut node = Self {
@@ -1235,7 +1675,7 @@ impl<P: HardwareKeyProvider> Node<P> {
             transport_public,
             unlock: KeyHandle::from_bytes(KeyPurpose::KeyAgreement, saved.unlock),
             approved: saved.approved,
-            pending: None,
+            pending,
             active,
             policy: PeerAuthorizer::new(),
             grants: BTreeMap::new(),
@@ -1244,7 +1684,10 @@ impl<P: HardwareKeyProvider> Node<P> {
             proposal: None,
             revision: 0,
             guarded: saved.guarded,
-            key_setup: None,
+            key_setup,
+            proposer: saved.proposer,
+            setup_running: false,
+            autosave: None,
             provider,
         };
         for g in saved.grants {
@@ -1797,6 +2240,384 @@ mod tests {
         assert!(nodes[1].revision() > before);
         assert!(matches!(nodes[1].handle(&a, deal, 0, &mut OsRng), Response::DkgContribution(_)));
         let _ = b;
+    }
+
+    /// 端末を「起動し直す」: 状態を保存して、読み込み直したものに置き換える。保存した中身を返す。
+    fn restart(node: &mut TestNode, name: &str) -> Vec<u8> {
+        let path = std::env::temp_dir().join(format!("nohack-restart-{}-{name}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).unwrap();
+        node.save(&store, &mut OsRng).unwrap();
+        let raw = store.header(STATE_KEY).unwrap().unwrap();
+        *node = Node::load(SecureEnclave::new().unwrap(), &store).unwrap().unwrap();
+        let _ = std::fs::remove_file(&path);
+        raw
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// `to` 宛ての、形式としては正しい一覧用の鍵。復旧鍵の秘密は作った側が持つ。
+    fn forged_keys(roster: &Roster, to: &Member) -> VaultKeys {
+        let secret = Scalar::random(&mut OsRng);
+        let (_, recovery_public) = recovery_engine::RecoverySecret::generate(&mut OsRng);
+        let aad = index_aad(&roster.hash(), &to.device);
+        let sealed = seal_to_public_key(&to.transport_key, &[], &aad, secret.as_bytes(), &mut OsRng).unwrap();
+        VaultKeys {
+            index_public: RistrettoPoint::mul_base(&secret).compress().to_bytes(),
+            recovery_public: recovery_public.0.compress().to_bytes(),
+            sealed_index_secret: sealed.to_bytes(),
+        }
+    }
+
+    #[test]
+    fn only_the_coordinator_can_hand_out_the_recovery_key() {
+        let Some((mut nodes, roster)) = ready() else { return };
+        let hash = roster.hash();
+        let ids: Vec<DeviceId> = nodes.iter().map(Node::device_id).collect();
+
+        // メンバーの 1 台（端末 2）が、自分が秘密を持つ復旧鍵を、取りまとめ役より先に端末 1 へ送る。
+        let forged = Request::VaultKeys { roster_hash: hash, keys: forged_keys(&roster, &roster.members[1]) };
+        assert_eq!(nodes[1].handle(&ids[2], forged.clone(), 0, &mut OsRng), Response::Refused(Refusal::Denied));
+        assert!(nodes[1].vault_context().is_none());
+        assert!(nodes[1].vault_keys_fingerprint().is_none());
+
+        // 取りまとめ役（端末 0）が配った鍵は受け取る。全員が同じ鍵を持ったことを、短い表示で見比べられる。
+        as_requester(&mut nodes, 0, |me, net| distribute_vault_keys(me, net, &mut OsRng)).unwrap();
+        let shown = nodes[0].vault_keys_fingerprint().unwrap();
+        assert_eq!(shown.len(), 24);
+        assert!(nodes.iter().all(|n| n.vault_keys_fingerprint().as_ref() == Some(&shown)));
+        // 受け取った後の差し替えは、取りまとめ役からでも他のメンバーからでも断る。
+        assert_eq!(nodes[1].handle(&ids[2], forged.clone(), 0, &mut OsRng), Response::Refused(Refusal::Denied));
+        assert_eq!(nodes[1].handle(&ids[0], forged.clone(), 0, &mut OsRng), Response::Refused(Refusal::Denied));
+        assert_eq!(nodes[1].vault_keys_fingerprint(), Some(shown.clone()));
+
+        // 取りまとめ役の記録は保存され、読み込み直しても同じ判断をする。
+        restart(&mut nodes[1], "coordinator");
+        assert_eq!(nodes[1].active.as_ref().unwrap().coordinator, Some(ids[0]));
+
+        // この記録ができる前に保存された状態（記録なし）: 新しい鍵は誰からも受け取らない。
+        nodes[1].active.as_mut().unwrap().coordinator = None;
+        let installed = nodes[1].vault_keys.take();
+        for from in [ids[0], ids[2]] {
+            assert_eq!(nodes[1].handle(&from, forged.clone(), 0, &mut OsRng), Response::Refused(Refusal::Denied));
+        }
+        assert!(nodes[1].vault_keys.is_none());
+        // 鍵の作成が済んでいる端末は、同じ鍵の再送に「受け取り済み」と答えるだけで、今までどおり使える。
+        nodes[1].vault_keys = installed.clone();
+        let same = Request::VaultKeys { roster_hash: hash, keys: installed.unwrap() };
+        assert_eq!(nodes[1].handle(&ids[0], same, 0, &mut OsRng), Response::Accepted);
+        assert_eq!(nodes[1].handle(&ids[0], forged, 0, &mut OsRng), Response::Refused(Refusal::Denied));
+        assert_eq!(nodes[1].vault_keys_fingerprint(), Some(shown));
+    }
+
+    #[test]
+    fn only_the_device_that_proposed_the_setup_can_create_the_keys() {
+        let Some(mut nodes) = nodes(3) else { return };
+        let roster = roster(&nodes, 2);
+        let hash = roster.hash();
+        let ids: Vec<DeviceId> = nodes.iter().map(Node::device_id).collect();
+
+        // 端末 0 が構成を作り、端末 1 と 2 は届いた提案を承認する。
+        nodes[0].approve_roster_as_creator(roster.clone()).unwrap();
+        for n in &mut nodes[1..] {
+            let propose = Request::ProposeRoster { roster: roster.clone(), address_book: Vec::new() };
+            assert_eq!(n.handle(&ids[0], propose, 0, &mut OsRng), Response::Accepted);
+            n.accept_proposal().unwrap();
+        }
+        assert_eq!(nodes.iter().map(Node::is_creator).collect::<Vec<_>>(), [true, false, false]);
+        // 役は保存される（起動し直しても、作った端末から続きを始められる）。
+        restart(&mut nodes[0], "creator");
+        restart(&mut nodes[1], "member");
+        assert_eq!(nodes.iter().map(Node::is_creator).collect::<Vec<_>>(), [true, false, false]);
+
+        // 提案していないメンバー（端末 2）が取りまとめ役を名乗っても、端末 1 は応じない。
+        let denied = Response::Refused(Refusal::Denied);
+        assert_eq!(nodes[1].handle(&ids[2], Request::DkgDeal { roster_hash: hash }, 0, &mut OsRng), denied);
+        let finalize = Request::DkgFinalize { roster_hash: hash, contributions: Vec::new() };
+        assert_eq!(nodes[1].handle(&ids[2], finalize, 0, &mut OsRng), denied);
+        assert!(matches!(
+            as_requester(&mut nodes, 2, |me, net| run_dkg(me, &roster, net, 0, &mut OsRng)),
+            Err(SyncError::Refused { refusal: Refusal::Denied, .. })
+        ));
+        assert!(nodes.iter().all(|n| n.group().is_none() && n.pending.is_none()));
+
+        // 提案した端末が作る。確定の連絡も、検証を頼んできた端末からだけ受け付ける。
+        let (me, inner) = split(&mut nodes);
+        let mut network = Lossy { inner, to: ids[2], drop: Some(|r| matches!(r, Request::DkgCommit { .. })) };
+        assert!(run_dkg(me, &roster, &mut network, 0, &mut OsRng).is_err());
+        let transcript = nodes[0].group().unwrap().transcript;
+        let commit = Request::DkgCommit { roster_hash: hash, transcript };
+        assert_eq!(nodes[2].handle(&ids[1], commit, 0, &mut OsRng), denied);
+        assert!(nodes[2].group().is_none());
+        let group = as_requester(&mut nodes, 0, |me, net| run_dkg(me, &roster, net, 0, &mut OsRng)).unwrap();
+        assert!(nodes.iter().all(|n| n.group() == Some(&group)));
+        assert!(nodes.iter().all(|n| n.active.as_ref().unwrap().coordinator == Some(ids[0])));
+    }
+
+    #[test]
+    fn a_peer_that_restarted_before_the_commit_still_completes_the_setup() {
+        let Some(mut nodes) = nodes(3) else { return };
+        // 端末 2 は利用者の確認を求める端末（スマートフォン）。途中の鍵断片も解錠用の鍵宛てに封印する。
+        nodes[2].guard(&mut OsRng).unwrap();
+        let roster = roster(&nodes, 2);
+        for n in &mut nodes {
+            n.approve_roster(roster.clone()).unwrap();
+        }
+        let (first, last) = (nodes[1].device_id(), nodes[2].device_id());
+
+        // 確定の連絡が、端末 1 にも端末 2 にも届かないまま止まる。
+        let (me, inner) = split(&mut nodes);
+        let mut network = Lossy { inner, to: first, drop: Some(|r| matches!(r, Request::DkgCommit { .. })) };
+        assert_eq!(run_dkg(me, &roster, &mut network, 0, &mut OsRng), Err(SyncError::Unreachable(first.to_hex())));
+        let group = nodes[0].group().cloned().expect("the coordinator commits first");
+        assert!(nodes[1].group().is_none() && nodes[2].group().is_none());
+
+        // その間に、両方の端末がアプリを起動し直す。確定前の結果は保存されていて、鍵断片は平文では入っていない。
+        let Some(Share::Open(share)) = nodes[1].pending.as_ref().map(|p| &p.share) else { panic!("no pending share") };
+        let share = share.to_bytes();
+        let raw = restart(&mut nodes[1], "peer");
+        assert!(!contains(&raw, &share));
+        let Some(Share::Open(share)) = nodes[2].pending.as_ref().map(|p| &p.share) else { panic!("no pending share") };
+        let share = share.to_bytes();
+        let raw = restart(&mut nodes[2], "phone");
+        assert!(!contains(&raw, &share));
+        assert!(matches!(nodes[2].pending.as_ref().map(|p| &p.share), Some(Share::Guarded(_))));
+
+        // やり直すと、同じ鍵のまま全員が使い始める。
+        assert_eq!(as_requester(&mut nodes, 0, |me, net| run_dkg(me, &roster, net, 0, &mut OsRng)).as_ref(), Ok(&group));
+        assert!(nodes.iter().all(|n| n.group() == Some(&group) && n.pending.is_none()));
+        assert_eq!(nodes[2].device_id(), last);
+        assert!(matches!(nodes[2].active.as_ref().map(|a| &a.share), Some(Share::Guarded(_))));
+        // 使い始めた後の保存には、確定前の結果は残らない。
+        let raw = restart(&mut nodes[1], "peer-after");
+        assert!(decode::<Saved>(&raw).unwrap().pending.is_none());
+
+        // 作った鍵で、実際に開ける。
+        let requester = nodes[0].device_id();
+        nodes[1].set_grant(&requester, grant(&["github"]));
+        let envelope = nodes[0].wrap(&record("github"), b"dek-bytes", &mut OsRng).unwrap();
+        let (me, mut network) = split(&mut nodes);
+        let share = request_decryption_share(&mut network, &first, &record("github"), &envelope, None).unwrap();
+        assert_eq!(me.unwrap(&record("github"), &envelope, &[share], &mut OsRng).unwrap(), b"dek-bytes");
+    }
+
+    #[test]
+    fn a_coordinator_that_restarted_mid_distribution_hands_out_the_same_keys() {
+        let Some((mut nodes, _)) = ready() else { return };
+        let last = nodes[2].device_id();
+
+        // 端末 2 に届く前に止まる。
+        let (me, inner) = split(&mut nodes);
+        let mut network = Lossy { inner, to: last, drop: Some(|r| matches!(r, Request::VaultKeys { .. })) };
+        assert_eq!(distribute_vault_keys(me, &mut network, &mut OsRng).err(), Some(SyncError::Unreachable(last.to_hex())));
+        assert!(nodes[0].has_unfinished_key_setup());
+        let setup = nodes[0].key_setup.as_ref().unwrap();
+        let (index_secret, shares) = (*setup.index_secret.as_bytes(), setup.shares.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let installed = nodes[1].vault_context().unwrap().index_public;
+
+        // 取りまとめ役がアプリを起動し直す。配りかけの鍵と復旧断片は、封印して保存されている。
+        let raw = restart(&mut nodes[0], "coordinator-mid");
+        assert!(decode::<Saved>(&raw).unwrap().key_setup.is_some());
+        assert!(!contains(&raw, &index_secret));
+        assert!(shares.iter().all(|share| !contains(&raw, share.as_bytes())));
+        assert!(nodes[0].has_unfinished_key_setup());
+
+        // やり直すと、同じ鍵と同じ復旧断片で配り終える。
+        let (again, secret) = as_requester(&mut nodes, 0, |me, net| distribute_vault_keys(me, net, &mut OsRng)).unwrap();
+        assert_eq!(again.iter().map(|s| s.to_string()).collect::<Vec<_>>(), shares);
+        assert_eq!(*secret.as_bytes(), index_secret);
+        assert!(nodes.iter().all(|n| n.vault_context().is_some_and(|c| c.index_public == installed)));
+
+        // 配り終えたら、メモリからも保存した状態からも消える。
+        assert!(!nodes[0].has_unfinished_key_setup());
+        let raw = restart(&mut nodes[0], "coordinator-done");
+        assert!(decode::<Saved>(&raw).unwrap().key_setup.is_none());
+        assert!(nodes[0].key_setup.is_none());
+    }
+
+    #[test]
+    fn keys_that_may_have_been_delivered_are_kept_and_refused_ones_are_dropped() {
+        let Some(mut nodes) = nodes(3) else { return };
+        let roster = roster(&nodes, 2);
+        for n in &mut nodes {
+            n.approve_roster(roster.clone()).unwrap();
+        }
+        // 端末 1 が取りまとめ役。名簿の先頭（最初に配る相手）は端末 0。
+        let (first, coordinator) = (nodes[0].device_id(), nodes[1].device_id());
+        as_requester(&mut nodes, 1, |me, net| run_dkg(me, &roster, net, 0, &mut OsRng)).unwrap();
+
+        // 最初の相手がはっきり断った: 誰も受け取っていない鍵と復旧断片は持ち続けない。
+        nodes[0].active.as_mut().unwrap().coordinator = Some(nodes[2].device_id());
+        let refused = as_requester(&mut nodes, 1, |me, net| distribute_vault_keys(me, net, &mut OsRng));
+        assert_eq!(refused.err(), Some(SyncError::Refused { peer: first.to_hex(), refusal: Refusal::Denied }));
+        assert!(nodes[1].key_setup.is_none());
+        nodes[0].active.as_mut().unwrap().coordinator = Some(coordinator);
+
+        // 最初の相手から返事がない: 受け取ったかもしれないので、同じ鍵でやり直せるように残す。
+        nodes.swap(0, 1);
+        let (me, inner) = split(&mut nodes);
+        let mut network = Lossy { inner, to: first, drop: Some(|r| matches!(r, Request::VaultKeys { .. })) };
+        assert_eq!(distribute_vault_keys(me, &mut network, &mut OsRng).err(), Some(SyncError::Unreachable(first.to_hex())));
+        assert!(me.has_unfinished_key_setup());
+        assert!(me.vault_context().is_none());
+        let kept = *me.key_setup.as_ref().unwrap().index_secret.as_bytes();
+        let (_, secret) = distribute_vault_keys(me, &mut network, &mut OsRng).unwrap();
+        assert_eq!(*secret.as_bytes(), kept);
+        assert!(nodes.iter().all(|n| n.vault_context().is_some() && !n.has_unfinished_key_setup()));
+    }
+
+    #[test]
+    fn progress_is_written_before_the_reply_when_autosave_is_on() {
+        let Some(mut nodes) = nodes(3) else { return };
+        let roster = roster(&nodes, 2);
+        for n in &mut nodes {
+            n.approve_roster(roster.clone()).unwrap();
+        }
+        let path = std::env::temp_dir().join(format!("nohack-autosave-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        nodes[1].enable_autosave(Store::open(&path).unwrap());
+        let peer = nodes[1].device_id();
+
+        // 端末 1 が検証に答えた直後に、保存を待たずにアプリが終了する。
+        let (me, inner) = split(&mut nodes);
+        let mut network = Lossy { inner, to: peer, drop: Some(|r| matches!(r, Request::DkgCommit { .. })) };
+        assert!(run_dkg(me, &roster, &mut network, 0, &mut OsRng).is_err());
+        let store = Store::open(&path).unwrap();
+        nodes[1] = Node::load(SecureEnclave::new().unwrap(), &store).unwrap().expect("written by the node itself");
+        assert!(nodes[1].pending.is_some());
+
+        // 続きができる。
+        let group = as_requester(&mut nodes, 0, |me, net| run_dkg(me, &roster, net, 0, &mut OsRng)).unwrap();
+        assert!(nodes.iter().all(|n| n.group() == Some(&group)));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn state_saved_before_these_fields_existed_still_loads() {
+        #[derive(Serialize)]
+        struct OldActive {
+            roster: Roster,
+            sealed_share: Vec<u8>,
+            guarded_share: bool,
+            group: Vec<u8>,
+        }
+        #[derive(Serialize)]
+        struct OldSaved {
+            sealed_identity: Vec<u8>,
+            transport: Vec<u8>,
+            unlock: Vec<u8>,
+            approved: Option<Roster>,
+            active: Option<OldActive>,
+            vault_keys: Option<VaultKeys>,
+            grants: Vec<SavedGrant>,
+            guarded: bool,
+        }
+        let Some((mut nodes, _)) = ready() else { return };
+        as_requester(&mut nodes, 0, |me, net| distribute_vault_keys(me, net, &mut OsRng)).unwrap();
+        let path = std::env::temp_dir().join(format!("nohack-old-state-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).unwrap();
+        nodes[1].save(&store, &mut OsRng).unwrap();
+        let new: Saved = decode(&store.header(STATE_KEY).unwrap().unwrap()).unwrap();
+        let old = OldSaved {
+            sealed_identity: new.sealed_identity,
+            transport: new.transport,
+            unlock: new.unlock,
+            approved: new.approved,
+            active: new.active.map(|a| OldActive { roster: a.roster, sealed_share: a.sealed_share, guarded_share: a.guarded_share, group: a.group }),
+            vault_keys: new.vault_keys,
+            grants: new.grants,
+            guarded: new.guarded,
+        };
+        store.set_header(STATE_KEY, &encode(&old)).unwrap();
+
+        // 鍵の作成が済んだ端末は、そのまま使える。取りまとめ役の記録はない。
+        let loaded = Node::load(SecureEnclave::new().unwrap(), &store).unwrap().unwrap();
+        assert_eq!(loaded.group(), nodes[1].group());
+        assert_eq!(loaded.vault_keys_fingerprint(), nodes[1].vault_keys_fingerprint());
+        assert!(loaded.vault_context().is_some());
+        assert!(loaded.active.as_ref().unwrap().coordinator.is_none());
+        assert!(!loaded.is_creator() && loaded.pending.is_none() && loaded.key_setup.is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 相手に届ける前に、取りまとめ役の端末の状態が握られていないことを確かめる通信路。
+    struct Probe<'a> {
+        inner: LocalNetwork<'a, SecureEnclave, OsRng>,
+        me: &'a Mutex<TestNode>,
+        roster: Roster,
+        /// 待っている間に届いた「他の端末からの鍵生成の要求」への返事。
+        intrusions: Vec<Response>,
+        /// 待っている間にもう一度始めた鍵生成の結果。
+        second_start: Option<Result<GroupPublic, SyncError>>,
+    }
+
+    impl Network for Probe<'_> {
+        fn call(&mut self, to: &DeviceId, request: Request) -> Result<Response, SyncError> {
+            {
+                let mut me = self.me.try_lock().expect("the node is held across a network wait");
+                // 相手の応答を待つ間も、届いた要求には応じる。ただし他の端末が取りまとめ役を始めるのは断る。
+                let deal = Request::DkgDeal { roster_hash: self.roster.hash() };
+                self.intrusions.push(me.handle(to, deal, 0, &mut OsRng));
+                assert_eq!(me.handle(to, Request::SyncList, 0, &mut OsRng), Response::Refused(Refusal::NotReady));
+            }
+            if self.second_start.is_none() {
+                struct Nobody;
+                impl Network for Nobody {
+                    fn call(&mut self, to: &DeviceId, _: Request) -> Result<Response, SyncError> {
+                        Err(SyncError::Unreachable(to.to_hex()))
+                    }
+                }
+                self.second_start = Some(run_dkg_shared(self.me, &self.roster, &mut Nobody, 0, &mut OsRng));
+            }
+            self.inner.call(to, request)
+        }
+    }
+
+    #[test]
+    fn key_setup_does_not_hold_the_node_while_waiting_for_peers() {
+        let Some(mut nodes) = nodes(3) else { return };
+        let roster = roster(&nodes, 2);
+        for n in &mut nodes {
+            n.approve_roster(roster.clone()).unwrap();
+        }
+        let me = Mutex::new(nodes.remove(0));
+        let from = me.lock().unwrap().device_id();
+        let peers = nodes.iter_mut().map(|n| (n.device_id(), n)).collect();
+        let inner = LocalNetwork { from, peers, now: 0, rng: OsRng };
+        let mut network = Probe { inner, me: &me, roster: roster.clone(), intrusions: Vec::new(), second_start: None };
+
+        let group = run_dkg_shared(&me, &roster, &mut network, 0, &mut OsRng).unwrap();
+        // 進めている最中の 2 回目は、待たずに「進行中」で戻る。
+        assert_eq!(network.second_start.take(), Some(Err(SyncError::Busy)));
+        // 進めている間、他の端末からの鍵生成の要求は全部断っている。
+        assert_eq!(network.intrusions.len(), 6);
+        assert!(network.intrusions.iter().all(|r| r == &Response::Refused(Refusal::Denied)));
+
+        let (shares, _) = distribute_vault_keys_shared(&me, &mut network, &mut OsRng).unwrap();
+        assert_eq!(shares.len(), 3);
+        drop(network);
+        assert!(nodes.iter().all(|n| n.group() == Some(&group) && n.vault_context().is_some()));
+        // 終われば、また始められる（済んでいるので、同じ結果を確かめるだけ）。
+        let peers = nodes.iter_mut().map(|n| (n.device_id(), n)).collect();
+        let mut network = LocalNetwork { from, peers, now: 0, rng: OsRng };
+        assert_eq!(run_dkg_shared(&me, &roster, &mut network, 0, &mut OsRng).as_ref(), Ok(&group));
+        assert!(!me.lock().unwrap().setup_running);
+    }
+
+    #[test]
+    fn the_fingerprint_shows_eighty_bits_in_five_groups() {
+        let roster = Roster { vault_id: "vault-1".into(), key_epoch: 1, threshold: 2, members: Vec::new() };
+        let shown = roster.fingerprint();
+        let groups: Vec<&str> = shown.split('-').collect();
+        assert_eq!(groups.len(), 5);
+        assert!(groups.iter().all(|g| g.len() == 4 && g.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())));
+        assert_eq!(shown.replace('-', ""), hex::encode(&roster.hash()[..10]));
+        // 名簿が少しでも違えば、表示も変わる。
+        let other = Roster { key_epoch: 2, ..roster.clone() };
+        assert_ne!(other.fingerprint(), shown);
     }
 
     #[test]

@@ -65,6 +65,11 @@ impl ShareStore for KeychainShareStore {
         keychain::is_entitled()
     }
 
+    fn is_end_to_end_encrypted(&self) -> bool {
+        // iCloud キーチェーンは端末間で暗号化され、Apple にも中身は見えない。断片を 2 個預けてよい。
+        self.synchronizable
+    }
+
     fn put(&self, vault_id: &str, slot: u8, share: &str) -> Result<(), StoreError> {
         keychain::put(SERVICE, &Self::account(vault_id, slot), self.synchronizable, share.as_bytes()).map_err(failed)
     }
@@ -87,6 +92,13 @@ impl ShareStore for KeychainShareStore {
 mod tests {
     use super::*;
     use recovery_engine::placement::{place, Tier};
+
+    /// 2 個預けてよいのは、端末間で暗号化される iCloud キーチェーンだけ（キーチェーンには触れない確認）。
+    #[test]
+    fn only_icloud_keychain_counts_as_end_to_end_encrypted() {
+        assert!(KeychainShareStore::icloud().is_end_to_end_encrypted());
+        assert!(!KeychainShareStore::local_only().is_end_to_end_encrypted());
+    }
 
     /// 署名していないテストでは「使えない」になり、手動の段階に落ちる（断片を失わない）。
     #[test]

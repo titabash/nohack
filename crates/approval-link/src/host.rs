@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
@@ -6,11 +8,16 @@ use iroh::{EndpointAddr, SecretKey};
 use rand_core::{OsRng, RngCore};
 use signed_approval::{valid_public_key, DeviceRec, Gate};
 
-use crate::wire::{self, decode, encode, PairState, Refusal, Req, Resp, WireView, ALPN, MAX_MESSAGE_BYTES};
+use crate::wire::{self, decode, encode, PairState, Refusal, Req, Resp, WireView, ALPN, MAX_MESSAGE_BYTES, NONCE_LEN};
 use crate::{endpoint_builder, now_ms, Connectivity, LinkError};
 
 const PAIRING_TTL_MS: u64 = 5 * 60_000;
+/// 秘密を間違えられる回数（接続元ごと）。超えた接続元は、このペアリングに参加できない。
 const MAX_SECRET_FAILURES: u32 = 5;
+/// 失敗を数えておく接続元の数の上限（記録が際限なく増えないように）。
+const MAX_TRACKED_REMOTES: usize = 256;
+/// 1 つの要求を読み終えるまでの上限。送りかけのまま止まる相手に、接続を持たせ続けない。
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 承認の待ち合わせ。端末名簿は [`Host`] が持つものを参照する。
 pub type ApprovalGate = Gate<Box<dyn Fn() -> Vec<DeviceRec> + Send + Sync>>;
@@ -26,12 +33,18 @@ struct Joined {
     remote: [u8; 32],
     name: String,
     p256: Vec<u8>,
+    /// 端末の乱数。参加のときに 1 度だけ決まり、後から変えられない。
+    nonce: [u8; NONCE_LEN],
 }
 
 struct Pairing {
     secret: [u8; 16],
+    /// Mac の乱数。申し出には約束（ハッシュ）だけを入れ、端末が参加した後で明かす。
+    nonce: [u8; NONCE_LEN],
     expires_at: u64,
-    failures: u32,
+    /// 秘密を間違えた回数。接続元ごとに数える（全体で数えると、Mac の識別子を知っているだけの
+    /// 他人が、わざと間違えて利用者のペアリングを止められる）。
+    failures: HashMap<[u8; 32], u32>,
     joined: Option<Joined>,
     outcome: Option<PairState>,
 }
@@ -71,7 +84,7 @@ impl Shared {
 
     fn handle(&self, remote: [u8; 32], req: Req) -> Resp {
         match req {
-            Req::Pair { secret, name, p256 } => self.pair(remote, &secret, &name, p256),
+            Req::Pair { secret, name, p256, nonce } => self.pair(remote, &secret, &name, p256, &nonce),
             Req::PairStatus => {
                 let st = self.lock();
                 if let Some(j) = st.pairing.as_ref().and_then(|p| p.joined.as_ref().map(|j| (p, j))) {
@@ -100,7 +113,7 @@ impl Shared {
         }
     }
 
-    fn pair(&self, remote: [u8; 32], secret: &[u8], name: &str, p256: Vec<u8>) -> Resp {
+    fn pair(&self, remote: [u8; 32], secret: &[u8], name: &str, p256: Vec<u8>, nonce: &[u8]) -> Resp {
         let mut st = self.lock();
         let now = now_ms();
         let Some(p) = st.pairing.as_mut() else { return Resp::Refused(Refusal::NoSession) };
@@ -108,27 +121,32 @@ impl Shared {
             st.pairing = None;
             return Resp::Refused(Refusal::NoSession);
         }
+        // 間違いを重ねた接続元は、正しい秘密を出しても受けない。ほかの接続元には影響しない。
+        if p.failures.get(&remote).is_some_and(|n| *n >= MAX_SECRET_FAILURES) {
+            return Resp::Refused(Refusal::NoSession);
+        }
         // 定数時間で比べる。
-        let ok = secret.len() == p.secret.len() && secret.iter().zip(p.secret.iter()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
-        if !ok {
-            p.failures += 1;
-            if p.failures >= MAX_SECRET_FAILURES {
-                st.pairing = None;
+        if !wire::ct_eq(secret, &p.secret) {
+            if p.failures.len() < MAX_TRACKED_REMOTES || p.failures.contains_key(&remote) {
+                *p.failures.entry(remote).or_insert(0) += 1;
             }
             return Resp::Refused(Refusal::BadSecret);
         }
+        let Ok(nonce) = <[u8; NONCE_LEN]>::try_from(nonce) else { return Resp::Refused(Refusal::BadRequest) };
         if !valid_public_key(&p256) {
             return Resp::Refused(Refusal::BadRequest);
         }
         match &p.joined {
-            // 同じ端末の再送は受ける。別の端末が先に参加していたら受けない。
-            Some(j) if j.remote == remote && j.p256 == p256 => return Resp::Joined,
+            // 同じ端末の同じ内容の再送は受ける。別の端末が先に参加していたら受けない。
+            // 鍵や乱数を変えた送り直しも受けない（Mac の乱数を知った後で、材料を選び直せないように）。
+            Some(j) if j.remote == remote && j.p256 == p256 && j.nonce == nonce => return Resp::Joined { nonce: p.nonce.to_vec() },
             Some(_) => return Resp::Refused(Refusal::NoSession),
             None => {}
         }
         let name: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
-        p.joined = Some(Joined { remote, name, p256 });
-        Resp::Joined
+        p.joined = Some(Joined { remote, name, p256, nonce });
+        // 端末の鍵と乱数が決まったので、Mac の乱数を明かす。
+        Resp::Joined { nonce: p.nonce.to_vec() }
     }
 }
 
@@ -145,7 +163,7 @@ impl ProtocolHandler for Handler {
         // 相手の識別子は、接続の確立時に検証された鍵から取る。
         let remote = *connection.remote_id().as_bytes();
         while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-            let Ok(bytes) = recv.read_to_end(MAX_MESSAGE_BYTES).await else { break };
+            let Ok(Ok(bytes)) = tokio::time::timeout(STREAM_READ_TIMEOUT, recv.read_to_end(MAX_MESSAGE_BYTES)).await else { break };
             let shared = Arc::clone(&self.0);
             let resp = tokio::task::spawn_blocking(move || match decode::<Req>(&bytes) {
                 Some(req) => shared.handle(remote, req),
@@ -209,10 +227,13 @@ impl Host {
 
     /// ペアリングを始める。QR に入れるコードを返す。前のペアリングは破棄する。
     pub fn start_pairing(&self) -> String {
-        let mut secret = [0u8; 16];
+        let (mut secret, mut nonce) = ([0u8; 16], [0u8; NONCE_LEN]);
         OsRng.fill_bytes(&mut secret);
-        self.shared.lock().pairing = Some(Pairing { secret, expires_at: now_ms() + PAIRING_TTL_MS, failures: 0, joined: None, outcome: None });
-        wire::Offer { addr: wire::encode(&self.addr()), secret: secret.to_vec() }.to_code()
+        OsRng.fill_bytes(&mut nonce);
+        self.shared.lock().pairing =
+            Some(Pairing { secret, nonce, expires_at: now_ms() + PAIRING_TTL_MS, failures: HashMap::new(), joined: None, outcome: None });
+        // 申し出に入れるのは、乱数そのものではなく約束（ハッシュ）。
+        wire::Offer { addr: wire::encode(&self.addr()), secret: secret.to_vec(), commit: wire::commitment(&nonce).to_vec() }.to_code()
     }
 
     pub fn pairing_view(&self) -> Option<PairingView> {
@@ -221,7 +242,18 @@ impl Host {
         let p = st.pairing.as_ref().filter(|p| now_ms() <= p.expires_at && p.outcome.is_none())?;
         Some(match &p.joined {
             None => PairingView { phone_name: None, sas: None },
-            Some(j) => PairingView { phone_name: Some(j.name.clone()), sas: Some(wire::sas(&self.shared.mac_id, &j.remote, &j.p256, &p.secret)) },
+            Some(j) => PairingView {
+                phone_name: Some(j.name.clone()),
+                sas: Some(wire::sas(&wire::SasInput {
+                    mac_id: &self.shared.mac_id,
+                    phone_id: &j.remote,
+                    p256: &j.p256,
+                    secret: &p.secret,
+                    commit: &wire::commitment(&p.nonce),
+                    nonce_mac: &p.nonce,
+                    nonce_phone: &j.nonce,
+                })),
+            },
         })
     }
 

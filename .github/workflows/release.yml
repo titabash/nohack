@@ -31,8 +31,9 @@ on:
         description: "作り直すリリースのタグ（例: v0.1.0）"
         required: true
 
+# 既定は読み取りだけ。リリースに書き込めるのは、配布物を載せる publish のジョブだけ。
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -57,18 +58,42 @@ jobs:
     steps:
       - id: v
         shell: bash
+        # タグの名前は、確かめる前のコマンドに埋め込まない（環境変数で渡す）。
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          tag="$TAG"
           version="${tag#v}"
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
             echo "タグの形が違います: $tag（v1.2.3 の形にしてください）"; exit 1
           fi
           core="${version%%-*}"; IFS=. read -r a b c <<< "$core"
+          # 08 や 09 を 8 進数として読ませない。
+          a=$((10#$a)); b=$((10#$b)); c=$((10#$c))
+          if (( b > 99 || c > 99 )); then
+            echo "版の 2 つ目と 3 つ目の数は 99 までにしてください: $tag"; exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "prerelease=$([[ "$version" == *-* ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          # Android の versionCode は増え続ける整数。1.2.3 → 10203xx（プレリリースは xx < 99）。
-          pre=99; [[ "$version" == *-* ]] && pre=$(( $(echo "${version#*-}" | tr -cd '0-9' | head -c 2 | sed 's/^$/0/') ))
+          # Android の versionCode は増え続ける整数。1.2.3 → 10203xx。xx は、同じ版の中での順番:
+          #   alpha.N → N、beta.N → 30+N、rc.N → 60+N（N は 0〜29）、そのほかのプレリリース → 90+N（N は 0〜8）、正式版 → 99
+          pre=99
+          if [[ "$version" == *-* ]]; then
+            label="${version#*-}"
+            digits="$(printf '%s' "$label" | tr -cd '0-9')"
+            n=$((10#${digits:-0}))
+            case "$label" in
+              alpha*) base=0; max=29 ;;
+              beta*) base=30; max=29 ;;
+              rc*) base=60; max=29 ;;
+              *) base=90; max=8 ;;
+            esac
+            if (( n > max )); then
+              echo "プレリリースの番号が大きすぎます: $tag（$max まで。versionCode が重なります）"; exit 1
+            fi
+            pre=$(( base + n ))
+          fi
           echo "android_code=$(( a * 1000000 + b * 10000 + c * 100 + pre ))" >> "$GITHUB_OUTPUT"
       - id: s
         shell: bash
@@ -109,8 +134,11 @@ jobs:
             echo "::warning::Apple の署名の材料がないので、macOS 版は作りません。"
           fi
 
+      # 手動で作り直すときも、実行したブランチではなく、そのタグの中身から作る。
       - if: steps.skip.outputs.skip != 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
 
       - if: steps.skip.outputs.skip != 'true'
         name: Rust
@@ -123,7 +151,7 @@ jobs:
           fi
 
       - if: steps.skip.outputs.skip != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -208,7 +236,7 @@ jobs:
         run: python3 scripts/collect-release.py desktop "${{ matrix.target }}" "${{ needs.meta.outputs.version }}" dist-release
 
       - if: steps.skip.outputs.skip != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: desktop-${{ matrix.target }}
           path: dist-release/*
@@ -221,8 +249,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "17"
@@ -234,7 +264,7 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           rustup update stable --no-self-update && rustup default stable
           rustup target add aarch64-linux-android
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -262,7 +292,7 @@ jobs:
           export NOHACK_KEYSTORE="$RUNNER_TEMP/release.jks"
           ./gradlew --no-daemon :app:assembleRelease
       - run: python3 scripts/collect-release.py android - "${{ needs.meta.outputs.version }}" dist-release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: android
           path: dist-release/*
@@ -273,10 +303,12 @@ jobs:
     needs: meta
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
       - run: python3 scripts/set-version.py "${{ needs.meta.outputs.version }}"
       - run: python3 scripts/collect-release.py extension - "${{ needs.meta.outputs.version }}" dist-release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: extension
           path: dist-release/*
@@ -287,9 +319,14 @@ jobs:
     needs: [meta, desktop, android, extension]
     if: always() && needs.meta.result == 'success' && needs.desktop.result == 'success' && needs.extension.result == 'success' && (needs.android.result == 'success' || needs.android.result == 'skipped')
     runs-on: ubuntu-latest
+    # リリースを作り、配布物を載せる。書き込めるのは、このジョブだけ。
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           merge-multiple: true

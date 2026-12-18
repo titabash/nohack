@@ -114,6 +114,37 @@ pub struct ItemSummary {
     pub updated_at: u64,
 }
 
+/// 項目のどこが読めないか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Damage {
+    /// 題名など（一覧に出す部分）が読めない。一覧に出せず、何の項目かも分からない。
+    Meta,
+    /// 題名は読めるが、秘密（パスワードなど）が読めない。
+    Secret,
+    /// いまは読めるが、復旧用の鍵包が壊れている。このままだと、復旧やバックアップからの
+    /// 復元でこの項目だけ失われる。[`Vault::repair_recovery`] か、項目の保存し直しで直る。
+    RecoveryOnly,
+}
+
+/// 読めなかった（または復旧に使えない）項目。画面で「N 件の項目を読めませんでした」と
+/// 伝え、利用者が削除できるようにするために返す。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DamagedItem {
+    pub id: String,
+    /// 題名。題名が読めた場合だけ入る。
+    pub title: Option<String>,
+    pub damage: Damage,
+}
+
+/// 一覧と、一覧に出せなかった項目。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ListReport {
+    pub items: Vec<ItemSummary>,
+    /// 題名などが読めず、一覧に出せなかった項目。空でなければ、その件数を利用者に伝えること。
+    pub damaged: Vec<DamagedItem>,
+}
+
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct MetaPart {
     title: String,
@@ -208,6 +239,56 @@ impl Header {
         store.set_header("sealed_vault_key", &self.sealed_vault_key.to_bytes())?;
         Ok(())
     }
+}
+
+/// 次の版。保存先は符号付き 64 ビットで持つので、その範囲を超える版は作らない
+/// （あふれて小さい版に戻ることはない）。
+fn next_version(current: u64) -> Result<u64, VaultError> {
+    current.checked_add(1).filter(|v| *v < i64::MAX as u64).ok_or(VaultError::Corrupt("item version is out of range"))
+}
+
+/// 復旧断片の文字列から復旧秘密鍵を復元する。
+///
+/// 断片は利用者の入力と、預け先から集めたものが混ざって届く。空のもの（書き込みに失敗した
+/// 預け先が返す）と読めないものは飛ばし、残りで復元を試みる。古い断片が混じっていてもよい。
+/// どうしても復元できず、読めない断片があった場合は、書き写しの誤りとして伝える。
+fn recovery_secret_from(shares: &[&str], expected: &RecoveryPublicKey) -> Result<RecoverySecret, RecoveryError> {
+    let mut malformed = false;
+    let mut decoded = Vec::new();
+    for text in shares.iter().filter(|text| !text.trim().is_empty()) {
+        match RecoveryShare::decode(text) {
+            Ok(share) => decoded.push(share),
+            Err(_) => malformed = true,
+        }
+    }
+    reconstruct(&decoded, RECOVERY_THRESHOLD, expected).map_err(|e| if malformed { RecoveryError::MalformedShare } else { e })
+}
+
+/// 項目 1 行を、別の鍵の下で暗号化し直す（復旧鍵の作り直し、復旧、バックアップからの復元）。
+///
+/// 開けない行は書き換えず、どこが読めないかを返す。呼び出し側は、その行を元のまま残して
+/// 続ける。捨てないのは、暗号文が残っていれば、別の手段（その行を作ったときの鍵や、
+/// 壊れる前のバックアップ）で開ける余地が残るため。行はそれぞれ独立に暗号化されているので、
+/// 開けない行が残っていても、ほかの行や Vault 全体の整合には影響しない。
+fn reseal_row(
+    old: &Keys<'_>,
+    new: &Keys<'_>,
+    row: &RecordRow,
+    opener: &Opener<'_>,
+    key_epoch: u64,
+    rng: &mut (impl RngCore + CryptoRng),
+) -> Result<Result<RecordRow, DamagedItem>, VaultError> {
+    let (meta, secret) = match old.open_row(row, opener) {
+        Ok(parts) => parts,
+        Err(damaged) => return Ok(Err(damaged)),
+    };
+    // 版を進められない行（上限に達している）も、書き換えずに残して伝える。
+    let Ok(version) = next_version(row.version) else {
+        return Ok(Err(DamagedItem { id: row.id.clone(), title: Some(meta.title.clone()), damage: Damage::RecoveryOnly }));
+    };
+    let mut rewritten = new.seal_row(&row.id, version, key_epoch, &meta, &secret, rng)?;
+    rewritten.updated_at = row.updated_at;
+    Ok(Ok(rewritten))
 }
 
 fn now() -> u64 {
@@ -342,11 +423,40 @@ impl Keys<'_> {
         let plain = Self::open_part(&self.aad(&row.id, row.version, row.key_epoch, SCHEMA_SECRET), &row.secret, opener)?;
         serde_json::from_slice(&plain).map_err(|_| VaultError::Corrupt("invalid item secret"))
     }
+
+    /// 項目の両方の部分を開く。開けなければ、どこが読めないかを返す。
+    ///
+    /// 開けない理由は、その行のデータの破損だけ（鍵が合っていることは、呼び出す前に確かめてある）。
+    /// 1 行の破損で全体を止めないために、エラーではなく値として返す。
+    fn open_row(&self, row: &RecordRow, opener: &Opener<'_>) -> Result<(MetaPart, ItemSecret), DamagedItem> {
+        let meta = self
+            .open_meta(row, opener)
+            .map_err(|_| DamagedItem { id: row.id.clone(), title: None, damage: Damage::Meta })?;
+        match self.open_secret(row, opener) {
+            Ok(secret) => Ok((meta, secret)),
+            Err(_) => Err(DamagedItem { id: row.id.clone(), title: Some(meta.title.clone()), damage: Damage::Secret }),
+        }
+    }
+
+    /// 復旧用の鍵包が、壊れておらず、この項目に結び付いているか。復旧秘密鍵なしで確かめられる
+    /// （鍵包に付いている証明を検証する。鍵包のどのバイトが変わっても通らない）。
+    ///
+    /// 確かめられないこと: 鍵包の宛先が今の復旧公開鍵であること（証明は宛先を含まない）。
+    /// 宛先は保存時に Vault のヘッダーから取り、ヘッダーの復旧公開鍵は解錠時に封印で確かめている。
+    fn recovery_wraps_are_intact(&self, row: &RecordRow) -> bool {
+        [(SCHEMA_META, &row.meta), (SCHEMA_SECRET, &row.secret)].into_iter().all(|(schema, bytes)| {
+            let label = self.aad(&row.id, row.version, row.key_epoch, schema).encode();
+            SealedPart::from_bytes(bytes).is_ok_and(|part| tpke::verify_ciphertext(&part.recovery, &label).is_ok())
+        })
+    }
 }
 
 /// 解錠中だけ存在する秘密。Vault 秘密鍵と、バックアップの認証に使う鍵。
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct VaultSecret(Scalar, [u8; 32]);
+
+/// 復旧・復元の結果: 解錠済みの Vault、新しい復旧断片、持ち越せなかった項目。
+pub type Reopened<P> = (Vault<P>, Vec<Zeroizing<String>>, Vec<DamagedItem>);
 
 pub struct Vault<P: HardwareKeyProvider> {
     store: Store,
@@ -502,7 +612,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
         let icon = if same_site(&old.url, &input.url) { old.icon.clone() } else { Vec::new() };
         let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty(), has_passkey: !passkeys.is_empty(), icon };
         let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone(), passkeys };
-        self.store.put_record(&self.keys().seal_row(id, row.version + 1, row.key_epoch, &meta, &secret, rng)?)?;
+        self.store.put_record(&self.keys().seal_row(id, next_version(row.version)?, row.key_epoch, &meta, &secret, rng)?)?;
         Ok(())
     }
 
@@ -520,7 +630,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
         }
         let secret = keys.open_secret(&row, &opener)?;
         let meta = MetaPart { title: old.title.clone(), username: old.username.clone(), url: old.url.clone(), has_totp: old.has_totp, has_passkey: old.has_passkey, icon: png.to_vec() };
-        let sealed = keys.seal_row(id, row.version + 1, row.key_epoch, &meta, &secret, rng)?;
+        let sealed = keys.seal_row(id, next_version(row.version)?, row.key_epoch, &meta, &secret, rng)?;
         self.store.put_record(&sealed)?;
         Ok(())
     }
@@ -530,7 +640,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
         self.secret()?;
         let row = self.live_row(id)?;
         self.store.put_record(&RecordRow {
-            version: row.version + 1,
+            version: next_version(row.version)?,
             deleted: true,
             meta: Vec::new(),
             secret: Vec::new(),
@@ -541,12 +651,27 @@ impl<P: HardwareKeyProvider> Vault<P> {
     }
 
     /// 一覧。題名など（meta）だけを復号し、パスワードには触れない。
+    ///
+    /// 読めない項目は飛ばして、残りを返す（1 件の破損で全体を使えなくしない）。飛ばした項目を
+    /// 利用者に伝えるには [`Vault::list_report`] を使う。
     pub fn list(&self) -> Result<Vec<ItemSummary>, VaultError> {
+        Ok(self.list_report()?.items)
+    }
+
+    /// 一覧と、題名などが読めずに一覧へ出せなかった項目。
+    ///
+    /// 読めなかった項目は黙って隠さず、件数を画面に出すこと。その項目は [`Vault::delete`] で
+    /// 片付けられる（表示や編集は、その項目だけが [`VaultError::Corrupt`] になる）。
+    pub fn list_report(&self) -> Result<ListReport, VaultError> {
         let opener = Opener::Vault(self.secret()?);
         let keys = self.keys();
         let mut items = Vec::new();
+        let mut damaged = Vec::new();
         for row in self.store.records(false)? {
-            let meta = keys.open_meta(&row, &opener)?;
+            let Ok(meta) = keys.open_meta(&row, &opener) else {
+                damaged.push(DamagedItem { id: row.id, title: None, damage: Damage::Meta });
+                continue;
+            };
             items.push(ItemSummary {
                 id: row.id,
                 title: meta.title.clone(),
@@ -559,7 +684,53 @@ impl<P: HardwareKeyProvider> Vault<P> {
             });
         }
         items.sort_by_key(|item| item.title.to_lowercase());
-        Ok(items)
+        Ok(ListReport { items, damaged })
+    }
+
+    /// 全項目を調べて、読めない項目と、復旧に使えない項目を返す。解錠の直後などに 1 回呼ぶ。
+    ///
+    /// 一覧（[`Vault::list_report`]）と違い、秘密の部分と復旧用の鍵包も確かめる。復旧用の鍵包は
+    /// 復旧のときまで使われないので、ここで確かめないと、壊れていても復旧のときまで気付けない。
+    /// 秘密は確かめるために一時的に復号するだけで、返さない。
+    pub fn damaged(&self) -> Result<Vec<DamagedItem>, VaultError> {
+        let opener = Opener::Vault(self.secret()?);
+        let keys = self.keys();
+        let mut damaged = Vec::new();
+        for row in self.store.records(false)? {
+            match keys.open_row(&row, &opener) {
+                Err(item) => damaged.push(item),
+                Ok((meta, _)) if !keys.recovery_wraps_are_intact(&row) => {
+                    damaged.push(DamagedItem { id: row.id, title: Some(meta.title.clone()), damage: Damage::RecoveryOnly });
+                }
+                Ok(_) => {}
+            }
+        }
+        Ok(damaged)
+    }
+
+    /// いまは読めるが復旧用の鍵包が壊れている項目を、保存し直して直す。直した項目を返す。
+    ///
+    /// 中身は変えない（版を 1 つ進め、新しい DEK で暗号化し直す）。読めない項目には触れない。
+    pub fn repair_recovery(&mut self, rng: &mut (impl RngCore + CryptoRng)) -> Result<Vec<DamagedItem>, VaultError> {
+        let vault_key = Zeroizing::new(*self.secret()?);
+        let opener = Opener::Vault(&vault_key);
+        let keys = self.keys();
+        let mut repaired = Vec::new();
+        self.store.transaction(|s| -> Result<(), VaultError> {
+            for row in s.records(false)? {
+                if keys.recovery_wraps_are_intact(&row) {
+                    continue;
+                }
+                let Ok((meta, secret)) = keys.open_row(&row, &opener) else { continue };
+                let Ok(version) = next_version(row.version) else { continue };
+                let mut rewritten = keys.seal_row(&row.id, version, row.key_epoch, &meta, &secret, rng)?;
+                rewritten.updated_at = row.updated_at;
+                s.put_record(&rewritten)?;
+                repaired.push(DamagedItem { id: row.id, title: Some(meta.title.clone()), damage: Damage::RecoveryOnly });
+            }
+            Ok(())
+        })?;
+        Ok(repaired)
     }
 
     /// サイトでパスキーを作る。同じサイトとユーザー名の項目があればそこに足し、なければ新しい項目を作る。
@@ -616,7 +787,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
         secret.passkeys.retain(|p| !(p.rp_id == passkey.rp_id && p.user_handle == passkey.user_handle));
         secret.passkeys.push(passkey);
         meta.has_passkey = true;
-        self.store.put_record(&self.keys().seal_row(id, row.version + 1, row.key_epoch, &meta, &secret, rng)?)?;
+        self.store.put_record(&self.keys().seal_row(id, next_version(row.version)?, row.key_epoch, &meta, &secret, rng)?)?;
         Ok(())
     }
 
@@ -628,7 +799,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
         let mut secret = self.keys().open_secret(&row, &opener)?;
         secret.passkeys.retain(|p| p.credential_id != credential_id);
         meta.has_passkey = !secret.passkeys.is_empty();
-        self.store.put_record(&self.keys().seal_row(id, row.version + 1, row.key_epoch, &meta, &secret, rng)?)?;
+        self.store.put_record(&self.keys().seal_row(id, next_version(row.version)?, row.key_epoch, &meta, &secret, rng)?)?;
         Ok(())
     }
 
@@ -638,10 +809,12 @@ impl<P: HardwareKeyProvider> Vault<P> {
         let keys = self.keys();
         let mut found = Vec::new();
         for row in self.store.records(false)? {
-            if !keys.open_meta(&row, &opener)?.has_passkey {
+            // 読めない項目は飛ばす（1 件の破損で、ほかのサイトのパスキーまで使えなくしない）。
+            if !keys.open_meta(&row, &opener).is_ok_and(|meta| meta.has_passkey) {
                 continue;
             }
-            for passkey in keys.open_secret(&row, &opener)?.passkeys.iter() {
+            let Ok(secret) = keys.open_secret(&row, &opener) else { continue };
+            for passkey in secret.passkeys.iter() {
                 found.push((row.id.clone(), passkey.clone()));
             }
         }
@@ -658,7 +831,21 @@ impl<P: HardwareKeyProvider> Vault<P> {
     ///
     /// 全項目の復旧用の鍵包を新しい復旧公開鍵で作り直し、新しい復旧断片を返す。
     /// 古い復旧断片は、これ以降この Vault にも新しいバックアップにも使えない。
+    ///
+    /// 読めない項目があっても止まらない（[`Vault::rotate_recovery_report`] と同じ）。
     pub fn rotate_recovery(&mut self, rng: &mut (impl RngCore + CryptoRng)) -> Result<Vec<Zeroizing<String>>, VaultError> {
+        Ok(self.rotate_recovery_report(rng)?.0)
+    }
+
+    /// [`Vault::rotate_recovery`] と同じことをして、作り直せなかった項目も返す。
+    ///
+    /// 読めない項目は元のまま残して先へ進む（1 件の破損で、復旧の守りの変更を止めない）。
+    /// 残した項目の復旧用の鍵包は古い復旧鍵宛てのままなので、新しい復旧断片では復旧できない。
+    /// 返した項目は画面で伝えること。
+    pub fn rotate_recovery_report(
+        &mut self,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<(Vec<Zeroizing<String>>, Vec<DamagedItem>), VaultError> {
         let vault_key = Zeroizing::new(*self.secret()?);
         let (recovery_secret, recovery_public) = RecoverySecret::generate(rng);
         let shares: Vec<Zeroizing<String>> = recovery_secret
@@ -682,13 +869,13 @@ impl<P: HardwareKeyProvider> Vault<P> {
         let old_keys = self.keys();
         let new_keys = Keys { recovery_public: &recovery_public, ..self.keys() };
         let opener = Opener::Vault(&vault_key);
+        let mut skipped = Vec::new();
         self.store.transaction(|s| -> Result<(), VaultError> {
             for row in s.records(false)? {
-                let meta = old_keys.open_meta(&row, &opener)?;
-                let item_secret = old_keys.open_secret(&row, &opener)?;
-                let mut rewritten = new_keys.seal_row(&row.id, row.version + 1, row.key_epoch, &meta, &item_secret, rng)?;
-                rewritten.updated_at = row.updated_at;
-                s.put_record(&rewritten)?;
+                match reseal_row(&old_keys, &new_keys, &row, &opener, row.key_epoch, rng)? {
+                    Ok(rewritten) => s.put_record(&rewritten)?,
+                    Err(damaged) => skipped.push(damaged),
+                }
             }
             s.set_header("recovery_public", recovery_public.0.compress().as_bytes())?;
             s.set_header("sealed_vault_key", &sealed_vault_key.to_bytes())?;
@@ -697,7 +884,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
         self.header.recovery_public = recovery_public;
         self.header.sealed_vault_key = sealed_vault_key;
         self.unlocked = Some(VaultSecret(*vault_key, backup_auth));
-        Ok(shares)
+        Ok((shares, skipped))
     }
 
     /// バックアップを作る。暗号化済みの項目と公開情報だけを含み、鍵は含まない。
@@ -720,6 +907,8 @@ impl<P: HardwareKeyProvider> Vault<P> {
     /// 復旧断片で復旧鍵を復元し、バックアップが本物であることを確かめてから、全項目を
     /// 新しい Vault 鍵・端末鍵・復旧鍵の下で暗号化し直す。新しい復旧断片を返す。
     /// 既に Vault がある場所には復元しない。
+    ///
+    /// 読めない項目があっても止まらない（[`Vault::restore_from_backup_report`] と同じ）。
     pub fn restore_from_backup(
         path: &Path,
         provider: P,
@@ -728,15 +917,35 @@ impl<P: HardwareKeyProvider> Vault<P> {
         protection: KeyProtection,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Self, Vec<Zeroizing<String>>), VaultError> {
+        let (vault, new_shares, _) = Self::restore_from_backup_report(path, provider, backup_bytes, shares, protection, rng)?;
+        Ok((vault, new_shares))
+    }
+
+    /// [`Vault::restore_from_backup`] と同じことをして、復元できなかった項目も返す。
+    ///
+    /// 復旧鍵で開けない項目は、暗号文を元のまま新しい Vault に写して先へ進む（1 件の破損で、
+    /// 残りの項目の復元を止めない）。写した項目は新しい鍵では読めず、一覧では「読めない項目」
+    /// として数えられる。返した項目は画面で伝えること。
+    pub fn restore_from_backup_report(
+        path: &Path,
+        provider: P,
+        backup_bytes: &[u8],
+        shares: &[&str],
+        protection: KeyProtection,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Reopened<P>, VaultError> {
         const BAD: VaultError = VaultError::Corrupt("backup is malformed");
         let unverified = backup::parse(backup_bytes).ok_or(BAD)?;
         let point = |bytes: &[u8; 32]| CompressedRistretto(*bytes).decompress().ok_or(BAD);
         let recovery_public = RecoveryPublicKey(point(&unverified.recovery_public)?);
-        let decoded = shares.iter().map(|s| RecoveryShare::decode(s)).collect::<Result<Vec<_>, _>>()?;
-        let recovery_secret = reconstruct(&decoded, RECOVERY_THRESHOLD, &recovery_public)?;
+        let recovery_secret = recovery_secret_from(shares, &recovery_public)?;
         // ここから先は、復旧断片の持ち主が作ったバックアップであることが確かめられた内容だけを使う。
         let body = backup::verify(backup_bytes, &recovery_secret.backup_auth_key())
             .ok_or(VaultError::Corrupt("backup failed authentication"))?;
+        // 読み方を知らない形式（新しい版が作ったもの）を、今の形式のつもりで読み進めない。
+        if body.format != FORMAT {
+            return Err(VaultError::Corrupt("backup format is not supported"));
+        }
         let old_vault_public = point(&body.vault_public)?;
 
         let store = Store::open(path)?;
@@ -757,6 +966,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
             recovery_public: &header.recovery_public,
         };
         let opener = Opener::Recovery(&recovery_secret);
+        let mut skipped = Vec::new();
         store.transaction(|s| -> Result<(), VaultError> {
             for row in body.records {
                 let row: RecordRow = row.into();
@@ -764,15 +974,17 @@ impl<P: HardwareKeyProvider> Vault<P> {
                     s.put_record(&row)?;
                     continue;
                 }
-                let meta = old_keys.open_meta(&row, &opener)?;
-                let item_secret = old_keys.open_secret(&row, &opener)?;
-                let mut rewritten = new_keys.seal_row(&row.id, row.version + 1, row.key_epoch + 1, &meta, &item_secret, rng)?;
-                rewritten.updated_at = row.updated_at;
-                s.put_record(&rewritten)?;
+                match reseal_row(&old_keys, &new_keys, &row, &opener, row.key_epoch.saturating_add(1), rng)? {
+                    Ok(rewritten) => s.put_record(&rewritten)?,
+                    Err(damaged) => {
+                        s.put_record(&row)?;
+                        skipped.push(damaged);
+                    }
+                }
             }
             header.save(s)
         })?;
-        Ok((Self { store, provider, header, unlocked: Some(secret) }, new_shares))
+        Ok((Self { store, provider, header, unlocked: Some(secret) }, new_shares, skipped))
     }
 
     /// 復旧断片で Vault を復旧する（端末の紛失・交換、本人確認の手段を失った場合）。
@@ -780,6 +992,8 @@ impl<P: HardwareKeyProvider> Vault<P> {
     /// 復旧秘密鍵を一時的に復元して全項目を開き、新しい Vault 鍵・端末鍵・復旧鍵の下で
     /// 暗号化し直す。古い復旧断片はこれ以降使えない。新しい復旧断片を返す。
     /// 途中で失敗した場合は何も書き換えない。
+    ///
+    /// 読めない項目があっても止まらない（[`Vault::recover_report`] と同じ）。
     pub fn recover(
         path: &Path,
         provider: P,
@@ -787,13 +1001,28 @@ impl<P: HardwareKeyProvider> Vault<P> {
         protection: KeyProtection,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(Self, Vec<Zeroizing<String>>), VaultError> {
+        let (vault, new_shares, _) = Self::recover_report(path, provider, shares, protection, rng)?;
+        Ok((vault, new_shares))
+    }
+
+    /// [`Vault::recover`] と同じことをして、復旧できなかった項目も返す。
+    ///
+    /// 復旧鍵で開けない項目（復旧用の鍵包や暗号文が壊れている）は、元のまま残して先へ進む
+    /// （1 件の破損で、残りの項目の復旧を止めない）。残した項目は新しい鍵では読めず、一覧では
+    /// 「読めない項目」として数えられる。返した項目は画面で伝えること。
+    pub fn recover_report(
+        path: &Path,
+        provider: P,
+        shares: &[&str],
+        protection: KeyProtection,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Reopened<P>, VaultError> {
         if !path.exists() {
             return Err(VaultError::NoVault);
         }
         let store = Store::open(path)?;
         let old = Header::load(&store)?.ok_or(VaultError::NoVault)?;
-        let decoded = shares.iter().map(|s| RecoveryShare::decode(s)).collect::<Result<Vec<_>, _>>()?;
-        let recovery_secret = reconstruct(&decoded, RECOVERY_THRESHOLD, &old.recovery_public)?;
+        let recovery_secret = recovery_secret_from(shares, &old.recovery_public)?;
 
         let (header, secret, new_shares) = new_keys(&provider, old.vault_id.clone(), protection, rng)?;
         let old_keys = Keys {
@@ -809,17 +1038,17 @@ impl<P: HardwareKeyProvider> Vault<P> {
             recovery_public: &header.recovery_public,
         };
         let opener = Opener::Recovery(&recovery_secret);
+        let mut skipped = Vec::new();
         store.transaction(|s| -> Result<(), VaultError> {
             for row in s.records(false)? {
-                let meta = old_keys.open_meta(&row, &opener)?;
-                let item_secret = old_keys.open_secret(&row, &opener)?;
-                let mut rewritten = new_keys.seal_row(&row.id, row.version + 1, row.key_epoch + 1, &meta, &item_secret, rng)?;
-                rewritten.updated_at = row.updated_at;
-                s.put_record(&rewritten)?;
+                match reseal_row(&old_keys, &new_keys, &row, &opener, row.key_epoch.saturating_add(1), rng)? {
+                    Ok(rewritten) => s.put_record(&rewritten)?,
+                    Err(damaged) => skipped.push(damaged),
+                }
             }
             header.save(s)
         })?;
-        Ok((Self { store, provider, header, unlocked: Some(secret) }, new_shares))
+        Ok((Self { store, provider, header, unlocked: Some(secret) }, new_shares, skipped))
     }
 }
 
@@ -1188,6 +1417,59 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_in_an_unknown_format_is_not_restored() {
+        let Some(provider) = se() else { return };
+        let dir = TempDir::new("backup-format");
+        let (mut vault, shares) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
+        vault.add(&item("github", "hunter2"), &mut OsRng).unwrap();
+        // 本物の認証鍵で作られた（認証は通る）が、形式の番号がこの版の知らないもの
+        let mut body = backup::parse(&vault.export_backup().unwrap()).unwrap();
+        body.format = FORMAT + 1;
+        let newer = backup::encode(&body, &vault.unlocked.as_ref().unwrap().1);
+        let two: Vec<&str> = vec![&shares[0], &shares[1]];
+        let new_device = TempDir::new("backup-format-restore");
+        let result = Vault::restore_from_backup(&new_device.db(), se().unwrap(), &newer, &two, AUTO, &mut OsRng);
+        assert!(matches!(result, Err(VaultError::Corrupt("backup format is not supported"))));
+        assert!(!Vault::<SecureEnclave>::exists(&new_device.db()));
+    }
+
+    #[test]
+    fn blank_stale_and_unreadable_shares_do_not_block_recovery() {
+        let split = || {
+            let (secret, public) = RecoverySecret::generate(&mut OsRng);
+            let shares: Vec<_> = secret.split(RECOVERY_THRESHOLD, RECOVERY_SHARES, &mut OsRng).unwrap().iter().map(RecoveryShare::encode).collect();
+            (shares, public)
+        };
+        let (old, _) = split();
+        let (new, public) = split();
+        let recover = |shares: &[&str]| recovery_secret_from(shares, &public).map(|_| ()).map_err(Some);
+
+        // 預け先から集めた中に、書き込みに失敗した空の値、壊れた値、作り直す前の古い断片（番号が同じ）が
+        // 混じっていても、正しい 2 個があれば復元できる。
+        assert_eq!(recover(&["", "  \n", "not a share", &old[0], &new[0], &old[1], &new[2]]), Ok(()));
+        assert_eq!(recover(&[&old[1], &new[1], &new[0]]), Ok(()));
+
+        // 復元できないときの理由は今までどおり区別する。
+        assert_eq!(recover(&[&new[0]]), Err(Some(RecoveryError::NotEnoughShares { needed: 2, got: 1 })));
+        assert_eq!(recover(&["", &new[0], &new[0]]), Err(Some(RecoveryError::NotEnoughShares { needed: 2, got: 1 })));
+        assert_eq!(recover(&[&old[0], &old[1]]), Err(Some(RecoveryError::WrongKey)));
+        assert_eq!(recover(&[&new[0], &old[1]]), Err(Some(RecoveryError::WrongKey)));
+        // 利用者の書き写しの誤りは、復元できなかったときに伝える。
+        let typo = new[1].replacen("nhr1-2-", "nhr1-3-", 1);
+        assert_eq!(recover(&[&new[0], &typo]), Err(Some(RecoveryError::MalformedShare)));
+        assert_eq!(recover(&[&new[0], &typo, &new[2]]), Ok(()));
+    }
+
+    #[test]
+    fn versions_stop_at_the_limit_instead_of_wrapping() {
+        assert_eq!(next_version(1).ok(), Some(2));
+        assert_eq!(next_version(i64::MAX as u64 - 2).ok(), Some(i64::MAX as u64 - 1));
+        for at_limit in [i64::MAX as u64 - 1, i64::MAX as u64, u64::MAX] {
+            assert!(matches!(next_version(at_limit), Err(VaultError::Corrupt(_))));
+        }
+    }
+
+    #[test]
     fn a_backup_forged_with_only_public_keys_is_rejected() {
         let Some(provider) = se() else { return };
         let dir = TempDir::new("backup-forge");
@@ -1248,6 +1530,199 @@ mod tests {
             Err(VaultError::Recovery(RecoveryError::WrongKey))
         ));
         assert!(Vault::recover(&dir.db(), se().unwrap(), &new_two, AUTO, &mut OsRng).is_ok());
+    }
+
+    /// 保存済みの行を壊す。`flip` は行を受け取って書き換える。
+    fn damage(vault: &Vault<SecureEnclave>, id: &str, flip: impl FnOnce(&mut RecordRow)) -> RecordRow {
+        let mut row = vault.store.record(id).unwrap().unwrap();
+        flip(&mut row);
+        vault.store.put_record(&row).unwrap();
+        row
+    }
+
+    /// 暗号文の最後の 1 バイトを変える（ディスクの劣化や、書きかけの跡のつもり）。
+    fn flip_last(bytes: &mut [u8]) {
+        *bytes.last_mut().unwrap() ^= 1;
+    }
+
+    /// 復旧用の鍵包だけを壊す。通常の解錠では気付かない場所。
+    fn flip_recovery_wrap(bytes: &mut Vec<u8>) {
+        let mut part = SealedPart::from_bytes(bytes).unwrap();
+        flip_last(&mut part.recovery.sealed.ciphertext);
+        *bytes = part.to_bytes();
+    }
+
+    fn found(id: &str, title: Option<&str>, damage: Damage) -> DamagedItem {
+        DamagedItem { id: id.into(), title: title.map(Into::into), damage }
+    }
+
+    #[test]
+    fn one_damaged_item_does_not_hide_the_rest() {
+        let Some(provider) = se() else { return };
+        let dir = TempDir::new("damaged-list");
+        let (mut vault, _) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
+        let a = vault.add(&item("alpha", "pw-a"), &mut OsRng).unwrap();
+        let b = vault.add(&item("bravo", "pw-b"), &mut OsRng).unwrap();
+        let c = vault.add(&item("charlie", "pw-c"), &mut OsRng).unwrap();
+        assert!(vault.list_report().unwrap().damaged.is_empty());
+        assert!(vault.damaged().unwrap().is_empty());
+
+        // b は題名などが、c は秘密が壊れる。
+        damage(&vault, &b, |row| flip_last(&mut row.meta));
+        damage(&vault, &c, |row| flip_last(&mut row.secret));
+
+        // 一覧は残りを返し、読めなかった項目を数えられる。
+        let titles: Vec<_> = vault.list().unwrap().into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, ["alpha", "charlie"]);
+        let report = vault.list_report().unwrap();
+        assert_eq!(report.items.len(), 2);
+        assert_eq!(report.damaged, [found(&b, None, Damage::Meta)]);
+        // 全項目の点検は、秘密だけが壊れた項目も見つける（題名が分かるものは題名も返す）。
+        let mut all = vault.damaged().unwrap();
+        all.sort_by(|x, y| x.title.cmp(&y.title));
+        assert_eq!(all, [found(&b, None, Damage::Meta), found(&c, Some("charlie"), Damage::Secret)]);
+
+        // 壊れた項目の操作は、その項目だけが失敗する。ほかの項目は今までどおり使える。
+        assert!(matches!(vault.update(&b, &item("bravo", "x"), &mut OsRng), Err(VaultError::Corrupt(_))));
+        assert!(matches!(vault.reveal(&c), Err(VaultError::Corrupt(_))));
+        assert!(matches!(vault.update(&c, &item("charlie", "x"), &mut OsRng), Err(VaultError::Corrupt(_))));
+        assert_eq!(vault.reveal(&a).unwrap().password, "pw-a");
+        vault.update(&a, &item("alpha", "pw-a2"), &mut OsRng).unwrap();
+        // パスキーの一覧と作成も、壊れた項目で止まらない。
+        assert!(vault.passkeys().unwrap().is_empty());
+        vault.create_passkey("example.com", "alice", "Alice", b"u1", &[7u8; 32], 1, &mut OsRng).unwrap();
+        assert_eq!(vault.passkeys().unwrap().len(), 1);
+
+        // 壊れた項目は削除して片付けられる。再起動後も同じ。
+        drop(vault);
+        let mut vault = Vault::open(&dir.db(), se().unwrap()).unwrap();
+        vault.unlock("test").unwrap();
+        assert_eq!(vault.list_report().unwrap().damaged.len(), 1);
+        vault.delete(&b).unwrap();
+        vault.delete(&c).unwrap();
+        assert!(vault.list_report().unwrap().damaged.is_empty());
+        assert!(vault.damaged().unwrap().is_empty());
+        assert_eq!(vault.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_damaged_recovery_wrap_is_found_and_repaired_before_recovery_is_needed() {
+        let Some(provider) = se() else { return };
+        let dir = TempDir::new("damaged-wrap");
+        let (mut vault, shares) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
+        let a = vault.add(&item("alpha", "pw-a"), &mut OsRng).unwrap();
+        let b = vault.add(&item("bravo", "pw-b"), &mut OsRng).unwrap();
+        damage(&vault, &b, |row| flip_recovery_wrap(&mut row.secret));
+
+        // ふだんの操作では気付かない。点検では見つかる。
+        assert!(vault.list_report().unwrap().damaged.is_empty());
+        assert_eq!(vault.reveal(&b).unwrap().password, "pw-b");
+        assert_eq!(vault.damaged().unwrap(), [found(&b, Some("bravo"), Damage::RecoveryOnly)]);
+
+        // 直すと、中身はそのままで、復旧でも失われない。
+        assert_eq!(vault.repair_recovery(&mut OsRng).unwrap(), [found(&b, Some("bravo"), Damage::RecoveryOnly)]);
+        assert!(vault.damaged().unwrap().is_empty());
+        assert!(vault.repair_recovery(&mut OsRng).unwrap().is_empty());
+        assert_eq!(vault.reveal(&b).unwrap().password, "pw-b");
+        drop(vault);
+        let two: Vec<&str> = vec![&shares[0], &shares[1]];
+        let (vault, _, skipped) = Vault::recover_report(&dir.db(), se().unwrap(), &two, AUTO, &mut OsRng).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(vault.reveal(&a).unwrap().password, "pw-a");
+        assert_eq!(vault.reveal(&b).unwrap().password, "pw-b");
+    }
+
+    #[test]
+    fn recovery_carries_over_what_it_can_and_reports_the_rest() {
+        let Some(provider) = se() else { return };
+        let dir = TempDir::new("damaged-recover");
+        let (mut vault, shares) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
+        let a = vault.add(&item("alpha", "pw-a"), &mut OsRng).unwrap();
+        let b = vault.add(&item("bravo", "pw-b"), &mut OsRng).unwrap();
+        let c = vault.add(&item("charlie", "pw-c"), &mut OsRng).unwrap();
+        // b は秘密の復旧用の鍵包が、c は題名などの暗号文が壊れている。
+        let kept_b = damage(&vault, &b, |row| flip_recovery_wrap(&mut row.secret));
+        let kept_c = damage(&vault, &c, |row| flip_last(&mut row.meta));
+        drop(vault);
+
+        let two: Vec<&str> = vec![&shares[0], &shares[2]];
+        let (mut vault, new_shares, mut skipped) =
+            Vault::recover_report(&dir.db(), se().unwrap(), &two, AUTO, &mut OsRng).unwrap();
+        skipped.sort_by(|x, y| x.title.cmp(&y.title));
+        assert_eq!(skipped, [found(&c, None, Damage::Meta), found(&b, Some("bravo"), Damage::Secret)]);
+        // 読めた項目は復旧できている。
+        assert_eq!(vault.reveal(&a).unwrap().password, "pw-a");
+        assert_eq!(vault.list().unwrap().len(), 1);
+        // 読めなかった項目は、暗号文を捨てずに元のまま残し、一覧では「読めない項目」として数える。
+        assert_eq!(vault.store.record(&b).unwrap(), Some(kept_b));
+        assert_eq!(vault.store.record(&c).unwrap(), Some(kept_c));
+        assert_eq!(vault.list_report().unwrap().damaged.len(), 2);
+        vault.delete(&b).unwrap();
+        vault.delete(&c).unwrap();
+        assert!(vault.list_report().unwrap().damaged.is_empty());
+        drop(vault);
+
+        // 以前からの呼び出し方でも、同じように先へ進む。
+        let new_two: Vec<&str> = vec![&new_shares[0], &new_shares[1]];
+        let (vault, _) = Vault::recover(&dir.db(), se().unwrap(), &new_two, AUTO, &mut OsRng).unwrap();
+        assert_eq!(vault.reveal(&a).unwrap().password, "pw-a");
+    }
+
+    #[test]
+    fn rotating_recovery_keeps_damaged_items_untouched_and_reports_them() {
+        let Some(provider) = se() else { return };
+        let dir = TempDir::new("damaged-rotate");
+        let (mut vault, _) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
+        let a = vault.add(&item("alpha", "pw-a"), &mut OsRng).unwrap();
+        let b = vault.add(&item("bravo", "pw-b"), &mut OsRng).unwrap();
+        let c = vault.add(&item("charlie", "pw-c"), &mut OsRng).unwrap();
+        let kept = damage(&vault, &a, |row| flip_last(&mut row.secret));
+        // c は復旧用の鍵包だけが壊れている。作り直しで鍵包を作り直すので、直る。
+        damage(&vault, &c, |row| flip_recovery_wrap(&mut row.meta));
+
+        let (new_shares, skipped) = vault.rotate_recovery_report(&mut OsRng).unwrap();
+        assert_eq!(skipped, [found(&a, Some("alpha"), Damage::Secret)]);
+        assert_eq!(vault.store.record(&a).unwrap(), Some(kept.clone()), "the damaged row is neither rewritten nor dropped");
+        assert_eq!(vault.damaged().unwrap(), [found(&a, Some("alpha"), Damage::Secret)]);
+        assert_eq!(vault.list().unwrap().len(), 3);
+        // 以前からの呼び出し方でも止まらない。
+        let newer_shares = vault.rotate_recovery(&mut OsRng).unwrap();
+        assert_eq!(vault.store.record(&a).unwrap(), Some(kept));
+        drop(vault);
+
+        // 新しい断片で、読めた項目は復旧できる。作り直す前の断片は使えない。
+        let stale: Vec<&str> = vec![&new_shares[0], &new_shares[1]];
+        assert!(Vault::recover(&dir.db(), se().unwrap(), &stale, AUTO, &mut OsRng).is_err());
+        let two: Vec<&str> = vec![&newer_shares[0], &newer_shares[1]];
+        let (vault, _, skipped) = Vault::recover_report(&dir.db(), se().unwrap(), &two, AUTO, &mut OsRng).unwrap();
+        assert_eq!(skipped.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), [a.as_str()]);
+        assert_eq!(vault.reveal(&b).unwrap().password, "pw-b");
+        assert_eq!(vault.reveal(&c).unwrap().password, "pw-c");
+    }
+
+    #[test]
+    fn a_backup_with_a_damaged_item_restores_the_rest() {
+        let Some(provider) = se() else { return };
+        let dir = TempDir::new("damaged-backup");
+        let (mut vault, shares) = Vault::create(&dir.db(), provider, AUTO, &mut OsRng).unwrap();
+        let a = vault.add(&item("alpha", "pw-a"), &mut OsRng).unwrap();
+        let b = vault.add(&item("bravo", "pw-b"), &mut OsRng).unwrap();
+        let kept = damage(&vault, &b, |row| flip_recovery_wrap(&mut row.meta));
+        let bytes = vault.export_backup().unwrap();
+        let two: Vec<&str> = vec![&shares[0], &shares[1]];
+
+        let new_device = TempDir::new("damaged-backup-restore");
+        let (restored, _, skipped) =
+            Vault::restore_from_backup_report(&new_device.db(), se().unwrap(), &bytes, &two, AUTO, &mut OsRng).unwrap();
+        assert_eq!(skipped, [found(&b, None, Damage::Meta)]);
+        assert_eq!(restored.reveal(&a).unwrap().password, "pw-a");
+        assert_eq!(restored.store.record(&b).unwrap(), Some(kept), "the unreadable row is carried over as it was");
+        assert_eq!(restored.list_report().unwrap().damaged, [found(&b, None, Damage::Meta)]);
+
+        // 以前からの呼び出し方でも、読める項目は復元できる。
+        let other = TempDir::new("damaged-backup-restore-2");
+        let (restored, _) = Vault::restore_from_backup(&other.db(), se().unwrap(), &bytes, &two, AUTO, &mut OsRng).unwrap();
+        assert_eq!(restored.list().unwrap().len(), 1);
     }
 
     #[test]

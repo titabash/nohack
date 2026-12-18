@@ -255,6 +255,8 @@ impl SharedDevice {
             return Err(fail(i18n::tr!("保存された状態が、確認する端末のものではありません", "the saved state is not for a confirming device")));
         }
         node.attach_store(Store::open(&self.db()).map_err(|_| fail(i18n::tr!("データベース", "database")))?);
+        // 鍵の作成の節目では、応答を返す前に状態を書き込む（途中でアプリが終了しても続けられる）。
+        node.enable_autosave(Store::open(&self.db()).map_err(|_| fail(i18n::tr!("データベース", "database")))?);
         let seed = *node.identity_seed();
         let revision = node.revision();
         let addrs = store
@@ -335,7 +337,8 @@ impl SharedDevice {
         let mut network = self.network(&running);
         let mut imported = 0;
         for peer in &ctx.peers {
-            imported += lock(&running.vault).pull(&ctx, &mut network, peer).unwrap_or(0);
+            // 相手の応答を待つ間は、Vault をつかんだままにしない（一覧や施錠が止まらないように）。
+            imported += sync_engine::shared::pull_shared(&running.vault, &ctx, &mut network, peer).unwrap_or(0);
         }
         imported as u32
     }
@@ -374,7 +377,8 @@ impl SharedDevice {
         let unwrap = |record: &RecordRef, envelope: &[u8], share: Vec<u8>| {
             lock(&running.node).unwrap(record, envelope, &[share], &mut OsRng)
         };
-        let secret = lock(&running.vault).reveal(&ctx, &mut network, &unwrap, &id, None).map_err(sync_error)?;
+        let secret = sync_engine::shared::reveal_shared(&running.vault, &ctx, &mut network, &unwrap, &id, &ctx.peers, None)
+            .map_err(sync_error)?;
         Ok(ItemSecret { password: secret.password.clone(), notes: secret.notes.clone(), totp: secret.totp.clone() })
     }
 

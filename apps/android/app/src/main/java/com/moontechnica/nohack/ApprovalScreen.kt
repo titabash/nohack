@@ -95,7 +95,8 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
             QrScannerScreen(
                 onScan = { approval.pair(it); scanning = false },
                 cancel = { scanning = false },
-                accepts = { it.trim().startsWith("nhq1-") },
+                // 版の違う QR（nhq1- など）もここでは通す。共通コアが「両方のアプリを更新する」案内を返す。
+                accepts = { it.trim().startsWith("nhq", ignoreCase = true) },
                 title = stringResource(R.string.scan_pc_qr),
                 hint = stringResource(R.string.scan_pc_qr_hint),
                 wrongHint = stringResource(R.string.wrong_pair_qr),

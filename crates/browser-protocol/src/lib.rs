@@ -63,6 +63,10 @@ pub enum Request {
         /// 候補が複数あったときに選んだ項目。
         #[serde(default)]
         item: Option<String>,
+        /// 使うアカウントのユーザー名（利用者がエージェントに伝えたもの）。そのサイトの項目のうち、
+        /// ユーザー名が一致するものを使う。エージェントが項目の一覧を見なくても選べるようにするため。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
         /// 入力のあと、そのまま送信（Enter）まで行う。
         #[serde(default)]
         submit: bool,
@@ -156,6 +160,21 @@ pub fn tidy_agent_name(name: &str) -> String {
     let kept: String =
         name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-')).take(MAX_AGENT_NAME_CHARS).collect();
     if kept.trim().is_empty() { "unknown".into() } else { kept.trim().to_owned() }
+}
+
+/// ユーザー名を、どのアカウントかの手がかりだけ残して伏せる（`taro@example.com` → `t•••@example.com`）。
+/// 利用者が許可する前にエージェントへ返す候補に使う。保存しているアカウントの名前を、そのまま教えないため。
+pub fn mask_username(username: &str) -> String {
+    let (name, domain) = match username.rsplit_once('@') {
+        Some((name, domain)) if !name.is_empty() => (name, Some(domain)),
+        _ => (username, None),
+    };
+    let first: String = name.chars().take(1).collect();
+    match (name.is_empty(), domain) {
+        (true, _) => String::new(),
+        (false, Some(domain)) => format!("{first}•••@{domain}"),
+        (false, None) => format!("{first}•••"),
+    }
 }
 
 /// 仲介プログラムがデスクトップアプリへ送る形。`caller` は Chrome が渡した呼び出し元。
@@ -485,6 +504,9 @@ mod tests {
         assert_eq!(tidy_agent_name("Claude\n<b>Code</b> — \u{202e}x"), "ClaudebCodeb  x");
         assert_eq!(tidy_agent_name(&"a".repeat(500)).len(), MAX_AGENT_NAME_CHARS);
         assert_eq!(tidy_agent_name(" \n "), "unknown");
+        assert_eq!(mask_username("taro@example.com"), "t•••@example.com");
+        assert_eq!(mask_username("太郎"), "太•••");
+        assert_eq!(mask_username(""), "");
     }
     use std::io::Cursor;
 

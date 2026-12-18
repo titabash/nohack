@@ -15,6 +15,10 @@ struct Fake {
     next_id: u32,
     revoked: bool,
     refreshes: u32,
+    /// 中身の書き込みに、この状態コードで失敗する。
+    upload_fails: Option<u16>,
+    /// 削除に失敗する。
+    delete_fails: bool,
 }
 
 fn fake_google() -> (Endpoints, Arc<Mutex<Fake>>) {
@@ -64,6 +68,10 @@ fn fake_google() -> (Endpoints, Arc<Mutex<Fake>>) {
                 fake.files.insert(id.clone(), (meta["name"].as_str().unwrap_or("").to_owned(), Vec::new()));
                 Reply::json(200, serde_json::json!({ "id": id }))
             }
+            ("PATCH", path) if path.starts_with("/upload/files/") && fake.upload_fails.is_some() => {
+                Reply::new(fake.upload_fails.unwrap_or(500), "{}")
+            }
+            ("DELETE", path) if path.starts_with("/drive/files/") && fake.delete_fails => Reply::new(500, "{}"),
             ("PATCH", path) if path.starts_with("/upload/files/") => match fake.files.get_mut(&id) {
                 Some(file) => {
                     file.1 = request.body.clone();
@@ -144,6 +152,44 @@ fn a_revoked_connection_is_reported_as_unavailable_not_as_empty() {
     assert!(store.put("../x", 0, "share").is_err());
 }
 
+#[test]
+fn a_failed_upload_leaves_no_empty_value_behind() {
+    let (endpoints, fake) = fake_google();
+    let app = connected(&endpoints);
+    let store = |app| GoogleShareStore::connected(app);
+
+    // 新しい名前: ファイルを作った後で中身の書き込みに失敗したら、作ったファイルを消す。
+    fake.lock().unwrap().upload_fails = Some(500);
+    assert_eq!(app.put("a", b"one"), Err(OAuthError::Api(500)));
+    assert!(fake.lock().unwrap().files.is_empty(), "the file created for the failed upload is removed");
+
+    // 片付けにも失敗して空のファイルが残っても、値があるようには見せない。
+    fake.lock().unwrap().delete_fails = true;
+    assert_eq!(app.put("nohack-recovery-abc-0", b"share"), Err(OAuthError::Api(500)));
+    assert_eq!(fake.lock().unwrap().files.len(), 1);
+    assert_eq!(app.get("nohack-recovery-abc-0").unwrap(), None);
+    let store = store(app);
+    assert_eq!(store.get("abc", 0), Ok(None));
+    assert!(collect("abc", &[&store]).is_empty());
+
+    // 既にある値の置き換えに失敗したときは、前の値をそのまま残す。
+    let app = connected(&endpoints);
+    *fake.lock().unwrap() = Fake::default();
+    app.put("b", b"old").unwrap();
+    fake.lock().unwrap().upload_fails = Some(503);
+    assert_eq!(app.put("b", b"new"), Err(OAuthError::Api(503)));
+    assert_eq!(app.get("b").unwrap().as_deref().map(Vec::as_slice), Some(b"old".as_slice()));
+
+    // 直った後は、残っていた空のファイルに書き込める。
+    let mut fake = fake.lock().unwrap();
+    fake.upload_fails = None;
+    fake.files.insert("file-9".into(), ("c".into(), Vec::new()));
+    drop(fake);
+    assert_eq!(app.get("c").unwrap(), None);
+    app.put("c", b"value").unwrap();
+    assert_eq!(app.get("c").unwrap().as_deref().map(Vec::as_slice), Some(b"value".as_slice()));
+}
+
 /// 端末と、Apple の代わりの置き場所。
 struct Memory(&'static str, Provider, Mutex<BTreeMap<(String, u8), String>>);
 
@@ -168,6 +214,25 @@ impl ShareStore for Memory {
         self.2.lock().unwrap().remove(&(vault_id.to_owned(), slot));
         Ok(())
     }
+}
+
+#[test]
+fn google_alone_holds_one_share_and_the_user_keeps_one() {
+    // iCloud キーチェーンのない端末で、Google だけを接続した場合。
+    let (endpoints, fake) = fake_google();
+    let google = GoogleShareStore::connected(connected(&endpoints));
+    assert!(!google.is_end_to_end_encrypted());
+    let device = Memory("device", Provider::Device, Mutex::default());
+    let shares = ["share-1", "share-2", "share-3"].iter().map(|s| Zeroizing::new(s.to_string())).collect();
+    let placed = place("abc123", shares, &device, &[&google]);
+    // Google から中身が読めるので、2 個は預けない。「クラウド 1 つで復旧できる」とも名乗らない。
+    assert_eq!(placed.tier, Tier::Manual);
+    assert_eq!(placed.stored_in, ["device", "Google アカウント"]);
+    assert_eq!(placed.manual.iter().map(|s| s.as_str()).collect::<Vec<_>>(), ["share-3"]);
+    assert_eq!(placed.limited, ["Google アカウント"]);
+    let files = fake.lock().unwrap().files.clone();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files.values().next().unwrap().1, b"share-2");
 }
 
 #[test]

@@ -12,6 +12,10 @@
 //! - 承認の権限は、端末の Secure Enclave 鍵（P-256）の署名にある。通信路の鍵が盗まれても、署名は偽造できない。
 //! - 端末は、Mac が言うハッシュを信じず、要求の中身から計算し直して一致したものだけを扱う。
 //! - ペアリングは、QR の 1 回限りの秘密、6 桁の確認コードの照合、Mac での利用者の確認の 3 つで成り立つ。
+//!   確認コードは「約束してから明かす」方式で作る。Mac は乱数のハッシュ（約束）を QR に入れ、端末は
+//!   自分の乱数を付けて参加し、Mac はそれを受けてから乱数を明かす。端末は約束と合うことを確かめる。
+//!   どちらも相手の乱数を見てから自分の材料を選べないので、QR を差し替えて間に入った者が、鍵を
+//!   作り直して同じ 6 桁を探すことはできない（当たる見込みは 1 回の試みにつき 100 万分の 1）。
 //!
 //! 通信は端末側からの問い合わせ（ポーリング）だけで、Mac から端末へは接続しない。
 //! アプリを閉じている間の通知（APNs）は別の層で行う。未監査。
@@ -24,7 +28,7 @@ mod wire;
 
 pub use host::{ApprovalGate, Host, LinkedDevice, PairingView};
 pub use phone::PhoneLink;
-pub use wire::{sas, Offer, PairState, Refusal, WireView, ALPN, OFFER_PREFIX};
+pub use wire::{commitment, sas, Offer, OfferError, PairState, Refusal, SasInput, WireView, ALPN, NONCE_LEN, OFFER_PREFIX};
 
 pub use iroh::EndpointAddr;
 
@@ -45,6 +49,9 @@ pub enum LinkError {
     Unreachable,
     #[error("unexpected message")]
     Protocol,
+    /// Mac が明かした乱数が、申し出（QR）にあった約束と合わない。
+    #[error("the reply does not match the pairing code")]
+    CommitmentMismatch,
     #[error("refused: {0:?}")]
     Refused(Refusal),
     #[error("no pairing in progress")]

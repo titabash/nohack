@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use approval_link::{Connectivity, LinkError, Offer, PairState, PhoneLink, Refusal};
+use approval_link::{Connectivity, LinkError, Offer, OfferError, PairState, PhoneLink, Refusal};
 use hardware_security::{HardwareError, HardwareKeyProvider, KeyHandle, KeyPurpose};
 use p256::ecdsa::Signature;
 use rand_core::{OsRng, RngCore};
@@ -77,8 +77,23 @@ fn link_error(e: LinkError) -> MobileError {
         LinkError::Unreachable => i18n::tr!("パソコンに接続できません。パソコンで NoHack が起動しているか確かめてください。", "Cannot reach your computer. Check that NoHack is running on it."),
         LinkError::Refused(Refusal::NotPaired) => i18n::tr!("この端末は パソコンに登録されていません（失効された可能性があります）。", "This device is not registered with your computer (it may have been revoked)."),
         LinkError::Refused(Refusal::BadSecret | Refusal::NoSession) => i18n::tr!("この QR は使えません。パソコンで登録をやり直してください。", "This QR code cannot be used. Start the registration again on your computer."),
+        LinkError::CommitmentMismatch => i18n::tr!(
+            "パソコンからの応答が、読み取った QR と合いません。安全のため、登録を中止しました。パソコンの画面に出ている QR を直接読み取って、やり直してください。",
+            "The reply from your computer does not match the QR code you scanned, so registration was stopped to keep you safe. Scan the QR code shown on your computer's screen directly and try again."
+        ),
         LinkError::Refused(Refusal::BadRequest) | LinkError::Protocol => i18n::tr!("パソコンからの応答を解釈できません。", "Could not understand the reply from your computer."),
         _ => i18n::tr!("通信に失敗しました。", "The connection failed."),
+    })
+}
+
+fn offer_error(e: OfferError) -> MobileError {
+    failed(match e {
+        OfferError::NotAnOffer => i18n::tr!("これは NoHack のペアリングの QR ではありません。", "This is not a NoHack pairing QR code."),
+        // 版が違う QR では、確認コードが合わないまま進めないように、ここで止めて更新を案内する。
+        OfferError::Version => i18n::tr!(
+            "この QR は、この端末のアプリとは版が合いません。パソコンとこの端末の両方で NoHack を最新版に更新してから、パソコンで登録をやり直してください。",
+            "This QR code was made by a different version of NoHack. Update NoHack to the latest version on both your computer and this device, then start the registration again on your computer."
+        ),
     })
 }
 
@@ -144,8 +159,7 @@ impl ApprovalDevice {
         }
         let addr = self.mac_addr().ok_or_else(|| failed(i18n::tr!("パソコンとペアリングしていません。", "Not paired with a computer.")))?;
         let seed = self.seed()?;
-        let offer = Offer { addr, secret: vec![0; 16] };
-        let link = self.rt.block_on(PhoneLink::from_offer(&seed, &offer, Self::connectivity())).map_err(link_error)?;
+        let link = self.rt.block_on(PhoneLink::from_saved_addr(&seed, &addr, Self::connectivity())).map_err(link_error)?;
         let link = Arc::new(link);
         *slot = Some(Arc::clone(&link));
         Ok(link)
@@ -174,7 +188,7 @@ impl ApprovalDevice {
     /// Mac の QR（またはコード）を受けて、ペアリングに参加する。
     /// 返す 6 桁を、Mac の画面のものと見比べてもらう。署名鍵は、ここで新しく作る。
     pub fn begin_pairing(&self, code: String, device_name: String) -> Result<String, MobileError> {
-        let offer = Offer::parse(&code).ok_or_else(|| failed(i18n::tr!("これは NoHack のペアリングの QR ではありません。", "This is not a NoHack pairing QR code.")))?;
+        let offer = Offer::parse_checked(&code).map_err(offer_error)?;
         let provider = platform()?;
         let key = provider.generate(KeyPurpose::Signing, PROTECTION).map_err(hw_error)?;
         let public = provider.public_key(&key).map_err(hw_error)?;
@@ -366,8 +380,16 @@ mod tests {
     fn a_wrong_code_is_rejected_without_touching_the_network() {
         let dir = std::env::temp_dir().join(format!("nohack-mobile-approval-bad-{}", std::process::id()));
         let phone = ApprovalDevice::new(dir.to_string_lossy().into_owned()).unwrap();
-        for bad in ["", "hello", "nhq1-zz", "nhr1-1-abcd"] {
+        for bad in ["", "hello", "nhq2-zz", "nhq2-00", "nhr1-1-abcd"] {
             assert!(phone.begin_pairing(bad.into(), "x".into()).is_err(), "{bad}");
+        }
+        assert!(!phone.is_paired());
+        // 古い版（や、まだ知らない新しい版）の QR は、「両方を更新する」案内で止める。確認コードは出さない。
+        let not_an_offer = phone.begin_pairing("hello".into(), "x".into()).err().map(|e| e.to_string());
+        for other in ["nhq1-a2646164647240", "NHQ1-A264", "nhq3-ABCD"] {
+            let e = phone.begin_pairing(other.into(), "x".into()).err().map(|e| e.to_string());
+            assert!(e.is_some() && e != not_an_offer, "{other}: {e:?}");
+            assert!(e.as_deref().is_some_and(|m| m.contains("update") || m.contains("Update") || m.contains("更新")), "{other}: {e:?}");
         }
         assert!(!phone.is_paired());
         let _ = std::fs::remove_dir_all(&dir);

@@ -183,6 +183,11 @@ impl ShareStore for MicrosoftShareStore {
         self.folder.is_some()
     }
 
+    fn is_end_to_end_encrypted(&self) -> bool {
+        // Microsoft から中身が読める。ここには断片を 1 個しか置かせない。
+        false
+    }
+
     fn put(&self, vault_id: &str, slot: u8, share: &str) -> Result<(), StoreError> {
         self.folder()?.put(&Self::name(vault_id, slot)?, share.as_bytes()).map_err(failed)
     }

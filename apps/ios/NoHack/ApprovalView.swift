@@ -276,7 +276,8 @@ struct ApprovalSheet: View {
                 QRScannerView(
                     onScan: { approval.pair(code: $0); scanning = false },
                     cancel: { scanning = false },
-                    accepts: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("nhq1-") },
+                    // 版の違う QR（nhq1- など）もここでは通す。共通コアが「両方のアプリを更新する」案内を返す。
+                    accepts: { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("nhq") },
                     title: "パソコンの QR を読み取る",
                     hint: "パソコンの NoHack「設定 → スマートフォンによる承認」の QR を枠に入れてください",
                     wrongHint: "これは NoHack のペアリングの QR ではありません",

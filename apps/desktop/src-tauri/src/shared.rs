@@ -2,6 +2,9 @@
 //!
 //! 端末の状態（`sync-engine` の `Node`）、P2P 通信、分散 Vault をまとめて持つ。
 //! 通信を伴う処理は、非同期ランタイムの外のスレッドで実行する。
+//!
+//! 相手の応答を待つ間は、端末の状態（`node`）も Vault（`vault`）も握らない。相手が応答しない間や、
+//! 相手の利用者が確認している間も、画面の問い合わせ（`is_unlocked` など）、一覧、施錠はすぐに終わる。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,10 +20,10 @@ use policy_engine::{Grant, ALL_RECORDS};
 use rand_core::{OsRng, RngCore};
 use serde::Serialize;
 use storage::Store;
-use sync_engine::shared::SharedVault;
+use sync_engine::shared::{pull_shared, reveal_shared, SharedVault};
 use sync_engine::{
-    decode, distribute_vault_keys, encode, run_dkg, DeviceId, Member, Network, Node, Purpose, RecordRef, Refusal,
-    Request, Response, Roster, SyncError, VaultContext,
+    decode, distribute_vault_keys_shared, encode, run_dkg_shared, DeviceId, Member, Network, Node, Purpose, RecordRef,
+    Refusal, Request, Response, Roster, SyncError, VaultContext,
 };
 use zeroize::Zeroizing;
 use vault_core::{ItemInput, ItemSummary};
@@ -99,6 +102,11 @@ fn message(e: SyncError) -> String {
             store = crate::platform::KEY_STORE
         ),
         SyncError::NotReady => tr!("まだ準備ができていません。", "Not ready yet.").into(),
+        SyncError::Busy => tr!(
+            "鍵の作成は既に進んでいます。終わるまでお待ちください。",
+            "Key creation is already in progress. Please wait for it to finish."
+        )
+        .into(),
         _ => tr!("処理に失敗しました。", "Something went wrong.").into(),
     }
 }
@@ -124,8 +132,6 @@ pub struct SharedMode {
     addrs: Mutex<BTreeMap<DeviceId, EndpointAddr>>,
     vault: Mutex<SharedVault>,
     saved_revision: AtomicU64,
-    /// この端末が構成を提案したか。鍵の作成を始めるのは提案した端末だけにする。
-    proposed_here: std::sync::atomic::AtomicBool,
 }
 
 impl SharedMode {
@@ -153,6 +159,8 @@ impl SharedMode {
             }
         };
         node.attach_store(Store::open(db_path).map_err(|_| database())?);
+        // 鍵の作成の節目では、応答を返す前に状態を書き込む（途中でアプリを終了しても続けられる）。
+        node.enable_autosave(Store::open(db_path).map_err(|_| database())?);
         let seed = *node.identity_seed();
         let revision = node.revision();
 
@@ -186,7 +194,6 @@ impl SharedMode {
             addrs: Mutex::new(addrs),
             vault: Mutex::new(SharedVault::new(store)),
             saved_revision: AtomicU64::new(revision),
-            proposed_here: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -225,8 +232,12 @@ impl SharedMode {
     }
 
     /// 鍵の作成と一覧用の鍵の配布まで済んでいるか。
+    ///
+    /// 鍵を作った端末では、全員に配り終えるまで偽のまま。途中で失敗したときに画面が準備の段階に
+    /// とどまり、もう一度「鍵を作る」を押して続きを行える。
     pub fn is_ready(&self) -> bool {
-        lock(&self.node).vault_context().is_some()
+        let node = lock(&self.node);
+        node.vault_context().is_some() && !node.has_unfinished_key_setup()
     }
 
     /// 他の端末に渡す、この端末のコード。
@@ -235,9 +246,20 @@ impl SharedMode {
     }
 
     /// この端末が承認済みの構成（鍵の作成待ち）。
+    ///
+    /// 鍵の作成を始めるのは、構成を作った端末だけ。どの端末が作ったかは端末の状態に保存されるので、
+    /// アプリを起動し直しても、作った端末から続きを始められる。
     pub fn approved_view(&self) -> Option<ProposalView> {
         let node = lock(&self.node);
-        node.approved_roster().map(|r| view(r, self.proposed_here.load(Ordering::SeqCst)))
+        node.approved_roster().map(|r| view(r, node.is_creator()))
+    }
+
+    /// 一覧用の鍵と復旧公開鍵の短い表示（鍵の作成後）。全員の端末で同じになるはずの値で、
+    /// 同じ復旧鍵を持っていることを見比べるのに使える。
+    /// まだ画面には出していない（状態の問い合わせに載せるのは `main.rs` 側の作業）。
+    #[allow(dead_code)]
+    pub fn keys_fingerprint(&self) -> Option<String> {
+        lock(&self.node).vault_keys_fingerprint()
     }
 
     /// 他の端末から届いて、確認を待っている構成。
@@ -274,7 +296,7 @@ impl SharedMode {
             members.push(Member { device: other.device, participant: i as u16 + 2, transport_key: other.transport_key.clone(), guarded: other.guarded });
         }
         let roster = Roster { vault_id: hex::encode(vault_id), key_epoch: 1, threshold: 2, members };
-        lock(&self.node).approve_roster(roster.clone()).map_err(message)?;
+        lock(&self.node).approve_roster_as_creator(roster.clone()).map_err(message)?;
         self.remember_addrs(others.iter().map(|o| (o.device, o.addr.clone())));
 
         let mut address_book: Vec<(DeviceId, Vec<u8>)> =
@@ -293,7 +315,6 @@ impl SharedMode {
             }
             Ok(())
         })?;
-        self.proposed_here.store(true, Ordering::SeqCst);
         self.persist_if_changed();
         Ok(roster.fingerprint())
     }
@@ -311,15 +332,21 @@ impl SharedMode {
     }
 
     /// 取りまとめ役として鍵を作り、一覧用の鍵と復旧鍵を配る。復旧断片を返す。
+    ///
+    /// 相手の応答を待つ間は端末の状態を握らないので、その間も画面の問い合わせや他の端末からの
+    /// 要求に応じられる。途中で失敗したら、もう一度呼ぶと続きから行う（同じ鍵のまま。アプリを
+    /// 起動し直した後でもよい）。進んでいる最中にもう一度呼ぶと、待たずに「進行中」で戻る。
     pub fn create_keys(&self) -> Result<Vec<String>, String> {
+        if self.is_ready() {
+            // 作り直すと復旧断片が変わってしまうので、済んでいるものには何もしない。
+            return Err(tr!("鍵は既に作成済みです。", "The keys have already been created.").into());
+        }
         let roster = lock(&self.node).approved_roster().cloned().ok_or_else(|| message(SyncError::NotReady))?;
         let mut network = self.network();
         let (shares, index_secret) = off_runtime(|| {
-            let mut node = lock(&self.node);
-            if node.group().is_none() {
-                run_dkg(&mut node, &roster, &mut network, 0, &mut OsRng)?;
-            }
-            distribute_vault_keys(&mut node, &mut network, &mut OsRng)
+            // 鍵生成が途中で止まっていた場合も、ここで続きを行う（済んでいれば確かめるだけ）。
+            run_dkg_shared(&self.node, &roster, &mut network, 0, &mut OsRng)?;
+            distribute_vault_keys_shared(&self.node, &mut network, &mut OsRng)
         })
         .map_err(message)?;
         self.persist_if_changed();
@@ -419,8 +446,9 @@ impl SharedMode {
                 lock(&self.node).unwrap(record, envelope, &[share], &mut OsRng)
             };
             let peers = if confirmed { &ctx.guarded_peers } else { &ctx.peers };
-            // 一覧の鍵は握ったままにしない（相手の確認を待つ間も、画面の一覧は動かす）。
-            let secret = lock(&self.vault).reveal_from(&ctx, &mut network, &unwrap, id, peers, purpose)?;
+            // 相手の応答（相手の利用者の確認を含む）を待つ間は Vault を握らない。その間も一覧や施錠は
+            // 動き、待っている間に施錠されたら、応答が届いても開かない。
+            let secret = reveal_shared(&self.vault, &ctx, &mut network, &unwrap, id, peers, purpose)?;
             Ok(Opened {
                 password: Zeroizing::new(secret.password.clone()),
                 notes: Zeroizing::new(secret.notes.clone()),
@@ -440,7 +468,8 @@ impl SharedMode {
         off_runtime(|| {
             let mut imported = 0;
             for peer in &ctx.peers {
-                imported += lock(&self.vault).pull(&ctx, &mut network, peer).unwrap_or(0);
+                // 相手の応答を待つ間は Vault を握らない。
+                imported += pull_shared(&self.vault, &ctx, &mut network, peer).unwrap_or(0);
             }
             imported
         })
@@ -480,5 +509,195 @@ impl ItemSource for SharedMode {
 
     fn totp(&self, id: &str) -> Option<String> {
         self.open(id, None, false).ok().map(|o| o.totp.to_string()).filter(|t| !t.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// テスト用の端末を 1 台起動する（本人確認なし、同じ端末の中だけの通信）。
+    fn device(root: &Path, name: &str) -> Arc<SharedMode> {
+        i18n::set(i18n::Lang::Ja);
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        Arc::new(SharedMode::start(&dir.join("shared.db"), KeyProtection::DeviceOnly, Connectivity::DirectOnly).unwrap())
+    }
+
+    /// 画面や AI の要求が使う呼び出しが、待たされずに終わること。
+    fn promptly<T>(what: &str, f: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let value = f();
+        assert!(started.elapsed() < Duration::from_secs(2), "{what} waited {:?}", started.elapsed());
+        value
+    }
+
+    fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn waiting_for_another_device_does_not_freeze_this_one() {
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
+            return;
+        }
+        let root = PathBuf::from(format!("/tmp/nh-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b) = (device(&root, "a"), device(&root, "b"));
+        let fingerprint = a.propose(&[b.pairing_code()]).unwrap();
+        // 確認コードは 80 ビット（4 文字ずつ 5 組）。
+        assert_eq!(fingerprint.split('-').map(str::len).collect::<Vec<_>>(), [4; 5]);
+        assert_eq!(b.proposal_view().unwrap().fingerprint, fingerprint);
+        b.accept_proposal().unwrap();
+        assert!(a.approved_view().unwrap().can_create && !b.approved_view().unwrap().can_create);
+
+        // 鍵の作成: 相手（b）が応答しない間も、a の端末の状態は握られていない。
+        let stalled = lock(&b.node);
+        let creating = {
+            let a = Arc::clone(&a);
+            std::thread::spawn(move || a.create_keys())
+        };
+        wait_until("key creation has started", || lock(&a.node).setup_in_progress());
+        promptly("is_ready", || assert!(!a.is_ready()));
+        promptly("pairing_code", || a.pairing_code());
+        promptly("approved_view", || assert!(a.approved_view().is_some()));
+        promptly("persist_if_changed", || a.persist_if_changed());
+        // 進んでいる最中の 2 回目は、待たずに断る（2 重に作らない）。
+        assert!(promptly("a second create_keys", || a.create_keys()).unwrap_err().contains("進んでいます"));
+        drop(stalled);
+        assert_eq!(creating.join().unwrap().unwrap().len(), 3);
+        assert!(a.is_ready() && a.is_unlocked());
+        wait_until("b has the keys", || b.is_ready());
+        assert!(a.create_keys().unwrap_err().contains("作成済み"));
+        // 2 台が同じ復旧鍵を持っている。
+        assert!(a.keys_fingerprint().is_some());
+        assert_eq!(a.keys_fingerprint(), b.keys_fingerprint());
+
+        let item = ItemInput { title: "GitHub".into(), username: "tester".into(), url: "https://github.com".into(), password: "hunter2".into(), notes: String::new(), totp: String::new() };
+        a.save_item(None, &item).unwrap();
+        let id = a.list().unwrap()[0].id.clone();
+        b.persist_if_changed();
+        assert_eq!(a.reveal(&id).unwrap().0, "hunter2");
+
+        // 開く: 相手が応答しない間（相手の利用者が確認している間も同じ）、状態の問い合わせ、一覧、
+        // 保存、施錠はすぐに終わる。
+        let stalled = lock(&b.node);
+        let opening = {
+            let (a, id) = (Arc::clone(&a), id.clone());
+            std::thread::spawn(move || a.reveal(&id))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!opening.is_finished());
+        promptly("is_unlocked", || assert!(a.is_unlocked()));
+        promptly("list", || assert_eq!(a.list().unwrap().len(), 1));
+        promptly("save_item", || a.save_item(None, &item).unwrap());
+        promptly("lock", || a.lock());
+        assert!(!a.is_unlocked());
+        // 待っている間に施錠したので、相手の応答が届いても開かない。
+        drop(stalled);
+        assert_eq!(opening.join().unwrap().unwrap_err(), "locked");
+
+        // 取り込み: 相手が応答しない間も同じ。
+        b.unlock().unwrap();
+        let stalled = lock(&a.node);
+        let syncing = {
+            let b = Arc::clone(&b);
+            std::thread::spawn(move || b.sync_once())
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!syncing.is_finished());
+        promptly("is_unlocked", || assert!(b.is_unlocked()));
+        promptly("list", || assert!(b.list().unwrap().is_empty()));
+        drop(stalled);
+        assert_eq!(syncing.join().unwrap(), 2);
+        assert_eq!(b.list().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 決めた種類の要求を、決めた相手に届けない通信路（途中で止まった状態を作る）。
+    struct Dropping {
+        inner: IrohNetwork,
+        to: DeviceId,
+        matches: fn(&Request) -> bool,
+    }
+
+    impl Network for Dropping {
+        fn call(&mut self, to: &DeviceId, request: Request) -> Result<Response, SyncError> {
+            if to == &self.to && (self.matches)(&request) {
+                return Err(SyncError::Unreachable(to.to_hex()));
+            }
+            self.inner.call(to, request)
+        }
+    }
+
+    /// アプリを終了する。
+    fn quit(mode: Arc<SharedMode>) {
+        drop(mode);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    /// 起動し直すと接続先（ポート）が変わるので、端末どうしで新しい接続先を教え直す
+    /// （実際の利用では、中継と名前解決が端末の識別子から接続先を見つける）。
+    fn introduce(devices: &[&SharedMode]) {
+        for me in devices {
+            me.remember_addrs(devices.iter().map(|d| (d.p2p.device_id(), d.p2p.addr())));
+        }
+    }
+
+    #[test]
+    fn key_creation_continues_after_the_app_restarts() {
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
+            return;
+        }
+        let root = PathBuf::from(format!("/tmp/nh-shared-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b, c) = (device(&root, "a"), device(&root, "b"), device(&root, "c"));
+        a.propose(&[b.pairing_code(), c.pairing_code()]).unwrap();
+        b.accept_proposal().unwrap();
+        c.accept_proposal().unwrap();
+        let roster = lock(&a.node).approved_roster().cloned().unwrap();
+        let c_id = c.p2p.device_id();
+
+        // 鍵生成が、c に確定の連絡が届く前に止まる。その直後に a と c のアプリを終了する
+        // （定期的な保存を待たない）。
+        let mut network = Dropping { inner: a.network(), to: c_id, matches: |r| matches!(r, Request::DkgCommit { .. }) };
+        assert!(run_dkg_shared(&a.node, &roster, &mut network, 0, &mut OsRng).is_err());
+        drop(network);
+        quit(a);
+        quit(c);
+
+        // 起動し直しても、a は「鍵を作る端末」のままで、準備の段階にとどまっている。
+        let (a, c) = (device(&root, "a"), device(&root, "c"));
+        introduce(&[&a, &b, &c]);
+        assert!(a.approved_view().expect("the approved setup is saved").can_create);
+        assert!(!c.approved_view().expect("the approved setup is saved").can_create);
+        assert!(!a.is_ready());
+
+        // 続きを行う。今度は、一覧用の鍵が c に届く前に止まり、a のアプリを終了する。
+        let mut network = Dropping { inner: a.network(), to: c_id, matches: |r| matches!(r, Request::VaultKeys { .. }) };
+        run_dkg_shared(&a.node, &roster, &mut network, 0, &mut OsRng).expect("c kept its result across the restart");
+        assert!(distribute_vault_keys_shared(&a.node, &mut network, &mut OsRng).is_err());
+        drop(network);
+        let handed_out = b.keys_fingerprint().expect("b received the keys");
+        assert!(!a.is_ready() && !c.is_ready());
+        quit(a);
+
+        // 起動し直して「鍵を作る」を押すと、同じ鍵のまま配り終え、復旧断片が得られる。
+        let a = device(&root, "a");
+        introduce(&[&a, &b, &c]);
+        assert!(a.approved_view().is_some_and(|v| v.can_create) && !a.is_ready());
+        assert_eq!(a.create_keys().unwrap().len(), 3);
+        assert!(a.is_ready() && b.is_ready() && c.is_ready());
+        for device in [&a, &b, &c] {
+            assert_eq!(device.keys_fingerprint().as_ref(), Some(&handed_out));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -108,7 +108,11 @@ fn tool() -> Value {
     let extra = json!({
         "item_id": {
             "type": "string",
-            "description": "The account to use, when a previous call listed several for this site."
+            "description": "The account to use, by id, when a previous call listed several for this site."
+        },
+        "username": {
+            "type": "string",
+            "description": "The account to use, by its exact username or email, when the user has told you which account. Prefer this to item_id: it needs no listing."
         },
         "submit": {
             "type": "boolean",
@@ -272,7 +276,7 @@ fn request(tool: &str, arguments: &Value) -> Result<Request, String> {
         Some(Value::Bool(submit)) => *submit,
         Some(_) => return Err("submit must be true or false.".into()),
     };
-    Ok(Request::AgentFill { via, item: text("item_id"), submit, purpose })
+    Ok(Request::AgentFill { via, item: text("item_id"), username: text("username"), submit, purpose })
 }
 
 /// アプリの応答を、道具の結果（JSON と、失敗かどうか）にする。
@@ -345,7 +349,7 @@ fn describe(response: &Response) -> (Value, bool) {
                     "result": "choose_account",
                     "site": origin,
                     "accounts": accounts,
-                    "next": "Call again with item_id set to the id of the account the user's task needs. If unsure, ask the user."
+                    "next": "Several accounts are saved for this site. Usernames are partly hidden until the user approves. If the user already told you which account, call again with username set to its exact username or email. Otherwise ask the user which one (show them these titles and hints), then call again with item_id."
                 }),
                 false,
             )
@@ -562,7 +566,7 @@ mod tests {
         let tools = now(&mut server, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, [TOOL, PASSKEY_TOOL, STATUS_TOOL]);
-        for key in ["browser", "cdp_endpoint", "page", "item_id", "submit"] {
+        for key in ["browser", "cdp_endpoint", "page", "item_id", "username", "submit"] {
             assert!(tools["result"]["tools"][0]["inputSchema"]["properties"][key].is_object(), "{key}");
         }
         // 状態を聞く道具だけが「読むだけ」。
@@ -635,7 +639,7 @@ mod tests {
     #[test]
     fn the_purpose_is_passed_on_tidied() {
         let asked = request(TOOL, &json!({ "purpose": "  Issue #42 に\n返信する " }));
-        assert_eq!(asked, Ok(Request::AgentFill { via: AgentBrowser::Auto, item: None, submit: true, purpose: "Issue #42 に 返信する".into() }));
+        assert_eq!(asked, Ok(Request::AgentFill { via: AgentBrowser::Auto, item: None, username: None, submit: true, purpose: "Issue #42 に 返信する".into() }));
         let tools = tool();
         assert_eq!(tools["inputSchema"]["required"][0], "purpose");
         assert_eq!(passkey_tool()["inputSchema"]["required"][0], "purpose");
@@ -653,13 +657,14 @@ mod tests {
             Ok(Request::AgentFill {
                 via: AgentBrowser::Cdp { endpoint: Some("http://127.0.0.1:9222".into()), target: Some("ABC".into()) },
                 item: None,
+                username: None,
                 submit: false,
                 purpose: why()
             })
         );
         assert_eq!(
             request(TOOL, &json!({ "browser": "extension", "item_id": "7", "purpose": "p" })),
-            Ok(Request::AgentFill { via: AgentBrowser::Extension, item: Some("7".into()), submit: true, purpose: why() })
+            Ok(Request::AgentFill { via: AgentBrowser::Extension, item: Some("7".into()), username: None, submit: true, purpose: why() })
         );
         assert_eq!(
             request(PASSKEY_TOOL, &json!({ "browser": "cdp", "cdp_endpoint": "http://127.0.0.1:9222", "purpose": "p" })),
@@ -667,7 +672,7 @@ mod tests {
         );
         // 接続先を省くと、アプリがこの端末のブラウザを探す。
         let found = AgentBrowser::Cdp { endpoint: None, target: None };
-        assert_eq!(request(TOOL, &json!({ "browser": "cdp", "purpose": "p" })), Ok(Request::AgentFill { via: found, item: None, submit: true, purpose: why() }));
+        assert_eq!(request(TOOL, &json!({ "browser": "cdp", "purpose": "p" })), Ok(Request::AgentFill { via: found, item: None, username: None, submit: true, purpose: why() }));
         // 真偽でない submit を、黙って「送信する」に読み替えない。
         assert!(request(TOOL, &json!({ "submit": "false", "purpose": "p" })).is_err());
     }
@@ -675,11 +680,11 @@ mod tests {
     #[test]
     fn the_browser_can_be_left_to_nohack() {
         let why = || "p".to_owned();
-        assert_eq!(request(TOOL, &json!({ "purpose": "p" })), Ok(Request::AgentFill { via: AgentBrowser::Auto, item: None, submit: true, purpose: why() }));
+        assert_eq!(request(TOOL, &json!({ "purpose": "p" })), Ok(Request::AgentFill { via: AgentBrowser::Auto, item: None, username: None, submit: true, purpose: why() }));
         assert_eq!(request(PASSKEY_TOOL, &json!({ "purpose": "p" })), Ok(Request::AgentPasskey { via: AgentBrowser::Auto, purpose: why() }));
         // ページだけ言われたら、デバッグ接続のブラウザを探して、そのページを使う。
         let chosen = AgentBrowser::Cdp { endpoint: None, target: Some("ABC".into()) };
-        assert_eq!(request(TOOL, &json!({ "page": "ABC", "purpose": "p" })), Ok(Request::AgentFill { via: chosen, item: None, submit: true, purpose: why() }));
+        assert_eq!(request(TOOL, &json!({ "page": "ABC", "purpose": "p" })), Ok(Request::AgentFill { via: chosen, item: None, username: None, submit: true, purpose: why() }));
         assert!(request(TOOL, &json!({ "browser": "firefox", "purpose": "p" })).is_err());
     }
 

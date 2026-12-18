@@ -5,13 +5,7 @@ struct ListView: View {
     @EnvironmentObject var approval: ApprovalModel
     @EnvironmentObject var shared: SharedModel
     @State private var query = ""
-    @State private var editing: EditTarget?
     @FocusState private var searching: Bool
-
-    struct EditTarget: Identifiable {
-        let id = UUID()
-        let item: Item?
-    }
 
     private var filtered: [Item] {
         let q = query.lowercased()
@@ -33,7 +27,7 @@ struct ListView: View {
                             Text("まだ項目がありません").font(.title3.bold()).foregroundStyle(Brand.text).padding(.top, 12)
                             Text("ログイン情報を追加すると、ここに並びます。").font(.subheadline).foregroundStyle(Brand.muted)
                                 .multilineTextAlignment(.center).padding(.top, 8)
-                            Button { editing = EditTarget(item: nil) } label: { Label("最初の項目を追加", systemImage: "plus") }
+                            Button { model.startDraft(nil) } label: { Label("最初の項目を追加", systemImage: "plus") }
                                 .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 260).padding(.top, 24)
                         }
                         .padding(.horizontal, 32)
@@ -54,7 +48,7 @@ struct ListView: View {
                         .listSectionSeparator(.hidden)
                         Section {
                             ForEach(filtered, id: \.id) { item in
-                                Row(item: item) { editing = EditTarget(item: item) }
+                                Row(item: item) { model.startDraft(item) }
                                     .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
                                     .listRowBackground(Color.clear).listRowSeparator(.hidden)
                             }
@@ -87,12 +81,14 @@ struct ListView: View {
             .vaultBackground()
             .navigationTitle("NoHack")
             .toolbar(.hidden, for: .navigationBar)
-            .sheet(item: $editing) { target in EditView(item: target.item) }
+            // 書きかけは AppModel が持つ（裏に回って施錠されても残り、解錠するとここへ戻る）。
+            // 閉じるのは、編集画面が `endDraft()` を呼んだときだけ。
+            .sheet(item: Binding(get: { model.draft }, set: { _ in })) { draft in EditView(draft: draft) }
             .refreshable { await model.reload() }
             #if DEBUG
             .task {
-                if Preview.name == "edit" { editing = EditTarget(item: Preview.items[0]) }
-                if Preview.name == "edit-new" || Preview.name == "scanner" { editing = EditTarget(item: nil) }
+                if Preview.name == "edit" { model.startDraft(Preview.items[0]) }
+                if Preview.name == "edit-new" || Preview.name == "scanner" { model.startDraft(nil) }
             }
             #endif
         }
@@ -109,7 +105,7 @@ struct ListView: View {
             Button { model.lockNow(manual: true) } label: { Image(systemName: "lock") }
                 .buttonStyle(IconButtonStyle()).accessibilityLabel("今すぐロック")
             ApprovalButton()
-            Button { editing = EditTarget(item: nil) } label: { Image(systemName: "plus") }
+            Button { model.startDraft(nil) } label: { Image(systemName: "plus") }
                 .buttonStyle(IconButtonStyle(filled: true)).accessibilityLabel("項目を追加")
         }
     }
@@ -203,15 +199,9 @@ struct Row: View {
 
 struct EditView: View {
     @EnvironmentObject var model: AppModel
-    @Environment(\.dismiss) private var dismiss
-    let item: Item?
+    @ObservedObject var draft: Draft
 
-    @State private var title = ""
-    @State private var username = ""
-    @State private var url = ""
-    @State private var password = ""
-    @State private var notes = ""
-    @State private var totp = ""
+    private var item: Item? { draft.item }
     @State private var scanning = false
     @State private var typingSecret = false
     @State private var passkeys: [PasskeyInfo] = []
@@ -222,30 +212,37 @@ struct EditView: View {
 
     /// 読み取った（貼り付けた）秘密鍵を取り込み、空欄なら題名とユーザー名も補う。
     private func adopt(_ text: String) {
-        totp = text
+        draft.totp = text
         let label = OtpAuthLabel(text)
-        if title.isEmpty { title = label.issuer }
-        if username.isEmpty { username = label.account }
+        if draft.title.isEmpty { draft.title = label.issuer }
+        if draft.username.isEmpty { draft.username = label.account }
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Group {
+                if draft.loadFailed {
+                    Section {
+                        Text("この項目のパスワードを読み込めませんでした。読み込めると、保存できます。").font(.footnote).foregroundStyle(Brand.danger)
+                        Button("もう一度読み込む") { Task { passkeys = await model.loadDraft() } }
+                            .foregroundStyle(Brand.brandText).disabled(model.busy)
+                    }
+                }
                 Section {
-                    field("題名") { TextField("例: GitHub", text: $title) }
+                    field("題名") { TextField("例: GitHub", text: $draft.title) }
                     field("ユーザー名") {
-                        TextField("メールアドレスなど", text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField("メールアドレスなど", text: $draft.username).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                     field("URL") {
-                        TextField("https://", text: $url).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField("https://", text: $draft.url).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                 }
                 Section {
                     HStack(spacing: 4) {
                         Group {
-                            if showPassword { TextField("パスワード", text: $password).font(.system(.body, design: .monospaced)) }
-                            else { SecureField("パスワード", text: $password) }
+                            if showPassword { TextField("パスワード", text: $draft.password).font(.system(.body, design: .monospaced)) }
+                            else { SecureField("パスワード", text: $draft.password) }
                         }
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         Button { showPassword.toggle() } label: {
@@ -254,10 +251,10 @@ struct EditView: View {
                         .buttonStyle(.borderless).foregroundStyle(Brand.muted).accessibilityLabel(showPassword ? "隠す" : "表示")
                         .padding(.vertical, -10).padding(.trailing, -8)
                     }
-                    Button { password = model.generate(); showPassword = true } label: { Label("パスワードを生成", systemImage: "wand.and.stars") }
+                    Button { draft.password = model.generate(); showPassword = true } label: { Label("パスワードを生成", systemImage: "wand.and.stars") }
                         .foregroundStyle(Brand.brandText)
                 } header: { FormHeader(text: "パスワード") }
-                TotpSection(totp: $totp, scanning: $scanning, typing: $typingSecret, adopt: adopt)
+                TotpSection(totp: $draft.totp, scanning: $scanning, typing: $typingSecret, adopt: adopt)
                 if let item, !passkeys.isEmpty {
                     Section {
                         ForEach(passkeys, id: \.credentialId) { info in
@@ -288,7 +285,7 @@ struct EditView: View {
                         }
                     } message: { Text("削除すると、このパスキーでのログインはできなくなります。") }
                 }
-                Section { TextEditor(text: $notes).frame(minHeight: 80).scrollContentBackground(.hidden) } header: { FormHeader(text: "メモ") }
+                Section { TextEditor(text: $draft.notes).frame(minHeight: 80).scrollContentBackground(.hidden) } header: { FormHeader(text: "メモ") }
                 if item != nil {
                     Section {
                         Button("この項目を削除", role: .destructive) { confirmDelete = true }.frame(maxWidth: .infinity)
@@ -303,17 +300,18 @@ struct EditView: View {
             .navigationTitle(item == nil ? "項目を追加" : "項目を編集")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() }.foregroundStyle(Brand.muted) }
+                ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { model.endDraft() }.foregroundStyle(Brand.muted) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         Task {
-                            let form = ItemForm(title: title, username: username, url: url, password: password, notes: notes, totp: totp)
-                            if await model.save(id: item?.id, form: form) { dismiss() }
+                            let form = ItemForm(title: draft.title, username: draft.username, url: draft.url, password: draft.password, notes: draft.notes, totp: draft.totp)
+                            if await model.save(id: item?.id, form: form) { model.endDraft() }
                         }
                     }
                     .fontWeight(.semibold)
-                    .foregroundStyle(title.isEmpty ? Brand.faint : Brand.brandText)
-                    .disabled(model.busy || title.isEmpty)
+                    .foregroundStyle(draft.title.isEmpty || !draft.loaded ? Brand.faint : Brand.brandText)
+                    // 既存の項目は、秘密を読み込めるまで保存させない（空のパスワード・メモ・2FA で上書きしないため）。
+                    .disabled(model.busy || draft.title.isEmpty || !draft.loaded)
                 }
             }
             .fullScreenCover(isPresented: $scanning) {
@@ -322,24 +320,20 @@ struct EditView: View {
             .confirmationDialog("この項目を削除しますか？", isPresented: $confirmDelete, titleVisibility: .visible) {
                 Button("削除", role: .destructive) {
                     guard let item else { return }
-                    Task { if await model.delete(item.id) { dismiss() } }
+                    Task { if await model.delete(item.id) { model.endDraft() } }
                 }
             }
             .task {
                 #if DEBUG
                 if Preview.name == "scanner" { scanning = true; return }
                 if Preview.active, let item {
-                    title = item.title; username = item.username; url = item.url
-                    password = "sample-password"; totp = Preview.totpSecret
+                    draft.password = "sample-password"; draft.totp = Preview.totpSecret; draft.loaded = true
                     passkeys = [PasskeyInfo(itemId: item.id, credentialId: Data([1]), rpId: "github.com", userName: "octo-dev", userHandle: Data())]
                     return
                 }
                 #endif
-                guard let item else { return }
-                title = item.title; username = item.username; url = item.url
-                // 既存の項目は、編集画面を開いたときにだけ秘密を読み込む。
-                passkeys = item.hasPasskey ? await model.passkeys(of: item.id) : []
-                if let secret = await model.secret(item.id) { password = secret.password; notes = secret.notes; totp = secret.totp }
+                // 既存の項目は、編集画面を開いたときにだけ秘密を読み込む（書きかけに戻ったときは、読み直さない）。
+                passkeys = await model.loadDraft()
             }
         }
         .interactiveDismissDisabled()

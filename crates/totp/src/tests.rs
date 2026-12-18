@@ -81,3 +81,20 @@ fn a_uri_with_a_label_and_issuer_is_parsed() {
     let totp = Totp::parse("otpauth://totp/Example:alice%40example.com?secret=GEZDGNBVGY3TQOJQ&issuer=Example&period=60").unwrap();
     assert_eq!(totp.at(0).period, 60);
 }
+
+#[test]
+fn malformed_percent_escapes_are_rejected_without_panicking() {
+    // `%` の後ろが文字の途中で切れる（以前は範囲外の切り出しで異常終了した）
+    assert_eq!(Totp::parse("otpauth://totp/x?secret=%aé").err(), Some(TotpError::BadSecret));
+    assert_eq!(Totp::parse("otpauth://totp/x?secret=%é").err(), Some(TotpError::BadSecret));
+    assert_eq!(Totp::parse("otpauth://totp/x?secret=GEZDGNBV%").err(), Some(TotpError::BadSecret));
+    assert_eq!(Totp::parse("otpauth://totp/x?secret=GEZDGNBV%4").err(), Some(TotpError::BadSecret));
+    assert_eq!(Totp::parse("otpauth://totp/x?secret=%z1GEZDGNBV").err(), Some(TotpError::BadSecret));
+    // 符号つきの数は 16 進の 2 桁ではない
+    assert_eq!(Totp::parse("otpauth://totp/x?secret=GEZDGNBV%+1").err(), Some(TotpError::BadSecret));
+    // 正しい書き方は、末尾にあっても今までどおり読める（%3D は `=`、%47 は `G`）
+    let plain = Totp::parse("GEZDGNBVGY3TQOJQ").unwrap();
+    for uri in ["otpauth://totp/x?secret=GEZDGNBVGY3TQOJQ%3D", "otpauth://totp/x?secret=%47EZDGNBVGY3TQOJQ"] {
+        assert_eq!(Totp::parse(uri).unwrap().at(1000).code, plain.at(1000).code);
+    }
+}

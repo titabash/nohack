@@ -120,6 +120,59 @@ fn sign_in_fails_when_the_user_declines_or_never_returns() {
     browser.join().unwrap();
 }
 
+/// 受け口につないで、`pace` ごとに 1 バイトずつ、切られるまで（長くても `limit` まで）送り続ける。
+fn drip(redirect: &str, pace: Duration, limit: Duration) -> std::thread::JoinHandle<()> {
+    let port: u16 = redirect.rsplit(':').next().unwrap().parse().unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        while started.elapsed() < limit && stream.write_all(b"G").is_ok() {
+            std::thread::sleep(pace);
+        }
+    })
+}
+
+#[test]
+fn a_stalling_or_oversized_connection_does_not_block_the_real_redirect() {
+    let (authority, seen) = provider(None);
+    let sign_in = SignIn::start(&client(None), &authority).unwrap();
+    let param = params(&sign_in.url);
+    seen.lock().unwrap().challenge = Some(param("code_challenge"));
+    let (redirect, state) = (param("redirect_uri"), param("state"));
+
+    // この端末の別のプログラムが、先に受け口へつなぐ: 1 つは改行を送らずに少しずつ送り続け、
+    // もう 1 つは改行のない大きな要求を送る。
+    let slow = drip(&redirect, Duration::from_millis(50), Duration::from_secs(30));
+    let port: u16 = redirect.rsplit(':').next().unwrap().parse().unwrap();
+    let mut big = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let flood = std::thread::spawn(move || {
+        let _ = big.write_all(&vec![b'a'; 256 * 1024]);
+        big
+    });
+    let browser = std::thread::spawn(move || browser_returns(&redirect, &format!("code=good-code&state={state}")));
+
+    let started = Instant::now();
+    let refresh = sign_in.finish(Duration::from_secs(25)).unwrap();
+    assert_eq!(refresh.as_str(), "refresh-1");
+    // 居座る接続は決めた時間で切る。相手が送るのをやめるまで付き合わない。
+    assert!(started.elapsed() < REQUEST_TIME + Duration::from_secs(5), "took {:?}", started.elapsed());
+    browser.join().unwrap();
+    drop(flood.join().unwrap());
+    slow.join().unwrap();
+}
+
+#[test]
+fn the_deadline_holds_while_a_connection_keeps_trickling() {
+    let (authority, _) = provider(None);
+    let sign_in = SignIn::start(&client(None), &authority).unwrap();
+    let redirect = params(&sign_in.url)("redirect_uri");
+    let slow = drip(&redirect, Duration::from_millis(50), Duration::from_secs(4));
+    let started = Instant::now();
+    assert_eq!(sign_in.finish(Duration::from_millis(500)).err(), Some(OAuthError::SignIn));
+    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+    slow.join().unwrap();
+}
+
 #[test]
 fn access_tokens_are_reused_until_they_expire() {
     let (authority, seen) = provider(Some("secret-1"));

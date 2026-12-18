@@ -64,6 +64,8 @@ struct NoHackApp: App {
                 }
                 #endif
                 .onChange(of: scenePhase) { _, phase in
+                    // 前面にいない間（アプリの切り替え・コントロールセンター・通知センターなど）は、画面を覆う。
+                    if phase == .active { PrivacyCover.hide() } else { PrivacyCover.show() }
                     // バックグラウンドに回ったら、すぐ施錠する。戻ってきたら解錠を求める。
                     switch phase {
                     case .background: model.lockNow(); approval.stop(); shared.stop()
@@ -72,5 +74,45 @@ struct NoHackApp: App {
                     }
                 }
         }
+    }
+}
+
+/// アプリが前面にいない間、画面をまるごと覆う。
+///
+/// アプリの切り替えの一覧に写る画面や、コントロールセンターを引き出したときの後ろに、項目の一覧や
+/// 表示中のパスワードを出さないため。開いているシート（編集・承認）も隠れるように、いちばん手前の
+/// ウィンドウとして出す。操作は受けず、前面に戻ったらすぐ外す。
+@MainActor
+enum PrivacyCover {
+    private static var window: UIWindow?
+
+    static func show() {
+        guard window == nil,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        let cover = UIWindow(windowScene: scene)
+        cover.windowLevel = .alert + 1
+        cover.overrideUserInterfaceStyle = .dark
+        cover.isUserInteractionEnabled = false
+        let host = UIHostingController(rootView: PrivacyCoverView())
+        host.view.backgroundColor = UIColor(red: 0.027, green: 0.035, blue: 0.039, alpha: 1)
+        cover.rootViewController = host
+        cover.isHidden = false
+        window = cover
+    }
+
+    static func hide() {
+        window?.isHidden = true
+        window = nil
+    }
+}
+
+/// 覆いの中身。アプリの地と印だけ。
+private struct PrivacyCoverView: View {
+    var body: some View {
+        VaultRing(size: 96)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background { VaultBackground() }
+            .preferredColorScheme(.dark)
+            .accessibilityHidden(true)
     }
 }

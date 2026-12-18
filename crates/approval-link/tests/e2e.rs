@@ -118,20 +118,100 @@ async fn deny_from_the_phone_stops_the_request_immediately() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_wrong_secret_is_refused_and_five_failures_end_the_session() {
+async fn a_wrong_secret_is_refused_and_five_failures_lock_out_only_that_sender() {
     let (h, _) = host().await;
     let offer = Offer::parse(&h.start_pairing()).unwrap();
-    let bad = Offer { addr: offer.addr.clone(), secret: vec![0u8; 16] };
-    let phone = Phone::new(&offer).await;
+    let bad = Offer { secret: vec![0u8; 16], ..offer.clone() };
+    let stranger = Phone::new(&offer).await;
     for _ in 0..5 {
-        let r = phone.link.pair(&bad, "x", &phone.p256()).await;
+        let r = stranger.link.pair(&bad, "x", &stranger.p256()).await;
         assert!(matches!(r, Err(LinkError::Refused(Refusal::BadSecret))), "{r:?}");
     }
-    // 5 回で終了。正しい秘密でも、もう参加できない。
-    let r = phone.link.pair(&offer, "x", &phone.p256()).await;
+    // 5 回間違えた接続元は、正しい秘密でも、もう参加できない。
+    let r = stranger.link.pair(&offer, "x", &stranger.p256()).await;
     assert!(matches!(r, Err(LinkError::Refused(Refusal::NoSession))), "{r:?}");
-    assert!(h.pairing_view().is_none());
     assert!(h.devices().is_empty());
+    // ほかの接続元の間違いで、利用者のペアリングは止まらない（Mac の識別子を知っているだけの他人は邪魔できない）。
+    assert_eq!(h.pairing_view(), Some(PairingView { phone_name: None, sas: None }));
+    let mine = Phone::new(&offer).await;
+    mine.link.pair(&offer, "mine", &mine.p256()).await.unwrap();
+    assert_eq!(h.pairing_view().unwrap().sas.as_deref(), Some(mine.link.sas(&offer, &mine.p256()).as_str()));
+    h.confirm_pairing().unwrap();
+    assert_eq!(h.devices().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_does_not_match_the_commitment_in_the_offer_is_rejected() {
+    // QR を出した相手（約束）と、応答した相手（明かした乱数）が食い違う場合。
+    // ここでは、QR の約束だけを差し替えて、本物の Mac に応答させる。
+    let (h, _) = host().await;
+    let offer = Offer::parse(&h.start_pairing()).unwrap();
+    let swapped = Offer { commit: commitment(&[7u8; 32]).to_vec(), ..offer.clone() };
+    let phone = Phone::new(&offer).await;
+    let r = phone.link.pair(&swapped, "x", &phone.p256()).await;
+    assert!(matches!(r, Err(LinkError::CommitmentMismatch)), "{r:?}");
+    // 端末は確認コードを出さない。
+    assert_eq!(phone.link.sas(&swapped, &phone.p256()), "");
+    assert_eq!(phone.link.sas(&offer, &phone.p256()), "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_can_be_chosen_again_after_the_host_reveals_its_nonce() {
+    // 総当たりの攻撃は、Mac の乱数を知った後で、鍵や乱数を作り直して同じ 6 桁を探すものだった。
+    let (h, _) = host().await;
+    let code = h.start_pairing();
+    let offer = Offer::parse(&code).unwrap();
+    // 申し出にあるのは約束だけで、乱数そのものは入っていない。秘密を知らない相手には明かさない。
+    assert_eq!(offer.commit.len(), 32);
+    let outsider = Phone::new(&offer).await;
+    let r = outsider.link.pair(&Offer { secret: vec![1u8; 16], ..offer.clone() }, "x", &outsider.p256()).await;
+    assert!(matches!(r, Err(LinkError::Refused(Refusal::BadSecret))), "{r:?}");
+    assert_eq!(h.pairing_view().unwrap().sas, None, "no code before a phone has fixed its key and nonce");
+
+    let phone = Phone::new(&offer).await;
+    phone.link.pair(&offer, "phone", &phone.p256()).await.unwrap();
+    let shown = h.pairing_view().unwrap().sas.unwrap();
+    assert_eq!(shown, phone.link.sas(&offer, &phone.p256()));
+
+    // Mac の乱数を知った後の送り直しは、乱数だけを変えても、鍵を変えても、受け付けない。
+    let r = phone.link.pair(&offer, "phone", &phone.p256()).await; // `pair` は毎回新しい乱数を作る
+    assert!(matches!(r, Err(LinkError::Refused(Refusal::NoSession))), "{r:?}");
+    let other_key = SigningKey::random(&mut OsRng).verifying_key().to_encoded_point(false).as_bytes().to_vec();
+    let r = phone.link.pair(&offer, "phone", &other_key).await;
+    assert!(matches!(r, Err(LinkError::Refused(Refusal::NoSession))), "{r:?}");
+    // Mac の画面のコードは、最初に決まったまま。
+    assert_eq!(h.pairing_view().unwrap().sas.unwrap(), shown);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_code_depends_on_both_nonces() {
+    // 同じ Mac・同じ端末（接続鍵も署名鍵も同じ）・同じ秘密でも、乱数が変わればコードが変わる。
+    // 端末の乱数は Mac が約束した後に、Mac の乱数は端末が送った後に決まるので、どちらも相手に合わせて選べない。
+    let (h, _) = host().await;
+    let offer = Offer::parse(&h.start_pairing()).unwrap();
+    let mac_id = h.id();
+    let (phone_id, p256, secret) = ([5u8; 32], vec![4u8; 65], offer.secret.clone());
+    let code = |nonce_mac: &[u8; 32], nonce_phone: &[u8; 32]| {
+        sas(&SasInput { mac_id: &mac_id, phone_id: &phone_id, p256: &p256, secret: &secret, commit: &commitment(nonce_mac), nonce_mac, nonce_phone })
+    };
+    let mut same = (0, 0);
+    for i in 1..=100u8 {
+        same.0 += usize::from(code(&[0; 32], &[0; 32]) == code(&[i; 32], &[0; 32]));
+        same.1 += usize::from(code(&[0; 32], &[0; 32]) == code(&[0; 32], &[i; 32]));
+    }
+    assert!(same.0 <= 1 && same.1 <= 1, "{same:?}");
+
+    // 実際のやり取りでも、ペアリングをやり直すたびにコードは変わる（秘密と両方の乱数が新しくなる）。
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..4 {
+        let offer = Offer::parse(&h.start_pairing()).unwrap();
+        let phone = Phone::new(&offer).await;
+        phone.link.pair(&offer, "p", &phone.p256()).await.unwrap();
+        let shown = h.pairing_view().unwrap().sas.unwrap();
+        assert_eq!(shown, phone.link.sas(&offer, &phone.p256()));
+        seen.insert(shown);
+    }
+    assert!(seen.len() >= 3, "{seen:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -145,8 +225,9 @@ async fn only_the_first_phone_can_join_and_nobody_is_enrolled_without_confirmati
     // 利用者が確認する前は、誰も名簿に入らず、要求も見られない。
     assert!(h.devices().is_empty());
     assert!(matches!(first.link.list().await, Err(LinkError::Refused(Refusal::NotPaired))));
-    // 確認コードは端末ごとに違う（攻撃者の画面のコードは、Mac のものと一致しない）。
-    assert_ne!(attacker.link.sas(&offer, &attacker.p256()), h.pairing_view().unwrap().sas.unwrap());
+    // 参加できなかった端末には、Mac の乱数が明かされない。確認コードも出ない。
+    assert_eq!(attacker.link.sas(&offer, &attacker.p256()), "");
+    assert_eq!(h.pairing_view().unwrap().sas.unwrap(), first.link.sas(&offer, &first.p256()));
     // 拒否すると、端末にも伝わる。
     h.reject_pairing();
     assert_eq!(first.link.pair_status().await.unwrap(), PairState::Rejected);
@@ -210,11 +291,53 @@ async fn tampered_requests_are_dropped_by_the_phone() {
 
 #[test]
 fn offers_round_trip_and_reject_garbage() {
-    let o = Offer { addr: vec![1, 2, 3], secret: vec![7u8; 16] };
-    let parsed = Offer::parse(&o.to_code()).unwrap();
-    assert_eq!((parsed.addr, parsed.secret), (vec![1, 2, 3], vec![7u8; 16]));
-    for bad in ["", "nhq1-", "nhq1-zz", "nhq2-00", "hello"] {
-        assert!(Offer::parse(bad).is_none(), "{bad}");
+    let o = Offer { addr: vec![1, 2, 3], secret: vec![7u8; 16], commit: vec![9u8; 32] };
+    let code = o.to_code();
+    assert!(code.starts_with("nhq2-"));
+    for text in [code.clone(), code.to_lowercase(), code.to_uppercase(), format!("  {code}\n")] {
+        let parsed = Offer::parse(&text).unwrap();
+        assert_eq!((parsed.addr, parsed.secret, parsed.commit), (vec![1, 2, 3], vec![7u8; 16], vec![9u8; 32]), "{text}");
     }
-    assert!(Offer::parse(&Offer { addr: vec![], secret: vec![1; 15] }.to_code()).is_none(), "short secret");
+    for bad in ["", "nhq2-", "nhq2-zz", "nhq2-00", "nhq2-AAAA", "hello", "nhr1-1-abcd", "nhqx-AAAA", "日本語のテキスト"] {
+        assert_eq!(Offer::parse_checked(bad).err(), Some(OfferError::NotAnOffer), "{bad}");
+    }
+    // 接続先がない（秘密と約束だけ）ものは受けない。
+    let short = Offer { addr: vec![], secret: vec![1; 16], commit: vec![2; 32] }.to_code();
+    assert_eq!(Offer::parse_checked(&short).err(), Some(OfferError::NotAnOffer));
+}
+
+#[test]
+fn an_offer_from_another_version_is_rejected_with_its_own_error() {
+    // 前の版のコード（nhq1- と 16 進の CBOR）。確認コードの作り方が違うので、読めたことにしない。
+    #[derive(serde::Serialize)]
+    struct OldOffer {
+        addr: Vec<u8>,
+        secret: Vec<u8>,
+    }
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&OldOffer { addr: vec![1, 2, 3], secret: vec![7u8; 16] }, &mut cbor).unwrap();
+    let old = format!("nhq1-{}", hex::encode(cbor));
+    assert_eq!(Offer::parse_checked(&old).err(), Some(OfferError::Version));
+    assert!(Offer::parse(&old).is_none());
+    // まだ知らない、先の版も同じ扱い。
+    assert_eq!(Offer::parse_checked("nhq3-AAAA").err(), Some(OfferError::Version));
+}
+
+/// 申し出は約束の 32 バイトだけ増えるが、Base32（QR の英数字モード）にしたので、QR は前より小さい。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_offer_stays_small_enough_to_scan() {
+    #[derive(serde::Serialize)]
+    struct OldOffer {
+        addr: Vec<u8>,
+        secret: Vec<u8>,
+    }
+    let (h, _) = host().await;
+    let code = h.start_pairing();
+    let offer = Offer::parse(&code).unwrap();
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&OldOffer { addr: offer.addr.clone(), secret: offer.secret.clone() }, &mut cbor).unwrap();
+    let old = format!("nhq1-{}", hex::encode(cbor));
+    let width = |text: &str| qrcode::QrCode::new(text.as_bytes()).unwrap().width();
+    eprintln!("offer: addr {} bytes; before {} chars (QR {} modules); after {} chars (QR {} modules)", offer.addr.len(), old.len(), width(&old), code.len(), width(&code));
+    assert!(width(&code) <= width(&old), "the QR must not grow");
 }

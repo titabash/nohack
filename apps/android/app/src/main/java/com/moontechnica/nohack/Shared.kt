@@ -212,7 +212,8 @@ fun SharedProposal(shared: SharedModel) {
                 Text(stringResource(R.string.proposal_title), color = p.text, fontSize = 19.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold)
             }
             Text(stringResource(R.string.proposal_text), color = p.muted, style = Type.sub)
-            CodeBox(stage.fingerprint, 24.dp)
+            // 4 文字ずつ 5 組（24 文字）。狭い画面でも 1 行に収まる大きさにする。
+            CodeBox(stage.fingerprint, 15.dp)
             Text(pluralStringResource(R.plurals.proposal_devices, stage.devices.toInt(), stage.devices.toInt()), color = p.muted, style = Type.foot)
             DecisionButtons(stringResource(R.string.approve), enabled = !shared.busy, biometric = false, onDeny = { shared.reject() }) { shared.accept() }
         }

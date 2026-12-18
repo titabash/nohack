@@ -113,20 +113,32 @@ pub fn write_to_dir(dir: &Path, vault_id: &str, bytes: &[u8]) -> std::io::Result
     Ok(path)
 }
 
-/// フォルダの中で最も新しいバックアップを探す。
-pub fn newest_in_dir(dir: &Path) -> Option<(PathBuf, String)> {
-    let mut best: Option<(u64, PathBuf, String)> = None;
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+/// フォルダの中のバックアップを、新しい順に全て返す（ファイルの場所と Vault の識別子）。
+///
+/// 並び順は、ファイルに書かれた作成時刻による。この時刻は認証コードを確かめる前の値なので、
+/// 置き場所に書き込める人が、偽のファイルを「いちばん新しい」ものに見せかけられる。復元では
+/// 先頭だけを信用せず、順に試して、手元の復旧断片で認証が通った最初のものを使うこと。
+/// 読めないファイルと、バックアップでないファイルは含めない。
+pub fn candidates_in_dir(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut found: Vec<(u64, PathBuf, String)> = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
             continue;
         }
         let Some((vault_id, created_at)) = std::fs::read(&path).ok().and_then(|bytes| peek(&bytes)) else { continue };
-        if best.as_ref().is_none_or(|(newest, ..)| created_at > *newest) {
-            best = Some((created_at, path, vault_id));
-        }
+        found.push((created_at, path, vault_id));
     }
-    best.map(|(_, path, vault_id)| (path, vault_id))
+    // 新しい順。時刻が同じものは、毎回同じ順になるように場所の名前で並べる。
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, path, vault_id)| (path, vault_id)).collect()
+}
+
+/// フォルダの中で最も新しいバックアップを探す。
+///
+/// 「あるかどうか」を知るのに使う。復元では [`candidates_in_dir`] を順に試すこと。
+pub fn newest_in_dir(dir: &Path) -> Option<(PathBuf, String)> {
+    candidates_in_dir(dir).into_iter().next()
 }
 
 #[cfg(test)]
@@ -176,6 +188,28 @@ mod tests {
         assert_eq!(vault_id, "abc");
         assert_eq!(peek(&std::fs::read(path).unwrap()), Some(("abc".into(), 20)));
         assert!(write_to_dir(&dir, "../escape", b"x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_backup_is_offered_newest_first() {
+        let dir = std::env::temp_dir().join(format!("nohack-backup-candidates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(candidates_in_dir(&dir).is_empty());
+        let key = [7u8; 32];
+        write_to_dir(&dir, "abc", &encode(&body("abc", 20), &key)).unwrap();
+        write_to_dir(&dir, "other", &encode(&body("other", 15), &key)).unwrap();
+        std::fs::write(dir.join("broken.nhbackup"), b"garbage").unwrap();
+        // 置き場所に書き込める人が、認証を通らない偽のファイルを「いちばん新しい」ものとして置く。
+        write_to_dir(&dir, "planted", &encode(&body("planted", u64::MAX), &[0u8; 32])).unwrap();
+
+        let found = candidates_in_dir(&dir);
+        let ids: Vec<&str> = found.iter().map(|(_, vault_id)| vault_id.as_str()).collect();
+        assert_eq!(ids, ["planted", "abc", "other"]);
+        assert_eq!(newest_in_dir(&dir), Some(found[0].clone()));
+        // 順に試せば、偽のファイルの次に本物が見つかる。
+        let genuine = found.iter().find(|(path, _)| verify(&std::fs::read(path).unwrap(), &key).is_some());
+        assert_eq!(genuine.map(|(_, vault_id)| vault_id.as_str()), Some("abc"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

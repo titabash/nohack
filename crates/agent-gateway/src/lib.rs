@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use browser_protocol::{
-    tidy_agent_name, tidy_purpose, web_origin, AgentBrowser, Envelope, ErrorCode, MatchedItem, Request, Response, AGENT_CALLER_PREFIX,
+    mask_username, tidy_agent_name, tidy_purpose, web_origin, AgentBrowser, Envelope, ErrorCode, MatchedItem, Request, Response, AGENT_CALLER_PREFIX,
 };
 use serde::Serialize;
 
@@ -337,6 +337,13 @@ fn gone(host: &dyn Host) -> ErrorCode {
     if host.state() == VaultState::Locked { ErrorCode::Locked } else { ErrorCode::NotFound }
 }
 
+/// エージェントが指定した項目。ID（前の応答の候補から）か、ユーザー名（利用者から聞いたもの）。
+#[derive(Clone, Copy)]
+struct Wanted<'a> {
+    id: Option<&'a str>,
+    username: Option<&'a str>,
+}
+
 /// 入力の結果の名前を、応答に直す。
 fn outcome(name: &str) -> Result<String, ErrorCode> {
     match name {
@@ -447,8 +454,11 @@ impl Gateway {
                 self.channel.deliver(*job, JobResult { origin: origin.clone(), tab: *tab, outcome: outcome.clone() });
                 Response::AgentIdle
             }
-            Request::AgentFill { via, item, submit, purpose } => match agent {
-                Some(agent) => self.fill(host.as_ref(), agent, &tidy_purpose(purpose), via, item.as_deref(), *submit),
+            Request::AgentFill { via, item, username, submit, purpose } => match agent {
+                Some(agent) => {
+                    let wanted = Wanted { id: item.as_deref(), username: username.as_deref() };
+                    self.fill(host.as_ref(), agent, &tidy_purpose(purpose), via, wanted, *submit)
+                }
                 None => Response::error(ErrorCode::NotAllowed),
             },
             Request::AgentPasskey { via, purpose } => match agent {
@@ -465,7 +475,7 @@ impl Gateway {
         })
     }
 
-    fn fill(&self, host: &dyn Host, agent: &str, purpose: &str, via: &AgentBrowser, wanted: Option<&str>, submit: bool) -> Response {
+    fn fill(&self, host: &dyn Host, agent: &str, purpose: &str, via: &AgentBrowser, wanted: Wanted<'_>, submit: bool) -> Response {
         let mut record =
             Record { agent: agent.to_owned(), purpose: purpose.to_owned(), via: via_name(via), origin: None, title: None, username: None, step: None, outcome: String::new() };
         let response = match self.fill_inner(host, agent, purpose, via, wanted, submit, &mut record) {
@@ -526,7 +536,7 @@ impl Gateway {
         agent: &str,
         purpose: &str,
         via: &AgentBrowser,
-        wanted: Option<&str>,
+        wanted: Wanted<'_>,
         submit: bool,
         record: &mut Record,
     ) -> Result<Response, ErrorCode> {
@@ -554,6 +564,19 @@ impl Gateway {
             .into_iter()
             .filter(|i| web_origin(&i.url).as_deref() == Some(origin.as_str()))
             .collect();
+        // ユーザー名で指定されたら、そのサイトの項目のうち、ユーザー名が一致する 1 つを使う。
+        // 一致がない・決まらないときは、項目がないのと同じ応答にする（当て推量で、保存しているアカウントを探らせない）。
+        let named = match (wanted.id, wanted.username.map(str::trim).filter(|name| !name.is_empty())) {
+            (None, Some(name)) => {
+                let mut same = matching.iter().filter(|i| i.username.eq_ignore_ascii_case(name));
+                match (same.next(), same.next()) {
+                    (Some(item), None) => Some(item.id.clone()),
+                    _ => return Err(ErrorCode::NotFound),
+                }
+            }
+            _ => None,
+        };
+        let wanted = wanted.id.or(named.as_deref());
         // すでに許可されたログインの続きなら、その項目を使う。
         let granted = {
             let grant = self.grant.lock().unwrap_or_else(|e| e.into_inner());
@@ -565,7 +588,7 @@ impl Gateway {
             (None, 0) => return Err(ErrorCode::NotFound),
             (None, 1) => matching.remove(0),
             (None, _) => {
-                let items = matching.into_iter().map(|i| MatchedItem { id: i.id, title: i.title, username: i.username, brand: None, icon: String::new() }).collect();
+                let items = matching.into_iter().map(|i| MatchedItem { id: i.id, title: i.title, username: mask_username(&i.username), brand: None, icon: String::new() }).collect();
                 return Ok(Response::AgentChoose { origin, items });
             }
         };
@@ -752,7 +775,7 @@ mod tests {
     }
 
     fn fill_from(agent: &str, item: Option<&str>) -> Envelope {
-        envelope(agent, Request::AgentFill { via: AgentBrowser::Extension, item: item.map(str::to_owned), submit: true, purpose: String::new() })
+        envelope(agent, Request::AgentFill { via: AgentBrowser::Extension, item: item.map(str::to_owned), username: None, submit: true, purpose: String::new() })
     }
 
     fn fill_request(item: Option<&str>) -> Envelope {
@@ -1059,6 +1082,8 @@ mod tests {
             Response::AgentChoose { origin, items } => {
                 assert_eq!(origin, "https://bank.example");
                 assert_eq!(items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["2", "3"]);
+                // 許可の前なので、ユーザー名は手がかりだけ（そのままは返さない）。
+                assert!(items.iter().all(|i| i.username.is_empty() || i.username.contains("•••")));
             }
             other => panic!("{other:?}"),
         }
@@ -1076,7 +1101,7 @@ mod tests {
         let forged = Request::AgentResult { job: 1, origin: Some("https://bank.example".into()), tab: Some(1), outcome: None };
         assert_eq!(gateway.handle(&host, &envelope("agent:test", forged)), not_allowed);
         // 拡張は、エージェントの依頼を出せない。
-        let fill = Request::AgentFill { via: AgentBrowser::Extension, item: None, submit: true, purpose: String::new() };
+        let fill = Request::AgentFill { via: AgentBrowser::Extension, item: None, username: None, submit: true, purpose: String::new() };
         assert_eq!(gateway.handle(&host, &envelope(EXTENSION, fill)), not_allowed);
         assert_eq!(gateway.handle(&host, &envelope(EXTENSION, Request::AgentPasskey { via: AgentBrowser::Extension, purpose: String::new() })), not_allowed);
         // 関係のない要求には触れない。

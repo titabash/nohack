@@ -119,9 +119,11 @@ impl AppData {
     pub fn put(&self, name: &str, value: &[u8]) -> Result<(), OAuthError> {
         let http = cloud_oauth::http()?;
         let token = self.tokens.access_token(&http)?;
+        let mut created = false;
         let id = match self.find(&http, &token, name)? {
             Some(id) => id,
             None => {
+                created = true;
                 #[derive(Deserialize)]
                 struct Created {
                     id: String,
@@ -142,8 +144,14 @@ impl AppData {
             .header("Content-Type", "application/octet-stream")
             .body(value.to_vec())
             .send()
-            .map_err(|_| OAuthError::Network)?;
-        self.check(response).map(|_| ())
+            .map_err(|_| OAuthError::Network)
+            .and_then(|response| self.check(response));
+        if response.is_err() && created {
+            // 中身を書けなかった。いま作った空のファイルを残さない（残すと、空の値が
+            // 「預けてある」ように見える）。消せなくても、空の値は `get` が「ない」と扱う。
+            let _ = http.delete(format!("{}/files/{id}", self.endpoints.drive)).bearer_auth(token.as_str()).send();
+        }
+        response.map(|_| ())
     }
 
     pub fn get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, OAuthError> {
@@ -157,7 +165,8 @@ impl AppData {
             .send()
             .map_err(|_| OAuthError::Network)?;
         let bytes = self.check(response)?.bytes().map_err(|_| OAuthError::Network)?;
-        Ok(Some(Zeroizing::new(bytes.to_vec())))
+        // 空のファイルは、中身の書き込みに失敗した跡。値がないものとして扱う。
+        Ok((!bytes.is_empty()).then(|| Zeroizing::new(bytes.to_vec())))
     }
 
     pub fn remove(&self, name: &str) -> Result<(), OAuthError> {
@@ -218,6 +227,11 @@ impl ShareStore for GoogleShareStore {
 
     fn is_available(&self) -> bool {
         self.app_data.is_some()
+    }
+
+    fn is_end_to_end_encrypted(&self) -> bool {
+        // Google から中身が読める。ここには断片を 1 個しか置かせない。
+        false
     }
 
     fn put(&self, vault_id: &str, slot: u8, share: &str) -> Result<(), StoreError> {

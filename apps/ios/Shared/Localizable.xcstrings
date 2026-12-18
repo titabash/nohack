@@ -100,6 +100,22 @@
         }
       }
     },
+    "%@ に入力します": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fill in on %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ に入力します"
+          }
+        }
+      }
+    },
     "%@ のパスキー": {
       "localizations": {
         "en": {
@@ -604,6 +620,22 @@
         }
       }
     },
+    "「%@」は、%@ のものとして保存されていません。偽のページでないか確かめてください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” isn't saved for %2$@. Make sure this isn't a fake page."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」は、%@ のものとして保存されていません。偽のページでないか確かめてください。"
+          }
+        }
+      }
+    },
     "あと %llu 秒で自動的に拒否": {
       "localizations": {
         "en": {
@@ -728,6 +760,22 @@
         }
       }
     },
+    "このサイトの項目ではありません": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This item isn't for this site"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このサイトの項目ではありません"
+          }
+        }
+      }
+    },
     "このスマートフォンのペアリングを解除しますか？": {
       "localizations": {
         "en": {
@@ -836,6 +884,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "この項目には 2FA が設定されていません。NoHack アプリで 2FA を設定してください。"
+          }
+        }
+      }
+    },
+    "この項目のパスワードを読み込めませんでした。読み込めると、保存できます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't load this item's password. You can save once it has loaded."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この項目のパスワードを読み込めませんでした。読み込めると、保存できます。"
           }
         }
       }
@@ -980,6 +1044,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "まだ項目がありません"
+          }
+        }
+      }
+    },
+    "もう一度試す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try again"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "もう一度試す"
+          }
+        }
+      }
+    },
+    "もう一度読み込む": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load again"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "もう一度読み込む"
           }
         }
       }
@@ -2160,6 +2256,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "入力しています…"
+          }
+        }
+      }
+    },
+    "入力する": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fill"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "入力する"
           }
         }
       }

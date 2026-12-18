@@ -98,7 +98,7 @@ enum Preview {
             model.screen = .locked; approval.state = .paired; approval.sheet = true
             approval.message = String(localized: "パソコンに接続できません。同じネットワークにあるか確かめてください。")
         case "shared-code": model.screen = .locked; approval.state = .paired; shared.stage = .code("nhs1-k7m2q9x4c8v5b3n6w1e0r8t7y5u3i2o9p4a6s8d1f3g5h7j9"); approval.sheet = true
-        case "shared-proposal": model.screen = .locked; approval.state = .paired; shared.stage = .proposal(fingerprint: "7391 5028", devices: 2); approval.sheet = true
+        case "shared-proposal": model.screen = .locked; approval.state = .paired; shared.stage = .proposal(fingerprint: "3f9a-0c41-77d2-e5b8-1a6f", devices: 2); approval.sheet = true
         case "shared-waiting": model.screen = .locked; approval.state = .paired; shared.stage = .waitingKeys; approval.sheet = true
         case "shared-ready": model.screen = .locked; approval.state = .paired; shared.stage = .ready; approval.sheet = true
         case "shared-request": model.screen = .locked; approval.state = .paired; shared.stage = .ready; shared.unlocked = true; shared.itemCount = 6; shared.requests = [request()]; approval.sheet = true

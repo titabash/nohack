@@ -170,6 +170,25 @@ impl ShareStore for Memory {
 }
 
 #[test]
+fn microsoft_alone_holds_one_share_and_the_user_keeps_one() {
+    // Windows で、Microsoft アカウントだけを接続した場合。
+    let (endpoints, fake) = fake_microsoft();
+    let microsoft = MicrosoftShareStore::connected(folder(&endpoints, &Arc::default()));
+    assert!(!microsoft.is_end_to_end_encrypted());
+    let device = Memory("device", Provider::Device, Mutex::default());
+    let shares = ["share-1", "share-2", "share-3"].iter().map(|s| Zeroizing::new(s.to_string())).collect();
+    let placed = place("abc123", shares, &device, &[&microsoft]);
+    // Microsoft から中身が読めるので、2 個は預けない。「クラウド 1 つで復旧できる」とも名乗らない。
+    assert_eq!(placed.tier, Tier::Manual);
+    assert_eq!(placed.stored_in, ["device", "Microsoft アカウント"]);
+    assert_eq!(placed.manual.iter().map(|s| s.as_str()).collect::<Vec<_>>(), ["share-3"]);
+    assert_eq!(placed.limited, ["Microsoft アカウント"]);
+    let files = fake.lock().unwrap().files.clone();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files.values().next().unwrap(), b"share-2");
+}
+
+#[test]
 fn with_google_and_microsoft_the_tier_is_two_clouds_and_microsoft_holds_one_share() {
     // Windows や Android で、Apple がない場合の組み合わせ
     let (endpoints, fake) = fake_microsoft();

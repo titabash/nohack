@@ -3,6 +3,33 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// 書きかけの追加・編集。`item` が nil なら、新しい項目。
+///
+/// 画面ではなく AppModel に持つ。URL を写しに Safari へ切り替えると施錠されるが、戻って解錠したら
+/// 続きから書ける。メモリの中だけに置き、保存・キャンセルしたときと、裏に回って 10 分たったときに消す。
+@MainActor
+final class Draft: ObservableObject, Identifiable {
+    let item: Item?
+    @Published var title: String
+    @Published var username: String
+    @Published var url: String
+    @Published var password = ""
+    @Published var notes = ""
+    @Published var totp = ""
+    /// 既存の項目の秘密（パスワード・メモ・2FA）を読み込めたか。読み込む前に保存すると、空で上書きしてしまう。
+    @Published var loaded: Bool
+    /// 読み込みに失敗した（やり直しのボタンを出す）。
+    @Published var loadFailed = false
+
+    init(item: Item?) {
+        self.item = item
+        title = item?.title ?? ""
+        username = item?.username ?? ""
+        url = item?.url ?? ""
+        loaded = item == nil
+    }
+}
+
 /// 画面の状態と、Rust のコア（MobileVault）への呼び出し。
 /// 画面は鍵も Vault も持たない。パスワードを受け取るのは、編集画面を開いたときとコピーするときだけ。
 @MainActor
@@ -22,9 +49,15 @@ final class AppModel: ObservableObject {
     @Published var error: String?
     @Published var notice: String?
     @Published var busy = false
+    /// 書きかけの追加・編集。あれば、一覧の上に編集画面を出す。
+    @Published private(set) var draft: Draft?
 
     private var vault: MobileVault?
     private var didAutoUnlock = false
+    /// 書きかけを残したまま施錠した時刻。施錠していなければ nil。
+    private var draftLockedAt: Date?
+    /// 書きかけを残しておく時間。
+    private static let draftKeep: TimeInterval = 10 * 60
 
     init() {
         let dir = VaultLocation.dataDirectory()
@@ -52,6 +85,47 @@ final class AppModel: ObservableObject {
         items = []
         if screen == .list { screen = .locked }
         didAutoUnlock = manual
+        // 書きかけは、しばらくの間だけ残す。
+        if draft != nil, draftLockedAt == nil { draftLockedAt = Date() }
+    }
+
+    /// 残す時間を過ぎた書きかけを消す。
+    private func expireDraft() {
+        if let since = draftLockedAt, Date().timeIntervalSince(since) >= Self.draftKeep { endDraft() }
+    }
+
+    /// 追加・編集を始める。
+    func startDraft(_ item: Item?) {
+        draft = Draft(item: item)
+    }
+
+    /// 追加・編集を終える（保存した・キャンセルした・削除した）。
+    func endDraft() {
+        draftLockedAt = nil
+        draft = nil
+    }
+
+    /// 編集する項目の秘密を読み込む。読み込めるまで、保存はさせない。
+    /// 解錠の直後は一覧の読み込みと重なるので、ほかの処理が終わるのを待ってから読む。
+    func loadDraft() async -> [PasskeyInfo] {
+        guard let draft, let item = draft.item else { return [] }
+        draft.loadFailed = false
+        while busy { try? await Task.sleep(nanoseconds: 40_000_000) }
+        let keys = item.hasPasskey ? await passkeys(of: item.id) : []
+        if draft.loaded { return keys }
+        while busy { try? await Task.sleep(nanoseconds: 40_000_000) }
+        let secret = await secret(item.id)
+        guard self.draft === draft else { return keys }
+        if let secret {
+            draft.password = secret.password
+            draft.notes = secret.notes
+            draft.totp = secret.totp
+            draft.loaded = true
+        } else if screen == .list {
+            // 施錠で読めなかったときは、解錠のあとに読み直す。それ以外の失敗は、やり直しを出す。
+            draft.loadFailed = true
+        }
+        return keys
     }
 
     /// 前面に戻ったとき、施錠されていれば本人確認を始める（取り消されたら、ボタンで再開する）。
@@ -59,6 +133,7 @@ final class AppModel: ObservableObject {
         #if DEBUG
         if Preview.active { return }
         #endif
+        expireDraft()
         if screen == .locked && !didAutoUnlock {
             didAutoUnlock = true
             Task { await unlock() }
@@ -95,6 +170,9 @@ final class AppModel: ObservableObject {
 
     func unlock() async {
         guard await run({ try $0.unlock() }) != nil else { return }
+        // 書きかけが残っていれば、続きから書ける（残す時間を過ぎていたら消す）。
+        expireDraft()
+        draftLockedAt = nil
         screen = .list
         await reload()
         fetchIcons()

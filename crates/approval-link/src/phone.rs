@@ -3,7 +3,9 @@ use iroh::{Endpoint, EndpointAddr, SecretKey};
 use signed_approval::SubmitResult;
 use tokio::sync::Mutex;
 
-use crate::wire::{self, decode, encode, Offer, PairState, Req, Resp, WireView, ALPN, MAX_MESSAGE_BYTES};
+use rand_core::{OsRng, RngCore};
+
+use crate::wire::{self, decode, encode, Offer, PairState, Req, Resp, WireView, ALPN, MAX_MESSAGE_BYTES, NONCE_LEN};
 use crate::{endpoint_builder, Connectivity, LinkError};
 
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -13,6 +15,8 @@ pub struct PhoneLink {
     endpoint: Endpoint,
     mac: EndpointAddr,
     conn: Mutex<Option<Connection>>,
+    /// ペアリングで決まった乱数（端末のもの、Mac のもの）。確認コードの材料。
+    nonces: std::sync::Mutex<Option<([u8; NONCE_LEN], [u8; NONCE_LEN])>>,
 }
 
 impl PhoneLink {
@@ -23,12 +27,18 @@ impl PhoneLink {
             .bind()
             .await
             .map_err(|e| LinkError::Bind(e.to_string()))?;
-        Ok(Self { endpoint, mac, conn: Mutex::new(None) })
+        Ok(Self { endpoint, mac, conn: Mutex::new(None), nonces: std::sync::Mutex::new(None) })
     }
 
     /// QR のコードから接続する。
     pub async fn from_offer(identity_seed: &[u8; 32], offer: &Offer, connectivity: Connectivity) -> Result<Self, LinkError> {
         let addr: EndpointAddr = decode(&offer.addr).ok_or(LinkError::Protocol)?;
+        Self::new(identity_seed, addr, connectivity).await
+    }
+
+    /// 保存しておいた接続先（申し出の `addr`）から接続する。ペアリング済みの端末が使う。
+    pub async fn from_saved_addr(identity_seed: &[u8; 32], addr: &[u8], connectivity: Connectivity) -> Result<Self, LinkError> {
+        let addr: EndpointAddr = decode(addr).ok_or(LinkError::Protocol)?;
         Self::new(identity_seed, addr, connectivity).await
     }
 
@@ -72,16 +82,40 @@ impl PhoneLink {
     }
 
     /// ペアリングに参加する。`secret` は QR にあったもの、`p256` は端末の署名用公開鍵（65 バイト）。
+    ///
+    /// 端末の乱数を作って送り、Mac が明かした乱数が、QR にあった約束と合うことを確かめる。
+    /// 合わなければ [`LinkError::CommitmentMismatch`]（QR を出した相手と、応答した相手の言うことが違う）。
     pub async fn pair(&self, offer: &Offer, name: &str, p256: &[u8]) -> Result<(), LinkError> {
-        match self.call(Req::Pair { secret: offer.secret.clone(), name: name.to_owned(), p256: p256.to_vec() }).await? {
-            Resp::Joined => Ok(()),
-            _ => Err(LinkError::Protocol),
+        let mut mine = [0u8; NONCE_LEN];
+        OsRng.fill_bytes(&mut mine);
+        *self.nonces_slot() = None;
+        let req = Req::Pair { secret: offer.secret.clone(), name: name.to_owned(), p256: p256.to_vec(), nonce: mine.to_vec() };
+        let Resp::Joined { nonce } = self.call(req).await? else { return Err(LinkError::Protocol) };
+        let theirs = <[u8; NONCE_LEN]>::try_from(nonce.as_slice()).map_err(|_| LinkError::Protocol)?;
+        if !wire::ct_eq(&wire::commitment(&theirs), &offer.commit) {
+            return Err(LinkError::CommitmentMismatch);
         }
+        *self.nonces_slot() = Some((mine, theirs));
+        Ok(())
+    }
+
+    fn nonces_slot(&self) -> std::sync::MutexGuard<'_, Option<([u8; NONCE_LEN], [u8; NONCE_LEN])>> {
+        self.nonces.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 端末の画面に出す 6 桁の確認コード。Mac の画面のものと一致することを人が確かめる。
+    /// [`PhoneLink::pair`] が成功した後にだけ意味がある。それより前は空文字を返す（何とも一致しない）。
     pub fn sas(&self, offer: &Offer, p256: &[u8]) -> String {
-        wire::sas(&self.mac_id(), &self.id(), p256, &offer.secret)
+        let Some((mine, theirs)) = *self.nonces_slot() else { return String::new() };
+        wire::sas(&wire::SasInput {
+            mac_id: &self.mac_id(),
+            phone_id: &self.id(),
+            p256,
+            secret: &offer.secret,
+            commit: &offer.commit,
+            nonce_mac: &theirs,
+            nonce_phone: &mine,
+        })
     }
 
     pub async fn pair_status(&self) -> Result<PairState, LinkError> {

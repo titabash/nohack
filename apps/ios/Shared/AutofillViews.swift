@@ -7,6 +7,14 @@ final class AutofillStatus: ObservableObject {
     @Published var text = String(localized: "確認しています…")
 }
 
+/// 解錠の結果。`failed` は、利用者に見せる理由。
+enum AutofillUnlock {
+    case ok
+    /// 利用者が本人確認を取りやめた。
+    case cancelled
+    case failed(String)
+}
+
 // MARK: 画面
 
 struct AutofillWorkingView: View {
@@ -30,7 +38,7 @@ struct AutofillWorkingView: View {
 
 struct AutofillListView: View {
     let hosts: [String]
-    let unlock: () async -> Bool
+    let unlock: () async -> AutofillUnlock
     let list: () async -> [Item]
     let pick: (String) async -> Void
     var title: LocalizedStringKey? = nil
@@ -40,11 +48,27 @@ struct AutofillListView: View {
     @State private var unlocked = false
     @State private var asked = false
     @State private var query = ""
+    /// 解錠できなかった理由（取りやめたときは nil）。
+    @State private var problem: String?
+    /// 入力先のサイトと合わない項目を選んだとき、入れる前に確かめる。
+    @State private var doubtful: Item?
 
-    private var matching: [Item] {
-        items.filter { item in
-            guard let host = VaultLocation.host(of: item.url) else { return false }
-            return hosts.contains { VaultLocation.matches(itemHost: host, serviceHost: $0) }
+    private func matches(_ item: Item) -> Bool {
+        guard let host = VaultLocation.host(of: item.url) else { return false }
+        return hosts.contains { VaultLocation.matches(itemHost: host, serviceHost: $0) }
+    }
+
+    private var matching: [Item] { items.filter(matches) }
+
+    /// 入力先のサイト（OS が伝えてきたもの）。分からなければ nil。
+    private var site: String? { hosts.first }
+
+    /// 項目を選んだ。入力先のサイトが分かっていて、項目がそのサイトのものでなければ、先に確かめる。
+    private func choose(_ item: Item) {
+        if site != nil, !matches(item) {
+            doubtful = item
+        } else {
+            Task { await pick(item.id) }
         }
     }
 
@@ -57,7 +81,7 @@ struct AutofillListView: View {
         NavigationStack {
             Group {
                 if !unlocked {
-                    AutofillLockedView { Task { await start() } }
+                    AutofillLockedView(problem: problem) { Task { await start() } }
                 } else {
                     if items.isEmpty {
                         AutofillEmptyView(icon: "key.fill", title: "項目がありません", text: "NoHack アプリでログイン情報を追加してください。")
@@ -89,13 +113,31 @@ struct AutofillListView: View {
             .background { VaultBackground() }
             .navigationTitle(title ?? "NoHack")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { CloseButton(bare: true, action: cancel) } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { CloseButton(bare: true, action: cancel) }
+                // どのサイトに入力するのかを、いつも見えるところに出す。
+                if let site {
+                    ToolbarItem(placement: .principal) {
+                        VStack(spacing: 0) {
+                            Text(title ?? "NoHack").font(.footnote.weight(.semibold)).foregroundStyle(Brand.text)
+                            Text("\(site) に入力します").font(.caption2).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            }
+            .alert("このサイトの項目ではありません", isPresented: Binding(get: { doubtful != nil }, set: { if !$0 { doubtful = nil } }), presenting: doubtful) { item in
+                Button("入力する", role: .destructive) { Task { await pick(item.id) } }
+                Button("キャンセル", role: .cancel) {}
+            } message: { item in
+                Text("「\(item.title)」は、\(site ?? "") のものとして保存されていません。偽のページでないか確かめてください。")
+            }
         }
         .task { if !asked { asked = true; await start() } }
     }
 
     private func row(_ item: Item) -> some View {
-        Button { Task { await pick(item.id) } } label: {
+        Button { choose(item) } label: {
             HStack(spacing: 12) {
                 ItemMark(item: item, size: 38)
                 VStack(alignment: .leading, spacing: 2) {
@@ -113,9 +155,13 @@ struct AutofillListView: View {
     }
 
     private func start() async {
-        if await unlock() {
+        problem = nil
+        switch await unlock() {
+        case .ok:
             items = await list()
             unlocked = true
+        case .cancelled: break
+        case .failed(let message): problem = message
         }
     }
 }
@@ -124,12 +170,24 @@ struct AutofillListView: View {
 struct AutofillMessageView: View {
     let title: LocalizedStringKey
     let message: LocalizedStringKey
+    /// コアが返した理由など、訳しずみの文。あれば `message` の下に出す。
+    var detail: String? = nil
+    /// あれば「もう一度試す」を出す。
+    var retry: (() -> Void)? = nil
     let close: () -> Void
     var body: some View {
         VStack(spacing: 0) {
             VaultRing(size: 88, systemName: "lock.slash")
             Text(title).font(.title3.bold()).foregroundStyle(Brand.text).multilineTextAlignment(.center).padding(.top, 12)
             Text(message).font(.subheadline).foregroundStyle(Brand.muted).multilineTextAlignment(.center).padding(.top, 8)
+            if let detail {
+                Text(detail).font(.footnote).foregroundStyle(Brand.danger).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 10)
+            }
+            if let retry {
+                Button(action: retry) { Label("もう一度試す", systemImage: "faceid") }
+                    .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 260).padding(.top, 24)
+            }
         }
         .padding(.horizontal, 32).padding(.bottom, 60)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -142,9 +200,11 @@ struct AutofillMessageView: View {
 struct PasskeyConfirmView: View {
     let site: String
     let user: String
-    let create: () async -> Void
+    /// 作れなかったときは、利用者に見せる理由を返す（取りやめたとき・作れたときは nil）。
+    let create: () async -> String?
     let cancel: () -> Void
     @State private var working = false
+    @State private var problem: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -172,9 +232,14 @@ struct PasskeyConfirmView: View {
                 .font(.footnote).foregroundStyle(Brand.faint).multilineTextAlignment(.center).padding(.top, 14)
             Spacer()
             Spacer()
+            if let problem {
+                Text(problem).font(.footnote).foregroundStyle(Brand.danger).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true).padding(.bottom, 10)
+            }
             Button {
                 working = true
-                Task { await create(); working = false }
+                problem = nil
+                Task { problem = await create(); working = false }
             } label: { Label(working ? "作成しています…" : "Face ID で作成", systemImage: "faceid") }
                 .buttonStyle(PrimaryButtonStyle()).disabled(working)
             Button("キャンセル", action: cancel).buttonStyle(QuietButtonStyle()).padding(.top, 4)
@@ -187,7 +252,7 @@ struct PasskeyConfirmView: View {
 /// パスキーでログインするときの候補。該当するサイトのパスキーだけを出す。
 struct PasskeyListView: View {
     let site: String
-    let unlock: () async -> Bool
+    let unlock: () async -> AutofillUnlock
     let load: () async -> [PasskeyInfo]
     let pick: (PasskeyInfo) -> Void
     let usePassword: () -> Void
@@ -196,12 +261,13 @@ struct PasskeyListView: View {
     @State private var passkeys: [PasskeyInfo] = []
     @State private var unlocked = false
     @State private var asked = false
+    @State private var problem: String?
 
     var body: some View {
         NavigationStack {
             Group {
                 if !unlocked {
-                    AutofillLockedView { Task { await start() } }
+                    AutofillLockedView(problem: problem) { Task { await start() } }
                 } else {
                     List {
                         Group {
@@ -249,12 +315,19 @@ struct PasskeyListView: View {
     }
 
     private func start() async {
-        if await unlock() { passkeys = await load(); unlocked = true }
+        problem = nil
+        switch await unlock() {
+        case .ok: passkeys = await load(); unlocked = true
+        case .cancelled: break
+        case .failed(let message): problem = message
+        }
     }
 }
 
 /// 拡張の「ロックされています」。一覧とパスキーの候補で共通。
+/// `problem` は、解錠できなかった理由。あれば出して、同じボタンでやり直せるようにする。
 struct AutofillLockedView: View {
+    var problem: String? = nil
     let unlock: () -> Void
 
     var body: some View {
@@ -263,6 +336,10 @@ struct AutofillLockedView: View {
             Text("ロックされています").font(.title3.bold()).foregroundStyle(Brand.text).padding(.top, 12)
             Text("Face ID か、端末のパスコードで開きます。").font(.subheadline).foregroundStyle(Brand.muted)
                 .multilineTextAlignment(.center).padding(.top, 8)
+            if let problem {
+                Text(problem).font(.footnote).foregroundStyle(Brand.danger).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 12)
+            }
             Button(action: unlock) { Label("ロックを解除", systemImage: "faceid") }
                 .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 260).padding(.top, 24)
         }

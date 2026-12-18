@@ -156,8 +156,11 @@ fn percent_decode(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+        if bytes[i] == b'%' {
+            // `%` の後ろが 16 進の 2 桁でなければ、そのままの文字として残す（後の検査で弾かれる）。
+            // 文字の途中で切れる位置（`%` の後ろが日本語など）では `get` が None を返す。
+            let hex = text.get(i + 1..i + 3).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;

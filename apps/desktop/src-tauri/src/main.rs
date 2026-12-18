@@ -633,8 +633,9 @@ fn place_shares(state: &AppState, vault_id: &str, shares: Vec<Zeroizing<String>>
         let clouds = as_refs(&clouds);
         let mut everywhere = vec![&device as &dyn ShareStore];
         everywhere.extend(clouds.iter().copied());
-        placement::clear(vault_id, &everywhere);
-        placement::place(vault_id, shares, &device, &clouds)
+        // 先に新しい断片を書き、うまく書けたあとで古いものを片付ける
+        // （途中で止まっても、預け先が空にならないように）。
+        placement::replace(vault_id, shares, &device, &clouds, &everywhere)
     });
     Ok(RecoveryInfo {
         manual: placed.manual.iter().map(|s| s.to_string()).collect(),
@@ -675,6 +676,7 @@ fn collect_shares(state: &AppState, vault_id: &str) -> Result<Vec<Zeroizing<Stri
 fn replace_recovery(state: &AppState) -> Result<RecoveryInfo, String> {
     let (vault_id, shares) = with_vault(state, |v| Ok((v.vault_id().to_owned(), v.rotate_recovery(&mut OsRng)?)))?;
     let info = place_shares(state, &vault_id, shares)?;
+    OVEREXPOSED.store(false, Ordering::SeqCst);
     backup_now(state);
     Ok(info)
 }
@@ -693,6 +695,59 @@ struct CloudStatus {
     /// iCloud キーチェーンを使えるか（署名したアプリだけ）。
     apple: bool,
     accounts: Vec<AccountStatus>,
+    /// 以前の預け方のまま、提供元から中身が見えるアカウント 1 つに、復旧断片が 2 個ある。作り直しを勧める。
+    overexposed: bool,
+    /// 読めない項目の数（壊れた行）。
+    damaged: usize,
+}
+
+/// 解錠のあとの点検の結果。施錠で消す。
+static OVEREXPOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DAMAGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 解錠のあとに、裏で Vault を点検する。
+/// - 復旧用の鍵包だけが壊れている項目は、その場で直す（復旧のときまで気付けない、ということがないように）。
+/// - 読めない項目は、数を覚えておいて画面で知らせる。
+/// - 1 社のアカウントに復旧断片が 2 個ある（以前の預け方）なら、作り直しを勧める。
+fn check_health<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let found = with_vault(&state, |v| {
+            let mut damaged = v.damaged()?;
+            if damaged.iter().any(|d| d.damage == vault_core::Damage::RecoveryOnly) {
+                damaged = v.repair_recovery(&mut OsRng)?;
+            }
+            Ok((v.vault_id().to_owned(), damaged.iter().filter(|d| d.damage != vault_core::Damage::RecoveryOnly).count()))
+        });
+        let Ok((vault_id, damaged)) = found else { return };
+        DAMAGED.store(damaged, Ordering::SeqCst);
+        let Ok(device) = device_store(&state) else { return };
+        let clouds = cloud_stores(&state);
+        let mut everywhere = vec![&device as &dyn ShareStore];
+        everywhere.extend(as_refs(&clouds));
+        OVEREXPOSED.store(!placement::overexposed(&vault_id, &everywhere).is_empty(), Ordering::SeqCst);
+    });
+}
+
+/// 読めない項目を削除する。利用者が、一覧の知らせから選んだときだけ。
+#[tauri::command(async)]
+fn delete_damaged(state: State<'_, AppState>) -> Result<(), String> {
+    with_vault(&state, |v| {
+        for item in v.damaged()?.into_iter().filter(|d| d.damage != vault_core::Damage::RecoveryOnly) {
+            v.delete(&item.id)?;
+        }
+        Ok(())
+    })?;
+    DAMAGED.store(0, Ordering::SeqCst);
+    backup_now(&state);
+    Ok(())
+}
+
+/// 復旧鍵を作り直して、いまの預け方で預け直す。
+#[tauri::command(async)]
+fn refresh_recovery(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
+    replace_recovery(&state)
 }
 
 #[cfg(target_os = "macos")]
@@ -729,6 +784,8 @@ fn cloud_status(state: State<'_, AppState>) -> CloudStatus {
                 connected: id.configured() && saved_token(&state, id).is_some(),
             })
             .collect(),
+        overexposed: OVEREXPOSED.load(Ordering::SeqCst),
+        damaged: DAMAGED.load(Ordering::SeqCst),
     }
 }
 
@@ -819,19 +876,37 @@ fn restore_backup(state: State<'_, AppState>, shares: Vec<String>) -> Result<Rec
     if state.shared().is_some() || DeviceVault::exists(&state.vault_path) {
         return Err(tr!("この {device} には既に Vault があります。", "This {device} already has a vault.", device = platform::DEVICE));
     }
-    let found = state.backup_dir.as_deref().and_then(backup::newest_in_dir);
-    let (path, vault_id) = found.ok_or(tr!("バックアップが見つかりません。", "No backup found."))?;
-    let bytes = std::fs::read(&path).map_err(|_| tr!("バックアップを読めませんでした。", "Couldn't read the backup.").to_string())?;
-    let mut shares: Vec<Zeroizing<String>> =
+    let candidates = state.backup_dir.as_deref().map(backup::candidates_in_dir).unwrap_or_default();
+    if candidates.is_empty() {
+        return Err(tr!("バックアップが見つかりません。", "No backup found.").to_string());
+    }
+    let typed: Vec<Zeroizing<String>> =
         shares.into_iter().filter(|s| !s.trim().is_empty()).map(Zeroizing::new).collect();
-    shares.extend(collect_shares(&state, &vault_id)?);
-    let refs: Vec<&str> = shares.iter().map(|s| s.as_str()).collect();
-    let mut inner = state.lock();
-    let (vault, new_shares) =
-        Vault::restore_from_backup(&state.vault_path, provider()?, &bytes, &refs, state.protection, &mut OsRng)
-            .map_err(message)?;
-    inner.vault = Some(vault);
-    drop(inner);
+    // 新しい順に試し、開けた最初のものを使う。壊れたファイルや別の Vault のファイルが混じっていても、止まらない。
+    let mut restored = None;
+    let mut first_error = None;
+    for (path, vault_id) in candidates {
+        let attempt = (|| {
+            let bytes =
+                std::fs::read(&path).map_err(|_| tr!("バックアップを読めませんでした。", "Couldn't read the backup.").to_string())?;
+            let mut shares = typed.clone();
+            shares.extend(collect_shares(&state, &vault_id)?);
+            let refs: Vec<&str> = shares.iter().map(|s| s.as_str()).collect();
+            Vault::restore_from_backup(&state.vault_path, provider()?, &bytes, &refs, state.protection, &mut OsRng)
+                .map_err(message)
+        })();
+        match attempt {
+            Ok(found) => {
+                restored = Some((found, vault_id));
+                break;
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    let Some(((vault, new_shares), vault_id)) = restored else { return Err(first_error.unwrap_or_default()) };
+    state.lock().vault = Some(vault);
     let info = place_shares(&state, &vault_id, new_shares)?;
     // 復元後は鍵が変わっているので、バックアップも作り直す。
     backup_now(&state);
@@ -870,12 +945,15 @@ fn unlock<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> Result<(
     vault.unlock(unlock_reason()).map_err(message)?;
     state.lock().vault = Some(vault);
     fetch_missing_icons(&app);
+    check_health(&app);
     Ok(())
 }
 
 fn lock_now(state: &AppState) {
     // コピーした秘密がクリップボードに残っていれば消す。
     clear_copied_secret();
+    OVEREXPOSED.store(false, Ordering::SeqCst);
+    DAMAGED.store(0, Ordering::SeqCst);
     // 施錠したら、確認待ちの入力も取り消す。
     state.approvals.cancel();
     if let Some(link) = state.link() {
@@ -1270,6 +1348,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         touch,
         answer_approval,
         cloud_status,
+        delete_damaged,
+        refresh_recovery,
         cloud_connect,
         cloud_disconnect,
         restore_backup,
@@ -1339,7 +1419,14 @@ fn tray_menu<R: Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Menu<R>> {
 }
 
 fn main() {
-    with_commands(tauri::Builder::default())
+    let mut builder = tauri::Builder::default();
+    // 2 つ目を起動したら、新しく立ち上げずに、動いているほうのウィンドウを出す
+    // （別々に解錠された 2 つのアプリができて、拡張や AI が施錠されたほうにつながる、ということを起こさない）。
+    // データ置き場を分けて動かす検証（NOHACK_DATA_DIR）は、別のアプリとして扱う。
+    if std::env::var_os("NOHACK_DATA_DIR").is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)));
+    }
+    with_commands(builder)
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Updates::default())
         .setup(|app| {
@@ -1523,8 +1610,15 @@ fn main() {
                 api.prevent_close();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("failed to start the application");
+        .build(tauri::generate_context!())
+        .expect("failed to start the application")
+        .run(|_app, _event| {
+            // macOS: Dock のアイコンやアプリの再起動で呼ばれたら、ウィンドウを出す。
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show_main(_app);
+            }
+        });
 }
 
 /// 画面（apps/desktop/ui）が送るのと同じ形の JSON でコマンドを呼び、配線を確かめる。

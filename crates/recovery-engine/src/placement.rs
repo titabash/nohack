@@ -3,16 +3,23 @@
 //! 復旧断片（2-of-3）を利用者に書き写させる代わりに、独立した置き場所へ自動で預ける。
 //! 置き場所は差し替えられる: 端末の中、利用者自身のクラウド（Apple、Google）など。
 //!
-//! 預け方は、使えるクラウドの数で決まる（[`Tier`]）:
+//! 預け方は、使えるクラウドの数と種類で決まる（[`Tier`]）:
 //!
 //! - クラウドが 2 つ: 端末・Apple・Google に 1 個ずつ。どれか 1 か所を破られても開けない。
 //!   端末を失っても、2 つのクラウドから復旧できる。
-//! - クラウドが 1 つ: そのクラウドに 2 個、端末に 1 個。端末を失ってもクラウドだけで
-//!   復旧できるが、そのクラウドを破られると開かれる（同期されるパスキーと同じ前提）。
+//! - 端末間で暗号化されるクラウド（iCloud キーチェーン）が 1 つ: そのクラウドに 2 個、
+//!   端末に 1 個。端末を失ってもクラウドだけで復旧できる。提供元にも中身は見えないが、
+//!   利用者のそのアカウントと端末のパスコードを破られると開かれる（同期されるパスキーと同じ前提）。
+//! - 提供元から中身が見えるクラウド（Google、Microsoft）が 1 つ: そのクラウドに 1 個、
+//!   端末に 1 個。残りの 1 個は利用者が控える。端末を失ったら、クラウドの 1 個と控えた 1 個で復旧する。
 //! - クラウドなし: 端末に 1 個。残りの 2 個は利用者が控える。
 //!
 //! 「クラウドが 2 つ」と数えるのは、提供元（[`Provider`]）が異なる場合だけ。同じ提供元の
 //! 置き場所を 2 つ使っても、そのアカウントを破られれば両方とも失うので、1 つと数える。
+//!
+//! 守る性質: 提供元から中身が見える置き場所（[`ShareStore::is_end_to_end_encrypted`] が偽）には、
+//! 断片を 1 個しか置かない。そこに 2 個置くと、提供元・アカウントの乗っ取り・盗まれた接続の
+//! トークンのどれか 1 つだけで復旧鍵がそろってしまう。
 //!
 //! どの場合も、運営元のサーバーには何も置かない。
 
@@ -45,6 +52,13 @@ pub trait ShareStore {
     fn provider(&self) -> Provider;
     /// いま使えるか。預ける前の確認に使う。
     fn is_available(&self) -> bool;
+    /// 預けた中身が端末間で暗号化され、提供元にも読めないか。
+    ///
+    /// 偽（既定）の置き場所には、断片を 1 個しか置かない。真にしてよいのは、提供元も、
+    /// 提供元への接続のトークンを盗んだ人も、中身を読めない置き場所だけ（iCloud キーチェーン）。
+    fn is_end_to_end_encrypted(&self) -> bool {
+        false
+    }
     fn put(&self, vault_id: &str, slot: u8, share: &str) -> Result<(), StoreError>;
     fn get(&self, vault_id: &str, slot: u8) -> Result<Option<Zeroizing<String>>, StoreError>;
     fn remove(&self, vault_id: &str, slot: u8) -> Result<(), StoreError>;
@@ -53,9 +67,9 @@ pub trait ShareStore {
 /// 復旧の守りの段階。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
-    /// 利用者が断片を控える。
+    /// 利用者が断片を控える。控えた断片がないと、端末を失ったときに復旧できない。
     Manual,
-    /// クラウド 1 つで復旧できる。
+    /// クラウド 1 つで復旧できる（端末間で暗号化されるクラウドに 2 個預けた場合だけ）。
     SingleCloud,
     /// 独立したクラウド 2 つがそろって初めて復旧できる。
     TwoClouds,
@@ -69,6 +83,9 @@ pub struct Placement {
     pub stored_in: Vec<String>,
     /// 預けられず、利用者が控える必要がある断片。
     pub manual: Vec<Zeroizing<String>>,
+    /// 提供元から中身が見えるために、断片を 1 個までに抑えた置き場所の名前。空でなければ、
+    /// `manual` の断片は書き込みの失敗ではなく、この決まりのために利用者へ渡したもの。
+    pub limited: Vec<String>,
 }
 
 /// 1 つの置き場所の中で、断片を区別するための番号の上限。
@@ -100,10 +117,16 @@ fn place_and_record<'a>(
             available.push(cloud);
         }
     }
+    let mut limited = Vec::new();
     // (預け先, 番号) の割り当て。断片の順に対応する。
     let targets: Vec<Option<(&dyn ShareStore, u8)>> = match available.as_slice() {
         [a, b, ..] => vec![Some((device, 0)), Some((*a, 0)), Some((*b, 0))],
-        [a] => vec![Some((device, 0)), Some((*a, 0)), Some((*a, 1))],
+        // 2 個預けてよいのは、提供元にも中身が読めない置き場所だけ。
+        [a] if a.is_end_to_end_encrypted() => vec![Some((device, 0)), Some((*a, 0)), Some((*a, 1))],
+        [a] => {
+            limited.push(a.label().to_owned());
+            vec![Some((device, 0)), Some((*a, 0)), None]
+        }
         [] => vec![Some((device, 0)), None, None],
     };
     let mut stored_in = Vec::new();
@@ -126,13 +149,14 @@ fn place_and_record<'a>(
             }
         }
     }
-    // 実際に預けられた結果から段階を決める（予定ではなく）。
+    // 実際に預けられた結果から段階を決める（予定ではなく）。クラウドに預けたのが 1 個だけなら、
+    // 利用者が控えた断片がないと端末を失ったときに復旧できないので、「クラウド」の段階を名乗らない。
     let tier = match (available.len(), cloud_ok) {
         (2.., 2) => Tier::TwoClouds,
         (1, 2) => Tier::SingleCloud,
         _ => Tier::Manual,
     };
-    (Placement { tier, stored_in, manual }, written, failed)
+    (Placement { tier, stored_in, manual, limited }, written, failed)
 }
 
 /// 預けてある断片を、新しい断片に置き換える。[`clear`] してから [`place`] する代わりに使う。
@@ -142,13 +166,17 @@ fn place_and_record<'a>(
 /// 断片を持っていた置き場所が空になることはない。
 ///
 /// `everywhere` は片付ける対象の全ての置き場所（端末と、接続している全てのクラウド。今回は
-/// 預け先に選ばれなかったものも含める）。片付けでは次のものを消さない:
+/// 預け先に選ばれなかったものも含める）。`device` と `clouds` に渡したものは、同じ参照を
+/// ここにも渡すこと。片付けでは次のものを消さない:
 ///
 /// - 今回預けた断片（中身を読んで確かめる。読めなかった場所は消さない）。
 /// - 今回の書き込みに失敗した場所の古い断片。その分の新しい断片は `manual` に入り、その
 ///   置き場所は `stored_in` に出ず、段階も実際に預けられた分だけで決まる。
 ///
 /// 残った古い断片は、新しい断片と混ざっていても復元の邪魔にならない（[`crate::reconstruct`]）。
+///
+/// 以前の版は、提供元から中身が見えるクラウド 1 つに断片を 2 個預けていた。その 2 個目は
+/// 今回の預け先に入らないので、ここで片付く（[`overexposed`] で、片付けが要るかを先に調べられる）。
 pub fn replace(
     vault_id: &str,
     shares: Vec<Zeroizing<String>>,
@@ -171,6 +199,22 @@ pub fn replace(
         }
     }
     placement
+}
+
+/// 提供元から中身が見えるのに、断片を 2 個以上預かっている置き場所の名前を返す。
+///
+/// 以前の版で預けた Vault に残っていることがある。空でなければ、復旧鍵を作り直して
+/// [`replace`] で預け直すこと（2 個目を消すだけでは、端末を失ったときに復旧できなくなる。
+/// 作り直せば、利用者が控える断片が 1 個渡る）。読めない置き場所と使えない置き場所は数えない。
+pub fn overexposed(vault_id: &str, stores: &[&dyn ShareStore]) -> Vec<String> {
+    let mut found = Vec::new();
+    for store in stores.iter().filter(|s| s.is_available() && s.provider() != Provider::Device && !s.is_end_to_end_encrypted()) {
+        let held = (0..SLOTS).filter(|slot| matches!(store.get(vault_id, *slot), Ok(Some(_)))).count();
+        if held > 1 {
+            found.push(store.label().to_owned());
+        }
+    }
+    found
 }
 
 /// 置き場所から、預けてある断片を集める。使えない置き場所は飛ばす。
@@ -233,6 +277,10 @@ mod tests {
         }
         fn is_available(&self) -> bool {
             self.available
+        }
+        fn is_end_to_end_encrypted(&self) -> bool {
+            // テストでは、Apple の置き場所だけが端末間で暗号化される（iCloud キーチェーンと同じ）。
+            self.provider == Provider::Apple
         }
         fn put(&self, vault_id: &str, slot: u8, share: &str) -> Result<(), StoreError> {
             if self.broken {
@@ -312,6 +360,88 @@ mod tests {
         assert_eq!(placed.stored_in, ["device", "apple", "apple"]);
         assert!(recovers(&collect("v", &[&apple]), &public));
         assert!(!recovers(&collect("v", &[&device]), &public));
+    }
+
+    #[test]
+    fn a_cloud_its_provider_can_read_never_holds_two_shares() {
+        // 提供元から中身が見えるクラウド 1 つだけ（iCloud キーチェーンのない端末で Google だけを接続）。
+        for label in ["google", "microsoft"] {
+            let (device, cloud) = (Memory::new("device"), Memory::new(label));
+            let (shares, public) = shares();
+            let third = shares[2].to_string();
+            let placed = place("v", shares, &device, &[&cloud]);
+            // クラウドには 1 個だけ。3 個目は利用者が控える。「クラウド 1 つで復旧できる」とは名乗らない。
+            assert_eq!(placed.stored_in, ["device", label]);
+            assert_eq!(texts(&placed.manual), [third.as_str()]);
+            assert_eq!(placed.tier, Tier::Manual);
+            assert_eq!(placed.limited, [label]);
+            assert_eq!(cloud.items.borrow().len(), 1);
+            assert!(overexposed("v", &[&device, &cloud]).is_empty());
+            // そのクラウド（提供元、乗っ取られたアカウント、盗まれたトークン）だけでは開けない。
+            for one in [&device, &cloud] {
+                assert!(!recovers(&collect("v", &[one]), &public));
+            }
+            assert!(!recovers(&placed.manual, &public));
+            // 端末を失っても、クラウドの 1 個と控えた 1 個で復旧できる。端末が残っていれば控えは要らない。
+            let mut found = collect("v", &[&cloud]);
+            found.extend(placed.manual);
+            assert!(recovers(&found, &public));
+            assert!(recovers(&collect("v", &[&device, &cloud]), &public));
+        }
+
+        // 同じ提供元の置き場所を 2 つ並べても、2 個目は預けない。
+        let (device, google, google_2) = (Memory::new("device"), Memory::new("google"), Memory::new("google-2"));
+        let (shares, _) = shares();
+        let placed = place("v", shares, &device, &[&google, &google_2]);
+        assert_eq!((placed.tier, placed.manual.len()), (Tier::Manual, 1));
+        assert_eq!(google.items.borrow().len() + google_2.items.borrow().len(), 1);
+    }
+
+    #[test]
+    fn two_readable_clouds_from_different_companies_need_nothing_written_down() {
+        let (device, google, microsoft) = (Memory::new("device"), Memory::new("google"), Memory::new("microsoft"));
+        let (shares, public) = shares();
+        let placed = place("v", shares, &device, &[&google, &microsoft]);
+        assert_eq!(placed.tier, Tier::TwoClouds);
+        assert!(placed.manual.is_empty() && placed.limited.is_empty());
+        assert_eq!(placed.stored_in, ["device", "google", "microsoft"]);
+        for one in [&device, &google, &microsoft] {
+            assert_eq!(collect("v", &[one]).len(), 1);
+            assert!(!recovers(&collect("v", &[one]), &public));
+        }
+        assert!(recovers(&collect("v", &[&google, &microsoft]), &public));
+    }
+
+    #[test]
+    fn replacing_removes_the_second_share_an_older_version_left_in_a_readable_cloud() {
+        // 以前の版の預け方: クラウドが Google だけのとき、Google に 2 個預けていた。
+        let (device, google) = (Memory::new("device"), Memory::new("google"));
+        let (old, old_public) = shares();
+        device.put("v", 0, &old[0]).unwrap();
+        google.put("v", 0, &old[1]).unwrap();
+        google.put("v", 1, &old[2]).unwrap();
+        assert!(recovers(&collect("v", &[&google]), &old_public), "the old plan let Google alone recover");
+        assert_eq!(overexposed("v", &[&device, &google]), ["google"]);
+
+        // 復旧鍵を作り直して預け直すと、今の預け方にそろう。
+        let (new, new_public) = shares();
+        let expected: Vec<String> = new.iter().map(|s| s.to_string()).collect();
+        let placed = replace("v", new, &device, &[&google], &[&device, &google]);
+        assert_eq!(placed.tier, Tier::Manual);
+        assert_eq!(placed.stored_in, ["device", "google"]);
+        assert_eq!(texts(&placed.manual), [expected[2].as_str()]);
+        // Google に残るのは新しい 1 個だけ。古い 2 個目は消えていて、古い鍵も新しい鍵も Google だけではそろわない。
+        assert_eq!(texts(&collect("v", &[&google])), [expected[1].as_str()]);
+        assert!(!recovers(&collect("v", &[&google]), &old_public));
+        assert!(!recovers(&collect("v", &[&google]), &new_public));
+        assert!(overexposed("v", &[&device, &google]).is_empty());
+
+        // 端末間で暗号化されるクラウドに 2 個あるのは、今の預け方どおり。
+        let apple = Memory::new("apple");
+        let (shares, _) = shares();
+        place("v", shares, &device, &[&apple]);
+        assert_eq!(apple.items.borrow().len(), 2);
+        assert!(overexposed("v", &[&device, &apple]).is_empty());
     }
 
     #[test]
@@ -420,6 +550,9 @@ mod tests {
             }
             fn is_available(&self) -> bool {
                 true
+            }
+            fn is_end_to_end_encrypted(&self) -> bool {
+                self.0.is_end_to_end_encrypted()
             }
             fn put(&self, vault_id: &str, slot: u8, share: &str) -> Result<(), StoreError> {
                 self.0.put(vault_id, slot, share)

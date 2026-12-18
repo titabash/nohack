@@ -612,8 +612,8 @@ fn Shares(info: RecoveryInfo) -> impl IntoView {
                     tr!("下の {count} 個を控えてください。", "Write down the {count} shares below. ", count = count)
                 } else {
                     tr!(
-                        "復旧断片の 1 個は「{stored}」に保存しました。残りの {count} 個を控えてください。",
-                        "One recovery share is saved in {stored}. Write down the other {count}. ",
+                        "復旧断片は「{stored}」に 1 個ずつ保存しました。残りの {count} 個を控えてください。",
+                        "A recovery share is saved in each of: {stored}. Write down the other {count}. ",
                         stored = stored,
                         count = count
                     )
@@ -762,6 +762,12 @@ struct AccountStatus {
 struct CloudStatus {
     apple: bool,
     accounts: Vec<AccountStatus>,
+    /// 1 社のアカウントに復旧断片が 2 個ある（以前の預け方）。
+    #[serde(default)]
+    overexposed: bool,
+    /// 読めない項目の数。
+    #[serde(default)]
+    damaged: usize,
 }
 
 #[derive(Serialize)]
@@ -846,8 +852,8 @@ fn RecoveryStrength() -> impl IntoView {
                     "pill warn",
                     tr!("標準", "Standard"),
                     tr!(
-                        "1 つのクラウドに保存しています。もう 1 社のアカウントを足すと、より安全になります。",
-                        "Saved in one cloud. Add an account from another company to make it safer."
+                        "1 つのクラウドに保存しています。別の会社のアカウントをもう 1 つ足すと、控える断片が要らなくなり、より安全になります。",
+                        "Saved in one cloud. Add an account from another company and you'll have nothing to write down, and it's safer."
                     ),
                 )
             } else {
@@ -1418,6 +1424,49 @@ fn List() -> impl IntoView {
                     {icon("chev-right")}
                 </button>
             })}
+            {move || ctx.cloud.get().is_some_and(|c| c.overexposed).then(|| view! {
+                <button class="nudge option slim" disabled=move || ctx.busy.get() on:click=move |_| {
+                    ctx.run("refresh_recovery", NoArgs {}, move |info: RecoveryInfo| {
+                        ctx.show_recovery(info);
+                        ctx.refresh_cloud();
+                    })
+                }>
+                    {icon("shield")}
+                    <span class="option-text">
+                        <strong>{tr!("復旧断片の預け方を新しくする", "Update how your recovery shares are stored")}</strong>
+                        <span>{tr!(
+                            "いまは 1 社のアカウントに 2 個あります。1 個にして、残りの 1 個を控えます。",
+                            "One account holds two shares now. This keeps one there and gives you one to write down."
+                        )}</span>
+                    </span>
+                    {icon("chev-right")}
+                </button>
+            })}
+            {move || {
+                let count = ctx.cloud.get().map_or(0, |c| c.damaged);
+                (count > 0).then(|| {
+                    let asked = RwSignal::new(false);
+                    view! {
+                        <div class="callout warn">
+                            {icon("alert")}
+                            <span>{tr!(
+                                "{n} 件の項目を読めませんでした（データが壊れています）。ほかの項目は使えます。",
+                                "{n} item(s) couldn't be read (the data is damaged). Your other items work.",
+                                n = count
+                            )}</span>
+                            <button type="button" on:click=move |_| {
+                                if !asked.get_untracked() {
+                                    asked.set(true);
+                                    return;
+                                }
+                                ctx.run("delete_damaged", NoArgs {}, move |_: ()| ctx.refresh_cloud())
+                            }>
+                                {move || if asked.get() { tr!("もう一度押すと削除", "Click again to delete") } else { tr!("削除", "Delete") }}
+                            </button>
+                        </div>
+                    }
+                })
+            }}
             {move || (ctx.backup.get() == "failed").then(|| view! {
                 <div class="callout error">{icon("alert")}<span>{tr!("バックアップを保存できませんでした。設定で確かめてください。", "Couldn't save the backup. Check Settings.")}</span></div>
             })}

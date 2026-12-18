@@ -34,6 +34,33 @@ impl<P: HardwareKeyProvider> DeviceShareStore<P> {
     }
 }
 
+/// ファイルを置き換える。所有者だけが読み書きできる別名のファイルに書き切ってから、名前を
+/// 付け替える。途中でアプリが終了しても、前の中身か新しい中身のどちらかが残り、書きかけの
+/// ファイルにはならない。ほかの利用者が読める権限のファイルが一瞬でもできることもない。
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| std::io::Error::other("invalid file name"))?;
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    // 前回の書きかけが残っていたら捨てる。必ず新しく作る（既にあるものや、リンクの先には書かない）。
+    let _ = std::fs::remove_file(&temp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&temp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    let replaced = written.and_then(|()| std::fs::rename(&temp, path));
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    replaced
+}
+
 fn failed(what: &str) -> StoreError {
     StoreError::Failed(what.to_owned())
 }
@@ -64,13 +91,7 @@ impl<P: HardwareKeyProvider> ShareStore for DeviceShareStore<P> {
         let mut out = (handle.len() as u16).to_le_bytes().to_vec();
         out.extend_from_slice(handle);
         out.extend_from_slice(&sealed.to_bytes());
-        std::fs::write(&path, out).map_err(|_| failed("write"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        write_private(&path, &out).map_err(|_| failed("write"))
     }
 
     fn get(&self, vault_id: &str, slot: u8) -> Result<Option<Zeroizing<String>>, StoreError> {
@@ -95,6 +116,37 @@ impl<P: HardwareKeyProvider> ShareStore for DeviceShareStore<P> {
             let _ = std::fs::remove_file(path);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    #[test]
+    fn files_are_replaced_whole_and_stay_private() {
+        let dir = std::env::temp_dir().join(format!("nohack-device-store-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("recovery-abc-0.bin");
+        // 書けなかったときは、書きかけを残さない。
+        assert!(write_private(&path, b"first").is_err());
+        assert!(!dir.exists());
+
+        std::fs::create_dir_all(&dir).unwrap();
+        // 前回の書きかけ（中断の跡）が残っていても、その上には書かず、置き換えは成功する。
+        let stale = dir.join(format!(".recovery-abc-0.bin.{}.tmp", std::process::id()));
+        std::fs::write(&stale, b"half-written").unwrap();
+        write_private(&path, b"first").unwrap();
+        write_private(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["recovery-abc-0.bin"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -127,6 +179,19 @@ mod tests {
         // 途中で切れたファイルは、黙って「無い」扱いにせずエラーにする
         std::fs::write(dir.join("recovery-abc123-0.bin"), &raw[..raw.len() / 2]).unwrap();
         assert!(store.get("abc123", 0).is_err());
+
+        // 置き換えても、前の中身か新しい中身のどちらかが読める。書きかけの別名のファイルは残らない。
+        store.put("abc123", 0, "nhr1-1-secret-share").unwrap();
+        store.put("abc123", 0, "nhr1-1-newer-share").unwrap();
+        assert_eq!(store.get("abc123", 0).unwrap().as_deref().map(String::as_str), Some("nhr1-1-newer-share"));
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(names, ["recovery-abc123-0.bin"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("recovery-abc123-0.bin")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         // ファイル名に使えない識別子は受け付けない
         assert!(store.put("../escape", 0, "x").is_err());

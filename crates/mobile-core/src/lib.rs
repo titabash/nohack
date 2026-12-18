@@ -359,9 +359,9 @@ impl MobileVault {
     fn place_shares(&self, vault_id: &str, shares: Vec<Zeroizing<String>>) -> Result<RecoveryInfo, MobileError> {
         let device = DeviceShareStore::new(platform()?, &self.dir);
         let clouds = clouds();
-        placement::clear(vault_id, &everywhere(&device, &clouds));
         let cloud_refs: Vec<&dyn ShareStore> = clouds.iter().map(|c| c.as_ref()).collect();
-        let placed = placement::place(vault_id, shares, &device, &cloud_refs);
+        // 先に新しい断片を書き、うまく書けたあとで古いものを片付ける（途中で止まっても、預け先が空にならないように）。
+        let placed = placement::replace(vault_id, shares, &device, &cloud_refs, &everywhere(&device, &clouds));
         Ok(RecoveryInfo {
             manual: placed.manual.iter().map(|s| s.to_string()).collect(),
             stored_in: placed.stored_in,
