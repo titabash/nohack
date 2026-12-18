@@ -435,6 +435,20 @@ impl SharedMode {
         Ok(())
     }
 
+    /// 他のパスワードマネージャーから移した項目をまとめて保存し、他の端末には 1 回だけ知らせる。
+    pub fn import_items(&self, items: &[ItemInput]) -> Result<usize, String> {
+        let ctx = self.context()?;
+        let mut saved = 0;
+        let result = {
+            let vault = lock(&self.vault);
+            items.iter().try_for_each(|item| vault.add(&ctx, item, &mut OsRng).map(|_| saved += 1)).map_err(message)
+        };
+        if saved > 0 {
+            self.announce_change(ctx.peers);
+        }
+        result.map(|()| saved)
+    }
+
     /// 項目を変えたことを他の端末に知らせる。待たない（届かなくても、相手の定期の取り込みで追いつく）。
     fn announce_change(&self, peers: Vec<DeviceId>) {
         let mut network = self.network();

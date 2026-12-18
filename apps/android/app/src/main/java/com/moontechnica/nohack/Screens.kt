@@ -1,6 +1,9 @@
 package com.moontechnica.nohack
 
+import android.provider.DocumentsContract
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -41,32 +44,38 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
+import androidx.compose.material.icons.outlined.SaveAlt
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.mobile_core.RecoveryInfo
 
 @Composable
@@ -177,51 +186,92 @@ private fun Feature(icon: ImageVector, title: String, text: String) {
     }
 }
 
+/** 復旧キットを保存する画面。保存は後回しにできる（一覧の上で知らせ続ける）。 */
 @Composable
 fun SharesScreen(model: AppModel, info: RecoveryInfo) {
     val p = LocalPalette.current
-    var confirmed by rememberSaveable { mutableStateOf(false) }
-    val haptics = rememberHaptics()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showShares by rememberSaveable { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    val saveFailed = stringResource(R.string.kit_save_failed)
+    val shareLabel = stringResource(R.string.label_recovery_share)
+    // 保存先は利用者が選ぶ（端末の中・クラウドの保管先など）。アプリは、選ばれた場所に書くだけ。
+    val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        model.pickerClosed()
+        if (uri == null) return@rememberLauncherForActivityResult
+        saving = true
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw java.io.IOException()
+                    out.use { it.write(model.recoveryKit(info).toByteArray(Charsets.UTF_8)) }
+                    true
+                } catch (e: Exception) {
+                    // 書きかけの空のファイルを残さない。
+                    try { DocumentsContract.deleteDocument(context.contentResolver, uri) } catch (e: Exception) { }
+                    false
+                }
+            }
+            saving = false
+            if (ok) model.finishRecovery(saved = true) else model.error = saveFailed
+        }
+    }
     Column(Modifier.fillMaxSize().topGlow(300.dp, 0.5f).safeDrawingPadding()) {
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 20.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Text(stringResource(R.string.shares_title), color = p.text, style = Type.title)
-            Text(stringResource(R.string.shares_text), color = p.muted, style = Type.sub)
-            Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.warn.copy(alpha = 0.12f)).border(1.dp, p.warn.copy(alpha = 0.25f), RoundedCornerShape(14.dp)).padding(12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Icon(Icons.Filled.Warning, null, tint = p.warn, modifier = Modifier.padding(top = 1.dp).size(18.dp))
-                Text(stringResource(R.string.shares_warning), Modifier.weight(1f), color = p.warn, style = Type.foot, fontWeight = FontWeight.Medium)
-            }
-            info.manual.forEachIndexed { index, share ->
-                Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.surface).border(1.dp, p.line, RoundedCornerShape(14.dp)).padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(stringResource(R.string.share_n_of, index + 1, info.manual.size), color = p.faint, style = Type.label)
-                    SelectionContainer { Text(share, color = p.text, style = Type.sub, fontFamily = FontFamily.Monospace) }
+            Text(stringResource(R.string.kit_title), Modifier.semantics { heading() }, color = p.text, style = Type.title)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (info.storedIn.isNotEmpty()) {
+                    Text(
+                        stringResource(R.string.kit_stored_in, info.storedIn.distinct().joinToString(stringResource(R.string.list_separator))),
+                        color = p.muted, style = Type.sub,
+                    )
                 }
+                Text(stringResource(R.string.kit_text), color = p.muted, style = Type.sub)
             }
-        }
-        Column(Modifier.background(p.bg).padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                    .toggleable(confirmed, role = Role.Switch) { haptics.tick(); confirmed = it }.padding(vertical = 4.dp),
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
+                    .toggleable(showShares, role = Role.Button) { showShares = it },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(stringResource(R.string.shares_confirm), Modifier.weight(1f).padding(end = 12.dp), color = p.text, style = Type.sub)
-                Switch(confirmed, null, colors = SwitchDefaults.colors(checkedTrackColor = p.accent, checkedThumbColor = p.onBrand, checkedBorderColor = p.brand, uncheckedTrackColor = p.fill, uncheckedThumbColor = p.muted, uncheckedBorderColor = p.line))
+                Text(stringResource(R.string.kit_show), Modifier.weight(1f), color = p.accent, style = Type.sub, fontWeight = FontWeight.SemiBold)
+                Icon(if (showShares) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown, null, tint = p.accent, modifier = Modifier.size(22.dp))
             }
-            PrimaryButton(stringResource(R.string.continue_), enabled = confirmed) {
-                model.go(Screen.List)
-                model.refresh()
+            if (showShares) {
+                info.manual.forEachIndexed { index, share ->
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.surface).border(1.dp, p.line, RoundedCornerShape(14.dp)).padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(stringResource(R.string.share_n_of, index + 1, info.manual.size), color = p.faint, style = Type.label)
+                        SelectionContainer { Text(share, color = p.text, style = Type.sub, fontFamily = FontFamily.Monospace) }
+                        SecondaryButton(stringResource(R.string.copy), icon = Icons.Outlined.ContentCopy) { model.copy(share, shareLabel, 60) }
+                    }
+                }
+                SecondaryButton(stringResource(R.string.kit_written)) { model.finishRecovery(saved = true) }
             }
+        }
+        Column(Modifier.background(p.bg).padding(horizontal = 20.dp).padding(top = 12.dp, bottom = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            PrimaryButton(stringResource(R.string.kit_save), icon = Icons.Outlined.SaveAlt, enabled = !saving, loading = saving) {
+                // 保存先を選ぶ画面（OS）へ移っている間は、すぐには施錠しない（期限つき。MainActivity）。
+                model.pickerOpening()
+                try {
+                    saver.launch(KIT_FILE_NAME)
+                } catch (e: Exception) {
+                    model.pickerClosed()
+                    model.error = saveFailed
+                }
+            }
+            LinkButton(stringResource(R.string.later), enabled = !saving) { model.finishRecovery(saved = false) }
         }
     }
 }
+
+/** 復旧キットを保存するときの、ファイルの名前。 */
+private const val KIT_FILE_NAME = "NoHack-recovery-kit.txt"
 
 // 解錠・復旧
 
@@ -262,6 +312,7 @@ fun RecoverScreen(model: AppModel) {
                 Bullet(stringResource(R.string.recover_bullet_new))
             }
             ShareField(stringResource(R.string.share_first), stringResource(R.string.share_hint), first) { first = it }
+            Text(stringResource(R.string.share_first_note), Modifier.padding(start = 6.dp), color = p.faint, style = Type.foot)
             ShareField(stringResource(R.string.share_second), stringResource(R.string.share_second_hint), second) { second = it }
         }
         Box(Modifier.padding(horizontal = 20.dp).padding(top = 8.dp, bottom = 16.dp)) {
@@ -281,7 +332,7 @@ private fun ShareField(label: String, placeholder: String, value: String, change
             if (value.isEmpty()) Text(placeholder, color = p.faint, style = Type.body)
             BasicTextField(
                 value, change, Modifier.fillMaxWidth().semantics { contentDescription = label },
-                textStyle = Type.body.copy(color = p.text, fontFamily = FontFamily.Monospace), cursorBrush = SolidColor(p.accent), maxLines = 4,
+                textStyle = Type.body.copy(color = p.text, fontFamily = FontFamily.Monospace), cursorBrush = SolidColor(p.accent), maxLines = 6,
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii),
             )
         }

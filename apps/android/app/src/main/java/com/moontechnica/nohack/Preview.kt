@@ -42,7 +42,11 @@ internal fun showPreview(context: Context, name: String, model: AppModel, approv
         Item(id, title, user, url, totp, passkey, brandIcon(url), icon)
 
     when (name) {
-        "list-empty" -> model.preview(Screen.List, emptyList())
+        "list-empty" -> {
+            model.preview(Screen.List, emptyList())
+            // 共有の区画があると空の案内は出ないので、共有はまだ始めていない状態にする。
+            shared.preview(SharedStage.Off)
+        }
         "list" -> model.preview(Screen.List, previewItems(context))
         "list-long" -> model.preview(
             Screen.List,
@@ -74,9 +78,28 @@ internal fun showPreview(context: Context, name: String, model: AppModel, approv
             shared.preview(SharedStage.Ready, open = true, sample = sample)
             shared.previewDetail(sample[0], fail = SharedFailure("password:${sample[0].id}", context.getString(R.string.preview_shared_offline)))
         }
+        // ほかのパスワードマネージャーからの移行（ファイルは読まない。読んだ結果は見本）。
+        "import" -> {
+            model.preview(Screen.List, previewItems(context))
+            model.previewImport(ImportStep.Pick, expanded = 0)
+        }
+        "import-preview" -> {
+            model.preview(Screen.List, previewItems(context))
+            shared.preview(SharedStage.Ready, open = true, sample = previewSharedItems(context))
+            model.previewImport(ImportStep.Preview(previewImport(context)))
+        }
+        "import-preview-phone" -> {
+            model.preview(Screen.List, previewItems(context))
+            model.previewImport(ImportStep.Preview(previewImport(context)))
+        }
+        "import-done" -> {
+            model.preview(Screen.List, previewItems(context))
+            model.previewImport(ImportStep.Done(130))
+        }
         "setup" -> model.preview(Screen.Setup)
         "locked" -> model.preview(Screen.Locked)
         "recover" -> model.preview(Screen.Recover)
+        "recovery-banner" -> model.preview(Screen.List, previewItems(context), pending = true)
         "loading" -> model.preview(Screen.Loading)
         "shares" -> model.preview(
             Screen.Shares(
@@ -84,7 +107,6 @@ internal fun showPreview(context: Context, name: String, model: AppModel, approv
                     listOf(
                         "nhr1-sample-7f3k-q9d2-m4xw-8hzt-c6vb-2nrp-5jya-w0eg-kd81-tq7s",
                         "nhr1-sample-b2mx-4wqe-9r7c-h5ty-u8ip-3asd-6fgh-j1kl-z0xc-vb9n",
-                        "nhr1-sample-p0oi-u9yt-r8ew-q7as-d6fg-h5jk-l4zx-c3vb-n2mq-w1er",
                     ),
                     emptyList(), "manual",
                 ),

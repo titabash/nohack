@@ -41,26 +41,35 @@
     <string name="feature_device_title">Keys never leave this device</string>
     <string name="feature_device_text">Protected by the device keystore and never exported.</string>
     <string name="feature_recovery_title">Ready for a new phone</string>
-    <string name="feature_recovery_text">Write down recovery shares and keep them in separate places.</string>
+    <string name="feature_recovery_text">Save a recovery kit so you can get back in on a new device.</string>
     <string name="preparing">Setting up…</string>
     <string name="get_started">Get started</string>
 
-    <!-- 復旧断片 -->
-    <string name="shares_title">Write down your recovery shares</string>
-    <string name="shares_text">If you lose this device, these shares let you recover. Write them on paper and keep them in separate places.</string>
-    <string name="shares_warning">Once you close this screen, you can\'t see them again.</string>
+    <!-- 復旧キット -->
+    <string name="kit_title">Save your recovery kit</string>
+    <string name="kit_text">You\'ll need it to reopen your vault if you lose this device. Save it as a file or print it, and keep it where nobody else can see it.</string>
+    <string name="kit_stored_in">Part of your recovery data is saved in %1$s. This recovery kit is the rest.</string>
+    <string name="kit_save">Save recovery kit</string>
+    <string name="kit_show">Show on screen and write it down</string>
+    <string name="copy">Copy</string>
+    <string name="kit_written">I\'ve written it down</string>
+    <string name="later">Later</string>
+    <string name="kit_saved">Recovery kit saved.</string>
+    <string name="kit_save_failed">Couldn\'t save the recovery kit. Try a different place.</string>
+    <string name="label_recovery_share">Recovery share</string>
+    <string name="recovery_pending_title">Recovery isn\'t set up yet</string>
+    <string name="recovery_pending_text">If you lose this device now, you can\'t get your passwords back.</string>
     <string name="share_n_of">Share %1$d of %2$d</string>
-    <string name="shares_confirm">I\'ve written them all down and will keep them apart</string>
-    <string name="continue_">Continue</string>
 
     <!-- ロック・復旧 -->
     <string name="waiting_verification">Waiting for verification…</string>
-    <string name="recover_link">Can\'t unlock? Use your recovery shares</string>
+    <string name="recover_link">Can\'t unlock? Use your recovery kit</string>
     <string name="recover_title">Recover</string>
-    <string name="recover_text">Reopen this device\'s vault with the recovery shares you wrote down.</string>
-    <string name="recover_bullet_old">Your old shares will stop working.</string>
-    <string name="recover_bullet_new">You\'ll get new shares instead.</string>
+    <string name="recover_text">Reopen this device\'s vault with the recovery kit you saved.</string>
+    <string name="recover_bullet_old">Your old recovery kit will stop working.</string>
+    <string name="recover_bullet_new">You\'ll get a new one instead.</string>
     <string name="share_first">First share</string>
+    <string name="share_first_note">You can paste the whole recovery kit as it is.</string>
     <string name="share_second">Second share</string>
     <string name="share_second_hint">Not needed if it\'s still on this device</string>
     <string name="recovering">Recovering…</string>
@@ -301,4 +310,69 @@
     <string name="update_text">A new version of NoHack is ready. Tap to install.</string>
     <string name="update_downloading">Downloading the update…</string>
     <string name="update_failed">Couldn\'t install the update. Tap to try again.</string>
+    <!-- ほかのパスワードマネージャーからの移行 -->
+    <string name="import_entry">Move from another password manager</string>
+    <string name="import_bar_title">Import</string>
+    <string name="more_menu">More</string>
+    <string name="import_title">Move from another password manager</string>
+    <string name="import_text">Choose the file you exported from the product you use now. The format is detected automatically.</string>
+    <string name="import_on_device">The file is read only on this phone. It isn\'t sent anywhere, and it isn\'t copied into NoHack.</string>
+    <string name="import_sources_label">How to export</string>
+    <string name="import_choose_file">Choose a file</string>
+    <string name="import_formats">CSV, JSON, 1PUX or zip</string>
+    <string name="import_reading">Reading…</string>
+    <string name="import_read_failed">Couldn\'t read the file. Choose it again.</string>
+    <string name="import_too_large">The file is too large. Choose an export file.</string>
+    <string name="import_source_google">Google Password Manager / Chrome</string>
+    <string name="import_source_other">Other (CSV)</string>
+    <string name="import_source_apple">Apple Passwords / Safari</string>
+    <string name="import_steps_google">On this phone, open Settings → Passwords &amp; accounts → Google, then tap the gear and Export passwords. In Chrome, it\'s Settings → Google Password Manager → Settings → Export passwords. The file is saved to Downloads.</string>
+    <string name="import_steps_1password">In the 1Password app on your computer, choose File → Export, pick your account and export as 1PUX. Then move the file to this phone.</string>
+    <string name="import_steps_bitwarden">In Bitwarden, open Settings → Vault → Export vault (on a computer: Tools → Export vault) and choose the .json format (not the encrypted one).</string>
+    <string name="import_steps_apple">In the Passwords app on your Mac, choose File → Export All Passwords to File. Then move the file to this phone.</string>
+    <string name="import_steps_firefox">In Firefox on your computer, type about:logins in the address bar, then choose … → Export passwords. Then move the file to this phone.</string>
+    <string name="import_steps_lastpass">In your LastPass vault, choose Advanced options → Export and save the CSV.</string>
+    <string name="import_steps_dashlane">In Dashlane, use Settings → Export data and export as CSV (you can choose the zip as is).</string>
+    <string name="import_steps_proton">In Proton Pass, open Settings → Export and choose an unencrypted format (CSV or JSON).</string>
+    <string name="import_steps_keepassxc">In KeePassXC, choose Database → Export → CSV File.</string>
+    <string name="import_steps_other">Most products can export a CSV. It can be read if the first row has headings such as name, url, username and password.</string>
+    <plurals name="import_read_title">
+        <item quantity="one">Read %2$d item from %1$s</item>
+        <item quantity="other">Read %2$d items from %1$s</item>
+    </plurals>
+    <string name="import_stat_new">New</string>
+    <string name="import_stat_existing">Already here</string>
+    <string name="import_stat_totp">With 2FA</string>
+    <plurals name="import_skipped">
+        <item quantity="one">%1$d entry that isn\'t a login or note (card, address, …) won\'t be imported.</item>
+        <item quantity="other">%1$d entries that aren\'t logins or notes (cards, addresses, …) won\'t be imported.</item>
+    </plurals>
+    <plurals name="import_merged">
+        <item quantity="one">%1$d duplicate within the file was merged.</item>
+        <item quantity="other">%1$d duplicates within the file were merged.</item>
+    </plurals>
+    <string name="import_include_duplicates">Also import items that already exist (same site and username) as separate items</string>
+    <string name="import_destination">Import to</string>
+    <string name="import_dest_phone">This phone</string>
+    <string name="import_dest_phone_text">Only on this phone</string>
+    <string name="import_dest_shared">Shared with your computer</string>
+    <string name="import_dest_shared_text">Visible on this phone and your computer</string>
+    <string name="import_dest_shared_locked">Locked. Open it in the list first.</string>
+    <string name="import_exists">Already here</string>
+    <string name="import_note">Note</string>
+    <plurals name="import_more">
+        <item quantity="one">and %1$d more</item>
+        <item quantity="other">and %1$d more</item>
+    </plurals>
+    <string name="import_choose_another">Choose another file</string>
+    <plurals name="import_commit">
+        <item quantity="one">Import %1$d item</item>
+        <item quantity="other">Import %1$d items</item>
+    </plurals>
+    <plurals name="import_done">
+        <item quantity="one">Imported %1$d item</item>
+        <item quantity="other">Imported %1$d items</item>
+    </plurals>
+    <string name="import_done_warning">The exported file contains your passwords in plain text. Delete it from Downloads (or wherever you saved it), and from the trash too. Keep your old password manager\'s data until you\'ve checked everything works in NoHack.</string>
+    <string name="import_go_to_items">Go to items</string>
 </resources>

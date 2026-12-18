@@ -47,6 +47,8 @@ import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.Laptop
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.Pin
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Search
@@ -151,6 +153,28 @@ private fun AutofillSetupCard() {
     }
 }
 
+/** 復旧キットをまだ保存していないときの知らせ。押すと、新しい復旧キットを出す。 */
+@Composable
+private fun RecoveryCard(model: AppModel) {
+    val p = LocalPalette.current
+    val shape = RoundedCornerShape(14.dp)
+    Row(
+        Modifier.padding(horizontal = 20.dp).padding(top = 8.dp).fillMaxWidth().clip(shape).background(p.warn.copy(alpha = 0.12f)).border(1.dp, p.warn.copy(alpha = 0.25f), shape)
+            .clickable(enabled = !model.busy, role = Role.Button) { model.renewRecovery() }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(p.warn.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) {
+            Icon(Icons.Filled.Warning, null, tint = p.warn, modifier = Modifier.size(20.dp))
+        }
+        Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(stringResource(R.string.recovery_pending_title), color = p.warn, style = Type.sub, fontWeight = FontWeight.SemiBold)
+            Text(stringResource(R.string.recovery_pending_text), color = p.muted, style = Type.foot)
+        }
+        Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = p.muted, modifier = Modifier.size(22.dp))
+    }
+}
+
 /** 新しい版があれば、更新の案内を出す。押すと APK を取って、Android の確認画面を出す。 */
 @Composable
 private fun UpdateCard() {
@@ -212,6 +236,11 @@ fun ListScreen(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
     val p = LocalPalette.current
     var query by remember { mutableStateOf("") }
 
+    // ほかのパスワードマネージャーからの移行。
+    model.importFlow?.let { flow ->
+        ImportScreen(model, shared, flow)
+        return
+    }
     // 書きかけは AppModel が持つ（裏に回って施錠されても残り、解錠するとここへ戻る）。
     model.draft?.let { draft ->
         EditScreen(model, remember(model) { LocalEditStore(model) }, draft) { model.endDraft() }
@@ -246,7 +275,9 @@ fun ListScreen(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
                 shared.lock()
             }
             BoxIconButton(Icons.Outlined.Add, stringResource(R.string.add_item), filled = true) { model.startDraft(null) }
+            MoreMenu(model)
         }
+        if (model.recoveryPending) RecoveryCard(model)
         AutofillSetupCard()
         UpdateCard()
 
@@ -257,6 +288,7 @@ fun ListScreen(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
                 Text(stringResource(R.string.list_empty_title), Modifier.padding(top = 40.dp), color = p.text, fontSize = 20.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold)
                 Text(stringResource(R.string.list_empty_text), Modifier.padding(top = 6.dp, start = 32.dp, end = 32.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
                 PrimaryButton(stringResource(R.string.add_first_item), Modifier.padding(top = 28.dp).widthIn(max = 260.dp), icon = Icons.Outlined.Add) { model.startDraft(null) }
+                ImportLink(Modifier.padding(top = 8.dp, start = 24.dp, end = 24.dp)) { model.startImport() }
             }
         } else {
             SearchField(query, { query = it }, Modifier.padding(horizontal = 20.dp).padding(top = 6.dp))
@@ -289,6 +321,23 @@ fun ListScreen(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
                     }
                 }
             }
+        }
+    }
+}
+
+/** 右上の「そのほか」のメニュー（移行など）。 */
+@Composable
+private fun MoreMenu(model: AppModel) {
+    val p = LocalPalette.current
+    var open by remember { mutableStateOf(false) }
+    Box {
+        BoxIconButton(Icons.Outlined.MoreVert, stringResource(R.string.more_menu)) { open = true }
+        DropdownMenu(open, { open = false }, containerColor = p.fill, shape = RoundedCornerShape(14.dp)) {
+            DropdownMenuItem(
+                { Text(stringResource(R.string.import_entry)) },
+                leadingIcon = { Icon(Icons.Outlined.FileOpen, null, tint = p.muted) },
+                onClick = { open = false; model.startImport() },
+            )
         }
     }
 }

@@ -245,6 +245,8 @@ enum Screen {
     /// 復旧の守りやバックアップの状態。
     Settings,
     Edit(Option<Item>),
+    /// 他のパスワードマネージャーからの移行。
+    Import,
 }
 
 #[derive(Clone, Copy)]
@@ -294,8 +296,8 @@ impl Ctx {
             }
             let places = unique.join(list_sep());
             self.notice.set(Some(tr!(
-                "復旧の準備ができました（保存先: {places}）。控えるものはありません。iCloud キーチェーンを使っている場合は、システム設定で有効になっていることを確かめてください。",
-                "Recovery is set up (saved to {places}). Nothing to write down. If you use iCloud Keychain, make sure it's turned on in System Settings.",
+                "復旧の準備ができました（保存先: {places}）。保存するものはありません。iCloud キーチェーンを使っている場合は、システム設定で有効になっていることを確かめてください。",
+                "Recovery is set up (saved to {places}). Nothing to save. If you use iCloud Keychain, make sure it's turned on in System Settings.",
                 places = places
             )));
         } else {
@@ -603,52 +605,125 @@ fn PairingScreen() -> impl IntoView {
     }
 }
 
+/// 復旧キットの画面。控える断片が残ったときに出す。
+///
+/// ここで利用者を止めない: 保存は 1 回押すだけ、後回しにもできる。後回しにしても、一覧の知らせから
+/// 復旧鍵を作り直して、新しいキットを出せる。
 #[component]
 fn Shares(info: RecoveryInfo) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
-    let confirmed = RwSignal::new(false);
+    ctx.refresh_cloud();
     let count = info.manual.len();
-    let stored = info.stored_in.join(list_sep());
+    #[derive(Serialize)]
+    struct KitArgs {
+        manual: Vec<String>,
+        stored_in: Vec<String>,
+    }
+    #[derive(Serialize)]
+    struct TextArgs {
+        text: String,
+    }
+    let kit = KitArgs { manual: info.manual.clone(), stored_in: info.stored_in.clone() };
+    let save = move |_| {
+        let args = KitArgs { manual: kit.manual.clone(), stored_in: kit.stored_in.clone() };
+        ctx.run("save_recovery_kit", args, move |saved: bool| {
+            if saved {
+                ctx.go(Screen::List);
+                ctx.refresh_cloud();
+                ctx.notice.set(Some(tr!(
+                    "復旧キットを保存しました。他人に見られない場所に置いてください。",
+                    "Recovery kit saved. Keep it where nobody else can see it."
+                ).to_string()));
+            }
+        })
+    };
+    let wrote_down = move |_| {
+        ctx.run("confirm_recovery", NoArgs {}, move |_: ()| {
+            ctx.go(Screen::List);
+            ctx.refresh_cloud();
+        })
+    };
+    // 後回しにしてよい。一覧に「復旧の備えがまだです」が出続け、そこから作り直して保存できる。
+    let later = move |_| {
+        ctx.go(Screen::List);
+        ctx.refresh_cloud();
+    };
+    let connect = move |account: AccountStatus| {
+        ctx.notice.set(Some(tr!(
+            "ブラウザが開きます。{name}でサインインし、アクセスを許可してください。",
+            "Your browser will open. Sign in to your {name} and allow access.",
+            name = account.name
+        )));
+        ctx.run("cloud_connect", AccountArgs { account: account.id }, move |info: RecoveryInfo| {
+            ctx.show_recovery(info);
+            ctx.refresh_cloud();
+        });
+    };
     view! {
         <div class="panel">
-            <div class="page-head"><h1>{tr!("復旧断片を控えてください", "Write down your recovery shares")}</h1></div>
+            <div class="page-head"><h1>{tr!("復旧キットを保存", "Save your recovery kit")}</h1></div>
             <p class="hint">
-                {if stored.is_empty() {
-                    tr!("下の {count} 個を控えてください。", "Write down the {count} shares below. ", count = count)
-                } else {
-                    tr!(
-                        "復旧断片は「{stored}」に 1 個ずつ保存しました。残りの {count} 個を控えてください。",
-                        "A recovery share is saved in each of: {stored}. Write down the other {count}. ",
-                        stored = stored,
-                        count = count
-                    )
-                }}
                 {tr!(
-                    "端末を失ったときは、この断片で復旧します。別々の場所に保管してください。",
-                    "If you lose this device, you'll use them to recover. Keep them in separate places."
+                    "端末を失ったときに、Vault を開き直すためのものです。ファイルに保存して、他人に見られない場所に置いてください。",
+                    "This lets you reopen your vault if you lose this device. Save it as a file and keep it where nobody else can see it."
                 )}
             </p>
-            <div class="callout warn">{icon("alert")}<span>{tr!("この画面を閉じると、二度と表示できません。", "Once you close this screen, you can't see them again.")}</span></div>
-            {info
-                .manual
-                .into_iter()
-                .enumerate()
-                .map(|(i, share)| {
+            <button class="big primary" disabled=move || ctx.busy.get() on:click=save>
+                {icon("download")}{tr!("復旧キットを保存…", "Save recovery kit…")}
+            </button>
+            {move || {
+                let offered = ctx.cloud.get().map(|found| cloud_summary(&found).1).unwrap_or_default();
+                offered.into_iter().map(|account| {
+                    let name = account.name.clone();
                     view! {
-                        <div class="share">
-                            <span>{tr!("断片 {n} / {count}", "Share {n} of {count}", n = i + 1, count = count)}</span>
-                            <code>{share}</code>
-                        </div>
+                        <button class="option slim" disabled=move || ctx.busy.get() on:click=move |_| connect(account.clone())>
+                            {icon("shield")}
+                            <span class="option-text">
+                                <strong>{tr!("{name}に預ける", "Store a share in your {name}", name = name)}</strong>
+                                <span>{tr!("保存するものが減ります。2 つ接続すると、何も保存しなくて済みます。", "Leaves less for you to keep. Connect two and there's nothing to keep.")}</span>
+                            </span>
+                            {icon("chev-right")}
+                        </button>
                     }
-                })
-                .collect_view()}
-            <label class="check">
-                <input type="checkbox" on:change:target=move |ev| confirmed.set(ev.target().checked()) />
-                <span>{tr!("全て控えて、別々の場所に保管します", "I've written them all down and will keep them in separate places")}</span>
-            </label>
+                }).collect_view()
+            }}
+            {move || (ctx.backup.get() == "off").then(|| view! {
+                <div class="callout">{icon("alert")}<span>{tr!(
+                    "バックアップの保存先がまだありません。端末ごと失ったときに備えるには、設定でバックアップの保存先も選んでください。",
+                    "No backup location is set. To be ready for losing this device, also choose one in Settings."
+                )}</span></div>
+            })}
+            <details class="more">
+                <summary>{tr!("画面に表示して書き写す", "Show on screen to write down")}</summary>
+                {info
+                    .manual
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, share)| {
+                        let text = share.clone();
+                        view! {
+                            <div class="share">
+                                <span>{tr!("断片 {n} / {count}", "Share {n} of {count}", n = i + 1, count = count)}</span>
+                                <code>{share}</code>
+                                <button type="button" disabled=move || ctx.busy.get() on:click=move |_| {
+                                    ctx.run("copy_recovery", TextArgs { text: text.clone() }, move |_: ()| {
+                                        ctx.notice.set(Some(tr!("コピーしました。しばらくするとクリップボードから消えます。", "Copied. It will be cleared from the clipboard shortly.").to_string()))
+                                    })
+                                }>{tr!("コピー", "Copy")}</button>
+                            </div>
+                        }
+                    })
+                    .collect_view()}
+                <button type="button" disabled=move || ctx.busy.get() on:click=wrote_down>{tr!("控えました", "I've written them down")}</button>
+            </details>
             <div class="actions">
-                <button class="big primary" disabled=move || !confirmed.get() on:click=move |_| ctx.go(Screen::List)>
-                    {tr!("続ける", "Continue")}
+                <button class="link" type="button" on:click=later>
+                    {move || if ctx.shared.get() {
+                        // 多端末モードでは、まだ復旧鍵を作り直せない。後回しにすると、このキットは出し直せない。
+                        tr!("保存せずに続ける（多端末モードでは、あとから出し直せません）", "Continue without saving (it can't be shown again in multi-device mode)")
+                    } else {
+                        tr!("あとで", "Later")
+                    }}
                 </button>
             </div>
         </div>
@@ -712,7 +787,7 @@ fn Recover() -> impl IntoView {
                     device = pad(platform().0)
                 )}
             </p>
-            <Field label=tr!("復旧断片（1 個目）", "Recovery share 1") value=first placeholder="nhr1-…" focus=true />
+            <Field label=tr!("復旧キットの中身、または復旧断片（そのまま貼り付けられます）", "Recovery kit contents, or a recovery share (paste as is)") value=first placeholder="nhr1-…" focus=true />
             <Field
                 label=tr!("復旧断片（2 個目。この端末に保存した断片が残っていれば不要）", "Recovery share 2 (not needed if one is still saved on this device)")
                 value=second
@@ -748,7 +823,7 @@ fn Restore() -> impl IntoView {
                     device = pad(platform().0)
                 )}
             </p>
-            <Field label=tr!("復旧断片（控えている場合）", "Recovery share (if you wrote one down)") value=first placeholder="nhr1-…" />
+            <Field label=tr!("復旧キットの中身、または復旧断片（保存している場合）", "Recovery kit contents, or a recovery share (if you saved one)") value=first placeholder="nhr1-…" />
             <Field label=tr!("復旧断片（2 個目）", "Recovery share 2") value=second placeholder="nhr1-…" />
             <div class="actions"><button class="primary big" type="submit" disabled=move || ctx.busy.get()>{tr!("復元する", "Restore")}</button></div>
         </form>
@@ -773,6 +848,9 @@ struct CloudStatus {
     /// 読めない項目の数。
     #[serde(default)]
     damaged: usize,
+    /// 控える復旧断片があるのに、まだ控えていない。
+    #[serde(default)]
+    unsaved: bool,
 }
 
 #[derive(Serialize)]
@@ -808,6 +886,19 @@ fn RecoveryStrength() -> impl IntoView {
             name = account.name
         )));
         ctx.run("cloud_connect", AccountArgs { account: account.id }, move |info: RecoveryInfo| {
+            ctx.show_recovery(info);
+            ctx.refresh_cloud();
+        });
+    };
+    // キットをなくしたときなどに、復旧鍵を作り直して新しいキットを出す。前のキットが使えなくなるので 2 回押す。
+    let confirm_remake = RwSignal::new(false);
+    let remake_kit = move |_| {
+        if !confirm_remake.get_untracked() {
+            confirm_remake.set(true);
+            return;
+        }
+        confirm_remake.set(false);
+        ctx.run("refresh_recovery", NoArgs {}, move |info: RecoveryInfo| {
             ctx.show_recovery(info);
             ctx.refresh_cloud();
         });
@@ -857,8 +948,8 @@ fn RecoveryStrength() -> impl IntoView {
                     "pill warn",
                     tr!("標準", "Standard"),
                     tr!(
-                        "1 つのクラウドに保存しています。別の会社のアカウントをもう 1 つ足すと、控える断片が要らなくなり、より安全になります。",
-                        "Saved in one cloud. Add an account from another company and you'll have nothing to write down, and it's safer."
+                        "1 つのクラウドに保存しています。別の会社のアカウントをもう 1 つ足すと、復旧キットが要らなくなり、より安全になります。",
+                        "Saved in one cloud. Add an account from another company and you won't need a recovery kit, and it's safer."
                     ),
                 )
             } else {
@@ -866,11 +957,13 @@ fn RecoveryStrength() -> impl IntoView {
                     "pill",
                     tr!("クラウドなし", "No cloud"),
                     tr!(
-                        "クラウドには保存していません。足りない分は、控えた復旧断片で復旧します。",
-                        "Nothing is saved in the cloud. You'll recover with the shares you wrote down."
+                        "クラウドには保存していません。保存した復旧キットで復旧します。",
+                        "Nothing is saved in the cloud. You'll recover with the recovery kit you saved."
                     ),
                 )
             };
+            // 復旧キットが要る預け方か（iCloud キーチェーンがなく、提供元の違うクラウドが 2 つない）。
+            let needs_kit = !found.apple && clouds < 2;
             view! {
                 <section class="card">
                     <div class="card-head"><span class="chip">{icon("shield")}</span><h2>{tr!("復旧の守り", "Recovery protection")}</h2><span class=pill_class>{pill}</span></div>
@@ -902,9 +995,18 @@ fn RecoveryStrength() -> impl IntoView {
                         }
                     }).collect_view())}
                     <p class="hint">{tr!(
-                        "接続を足したり解除したりすると、復旧断片は作り直されます。控えてある断片は、使えなくなります。",
-                        "Connecting or disconnecting an account makes new recovery shares. Any shares you wrote down before stop working."
+                        "接続を足したり解除したりすると、復旧断片は作り直されます。前に保存した復旧キットは、使えなくなります。",
+                        "Connecting or disconnecting an account makes new recovery shares. A recovery kit you saved before stops working."
                     )}</p>
+                    {needs_kit.then(|| view! {
+                        <button class="link" type="button" disabled=move || ctx.busy.get() on:click=remake_kit>
+                            {move || if confirm_remake.get() {
+                                tr!("もう一度押すと作り直し（前のキットは使えなくなります）", "Click again to make a new one (the old kit stops working)")
+                            } else {
+                                tr!("復旧キットを作り直す", "Make a new recovery kit")
+                            }}
+                        </button>
+                    })}
                 </section>
             }
             .into_any()
@@ -1169,6 +1271,331 @@ fn UpdatesCard() -> impl IntoView {
     }
 }
 
+/// 移行元の製品と、書き出しの手順。
+struct ImportSource {
+    name: &'static str,
+    site: &'static str,
+    steps: &'static str,
+}
+
+fn import_sources() -> Vec<ImportSource> {
+    vec![
+        ImportSource {
+            name: "1Password",
+            site: "https://1password.com",
+            steps: tr!(
+                "1Password のアプリで「ファイル」→「書き出す」を開き、アカウントを選んで「1PUX」で書き出します。",
+                "In the 1Password app, choose File → Export, pick your account and export as 1PUX."
+            ),
+        },
+        ImportSource {
+            name: "Bitwarden",
+            site: "https://bitwarden.com",
+            steps: tr!(
+                "Bitwarden で「ツール」→「保管庫のエクスポート」を開き、形式に「.json」（暗号化なし）を選びます。",
+                "In Bitwarden, open Tools → Export vault and choose the .json format (not the encrypted one)."
+            ),
+        },
+        ImportSource {
+            name: "Chrome / Edge / Brave",
+            site: "https://google.com",
+            steps: tr!(
+                "Chrome で「設定」→「自動入力とパスワード」→「Google パスワード マネージャー」→「設定」→「パスワードをエクスポート」を選びます。Edge は「設定」→「パスワード」の「…」→「パスワードのエクスポート」です。",
+                "In Chrome, go to Settings → Autofill and passwords → Google Password Manager → Settings → Export passwords. In Edge, open Settings → Passwords, then … → Export passwords."
+            ),
+        },
+        ImportSource {
+            name: tr!("Apple のパスワード / Safari", "Apple Passwords / Safari"),
+            site: "https://apple.com",
+            steps: tr!(
+                "Mac の「パスワード」アプリで「ファイル」→「すべてのパスワードをファイルに書き出す」を選びます。",
+                "In the Passwords app on your Mac, choose File → Export All Passwords to File."
+            ),
+        },
+        ImportSource {
+            name: "Firefox",
+            site: "https://firefox.com",
+            steps: tr!(
+                "Firefox でアドレスバーに about:logins と入れ、右上の「…」→「パスワードをエクスポート」を選びます。",
+                "In Firefox, type about:logins in the address bar, then choose … → Export passwords."
+            ),
+        },
+        ImportSource {
+            name: "LastPass",
+            site: "https://lastpass.com",
+            steps: tr!(
+                "LastPass の保管庫で「詳細オプション」→「エクスポート」を選び、CSV を保存します。",
+                "In your LastPass vault, choose Advanced options → Export and save the CSV."
+            ),
+        },
+        ImportSource {
+            name: "Dashlane",
+            site: "https://dashlane.com",
+            steps: tr!(
+                "Dashlane の「設定」→「データのエクスポート」で CSV を書き出します（zip のまま選べます）。",
+                "In Dashlane, use Settings → Export data and export as CSV (you can choose the zip as is)."
+            ),
+        },
+        ImportSource {
+            name: "Proton Pass",
+            site: "https://proton.me",
+            steps: tr!(
+                "Proton Pass の「設定」→「エクスポート」で、暗号化しない形式（CSV または JSON）を選びます。",
+                "In Proton Pass, open Settings → Export and choose an unencrypted format (CSV or JSON)."
+            ),
+        },
+        ImportSource {
+            name: "KeePassXC",
+            site: "https://keepassxc.org",
+            steps: tr!(
+                "KeePassXC で「データベース」→「エクスポート」→「CSV ファイル」を選びます。",
+                "In KeePassXC, choose Database → Export → CSV File."
+            ),
+        },
+        ImportSource {
+            name: tr!("そのほか（CSV）", "Other (CSV)"),
+            site: "",
+            steps: tr!(
+                "多くの製品は CSV で書き出せます。1 行目に「name」「url」「username」「password」などの見出しがあれば読めます。",
+                "Most products can export a CSV. It can be read if the first row has headings such as name, url, username and password."
+            ),
+        },
+    ]
+}
+
+#[derive(Clone, Deserialize)]
+struct ImportPreview {
+    source_label: String,
+    total: usize,
+    duplicates: usize,
+    skipped: usize,
+    merged: usize,
+    with_totp: usize,
+    samples: Vec<ImportSample>,
+}
+
+#[derive(Clone, Deserialize)]
+struct ImportSample {
+    title: String,
+    username: String,
+    host: String,
+    duplicate: bool,
+}
+
+#[derive(Clone)]
+enum ImportStep {
+    Pick,
+    Reading,
+    Preview(ImportPreview),
+    Done(usize),
+}
+
+/// ファイルの中身を読む。
+async fn read_file(file: web_sys::File) -> Result<Vec<u8>, String> {
+    let buffer = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
+        .await
+        .map_err(|_| tr!("ファイルを読めませんでした。", "Couldn't read the file.").to_string())?;
+    Ok(js_sys::Uint8Array::new(&buffer).to_vec())
+}
+
+#[component]
+fn Import() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let step = RwSignal::new(ImportStep::Pick);
+    let chosen = RwSignal::new(None::<usize>);
+    let include_duplicates = RwSignal::new(false);
+    let dragging = RwSignal::new(false);
+    let input = NodeRef::<leptos::html::Input>::new();
+
+    let start = move |file: web_sys::File| {
+        step.set(ImportStep::Reading);
+        ctx.error.set(None);
+        spawn_local(async move {
+            #[derive(Serialize)]
+            struct Args {
+                data: Vec<u8>,
+            }
+            let result = match read_file(file).await {
+                Ok(data) => invoke::<ImportPreview>("import_preview", &Args { data }).await,
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(preview) => {
+                    include_duplicates.set(false);
+                    step.set(ImportStep::Preview(preview));
+                }
+                Err(e) => {
+                    step.set(ImportStep::Pick);
+                    ctx.error.set(Some(e));
+                }
+            }
+            // 同じファイルを選び直しても読み直せるように、選んだファイルを外す。
+            if let Some(el) = input.get_untracked() {
+                el.set_value("");
+            }
+        });
+    };
+    let on_pick = move |ev: leptos::ev::Event| {
+        let el: web_sys::HtmlInputElement = event_target(&ev);
+        if let Some(file) = el.files().and_then(|f| f.get(0)) {
+            start(file);
+        }
+    };
+    let on_drop = move |ev: leptos::ev::DragEvent| {
+        ev.prevent_default();
+        dragging.set(false);
+        if let Some(file) = ev.data_transfer().and_then(|d| d.files()).and_then(|f| f.get(0)) {
+            start(file);
+        }
+    };
+    let cancel = move |_| {
+        spawn_local(async { let _ = invoke::<()>("import_cancel", &NoArgs {}).await; });
+        step.set(ImportStep::Pick);
+    };
+    let commit = move |_| {
+        #[derive(Serialize)]
+        struct Args {
+            include_duplicates: bool,
+        }
+        ctx.run("import_commit", Args { include_duplicates: include_duplicates.get_untracked() }, move |count: usize| {
+            step.set(ImportStep::Done(count))
+        });
+    };
+    let leave = move |_| {
+        spawn_local(async { let _ = invoke::<()>("import_cancel", &NoArgs {}).await; });
+        ctx.go(Screen::List)
+    };
+
+    view! {
+        <div class="panel import">
+            <div class="page-head">
+                <button class="ghost" type="button" aria-label=tr!("戻る", "Back") title=tr!("戻る", "Back") on:click=leave>{icon("chev-left")}</button>
+                <h1>{tr!("ほかのパスワードマネージャーから移行", "Move from another password manager")}</h1>
+            </div>
+            {move || match step.get() {
+                ImportStep::Pick | ImportStep::Reading => {
+                    let reading = matches!(step.get(), ImportStep::Reading);
+                    view! {
+                        <p class="hint">{tr!(
+                            "いま使っている製品で書き出したファイルを選んでください。形式は自動で見分けます。",
+                            "Choose the file you exported from the product you use now. The format is detected automatically."
+                        )}</p>
+                        <div class="sources">
+                            {import_sources().into_iter().enumerate().map(|(i, source)| {
+                                let brand = brand_icons::lookup(source.site).map(|b| Brand { path: b.path, fg: b.fg, bg: b.bg });
+                                let mark = item_mark(source.name, brand, "", true);
+                                view! {
+                                    <button type="button" class="source" class:on=move || chosen.get() == Some(i)
+                                        aria-pressed=move || (chosen.get() == Some(i)).to_string()
+                                        on:click=move |_| chosen.update(|c| *c = if *c == Some(i) { None } else { Some(i) })>
+                                        {mark}<span>{source.name}</span>
+                                    </button>
+                                }
+                            }).collect_view()}
+                        </div>
+                        {move || chosen.get().map(|i| {
+                            let source = &import_sources()[i];
+                            view! { <div class="callout">{icon("info")}<span>{source.steps}</span></div> }
+                        })}
+                        <label class="dropzone" class:over=move || dragging.get() class:busy=reading
+                            on:dragover=move |ev: leptos::ev::DragEvent| { ev.prevent_default(); dragging.set(true); }
+                            on:dragleave=move |_| dragging.set(false)
+                            on:drop=on_drop>
+                            <input node_ref=input type="file" accept=".csv,.json,.1pux,.zip,.data,.txt" on:change=on_pick disabled=reading />
+                            {if reading {
+                                view! { <div class="spinner"></div><strong>{tr!("読んでいます…", "Reading…")}</strong> }.into_any()
+                            } else {
+                                view! {
+                                    {icon("download")}
+                                    <strong>{tr!("ファイルを選ぶ", "Choose a file")}</strong>
+                                    <span>{tr!("ここにドラッグしても読めます（CSV・JSON・1PUX・zip）", "Or drag it here (CSV, JSON, 1PUX, zip)")}</span>
+                                }.into_any()
+                            }}
+                        </label>
+                        <p class="caption">{tr!(
+                            "ファイルはこの端末の中だけで読みます。どこにも送りません。",
+                            "The file is read only on this device. It isn't sent anywhere."
+                        )}</p>
+                    }.into_any()
+                }
+                ImportStep::Preview(p) => {
+                    let new_count = p.total - p.duplicates;
+                    let count = move || if include_duplicates.get() { p.total } else { new_count };
+                    let has_dups = p.duplicates > 0;
+                    let shown = p.samples.len();
+                    let more = p.total.saturating_sub(shown);
+                    view! {
+                        <section class="card">
+                            <div class="card-head"><span class="chip">{icon("check")}</span><h2>{tr!("{source} から {n} 件を読みました", "Read {n} items from {source}", source = p.source_label.clone(), n = p.total)}</h2></div>
+                            <div class="stats">
+                                <div><strong>{new_count}</strong><span>{tr!("新しい項目", "New")}</span></div>
+                                <div><strong>{p.duplicates}</strong><span>{tr!("すでにある", "Already here")}</span></div>
+                                <div><strong>{p.with_totp}</strong><span>{tr!("2FA つき", "With 2FA")}</span></div>
+                            </div>
+                            {(p.skipped > 0).then(|| view! { <p class="hint">{tr!(
+                                "カード・住所など、ログイン情報とメモ以外の {n} 件は取り込みません。",
+                                "{n} entries that aren't logins or notes (cards, addresses, …) won't be imported.",
+                                n = p.skipped
+                            )}</p> })}
+                            {(p.merged > 0).then(|| view! { <p class="hint">{tr!(
+                                "ファイルの中で重なっていた {n} 件は 1 つにまとめました。",
+                                "{n} duplicates within the file were merged.",
+                                n = p.merged
+                            )}</p> })}
+                            {has_dups.then(|| view! {
+                                <label class="check">
+                                    <input type="checkbox" prop:checked=move || include_duplicates.get() on:change:target=move |ev| include_duplicates.set(ev.target().checked()) />
+                                    <span>{tr!(
+                                        "すでにある項目（サイトとユーザー名が同じ）も、別の項目として取り込む",
+                                        "Also import items that already exist (same site and username) as separate items"
+                                    )}</span>
+                                </label>
+                            })}
+                        </section>
+                        <ul class="import-list">
+                            {p.samples.into_iter().map(|s| {
+                                let dup = s.duplicate;
+                                let mark = item_mark(&s.title, brand_icons::lookup(&s.host).map(|b| Brand { path: b.path, fg: b.fg, bg: b.bg }), "", true);
+                                let sub = match (s.username.is_empty(), s.host.is_empty()) {
+                                    (false, false) => format!("{} · {}", s.username, s.host),
+                                    (false, true) => s.username,
+                                    (true, false) => s.host,
+                                    (true, true) => tr!("メモ", "Note").to_string(),
+                                };
+                                view! {
+                                    <li class:dim=move || dup && !include_duplicates.get()>
+                                        {mark}
+                                        <span class="row-text"><strong>{s.title}</strong><span>{sub}</span></span>
+                                        {dup.then(|| view! { <span class="pill">{tr!("すでにある", "Exists")}</span> })}
+                                    </li>
+                                }
+                            }).collect_view()}
+                            {(more > 0).then(|| view! { <li class="more">{tr!("ほか {n} 件", "and {n} more", n = more)}</li> })}
+                        </ul>
+                        <div class="actions">
+                            <button type="button" on:click=cancel>{tr!("ファイルを選び直す", "Choose another file")}</button>
+                            <button class="primary" type="button" disabled=move || count() == 0 || ctx.busy.get() on:click=commit>
+                                {move || tr!("{n} 件を取り込む", "Import {n} items", n = count())}
+                            </button>
+                        </div>
+                    }.into_any()
+                }
+                ImportStep::Done(n) => view! {
+                    <div class="done">
+                        <div class="badge">{icon("check")}</div>
+                        <strong>{tr!("{n} 件を取り込みました", "Imported {n} items", n = n)}</strong>
+                    </div>
+                    <div class="callout warn">{icon("alert")}<span>{tr!(
+                        "書き出したファイルには、パスワードがそのまま入っています。ゴミ箱からも消してください。前のパスワードマネージャーのデータは、NoHack で使えることを確かめてから消すと安心です。",
+                        "The exported file contains your passwords in plain text. Delete it, and empty the trash too. Keep your old password manager's data until you've checked everything works in NoHack."
+                    )}</span></div>
+                    <button class="primary" type="button" on:click=move |_| ctx.go(Screen::List)>{tr!("一覧へ", "Go to items")}</button>
+                }.into_any(),
+            }}
+        </div>
+    }
+}
+
 #[component]
 fn Settings() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
@@ -1178,6 +1605,14 @@ fn Settings() -> impl IntoView {
             <PageHead title=tr!("設定", "Settings") back=Screen::List />
             <RecoveryStrength />
             <DevicesSection />
+            <section class="card">
+                <div class="card-head"><span class="chip">{icon("archive")}</span><h2>{tr!("ほかのパスワードマネージャーから移行", "Move from another password manager")}</h2></div>
+                <p class="hint">{tr!(
+                    "1Password・Bitwarden・Chrome などから書き出したファイルを、まとめて取り込めます。",
+                    "Bring everything over from a file exported by 1Password, Bitwarden, Chrome and others."
+                )}</p>
+                <button type="button" on:click=move |_| ctx.go(Screen::Import)>{tr!("取り込む", "Import")}</button>
+            </section>
             <section class="card">
                 {move || {
                     let (pill_class, pill, text) = match ctx.backup.get().as_str() {
@@ -1362,6 +1797,7 @@ fn List() -> impl IntoView {
                                     <strong>{tr!("まだ項目がありません", "No items yet")}</strong>
                                     <span>{tr!("ログイン情報を追加すると、ここに並びます。", "Add a login and it'll show up here.")}</span>
                                     <button class="primary" on:click=add>{icon("plus")}<span>{tr!("最初の項目を追加", "Add your first item")}</span></button>
+                                    <button type="button" on:click=move |_| ctx.go(Screen::Import)>{tr!("ほかのパスワードマネージャーから移行", "Move from another password manager")}</button>
                                 </li>
                             }
                             .into_any();
@@ -1435,7 +1871,22 @@ fn List() -> impl IntoView {
                     </button>
                 })
             }}
-            {move || can_strengthen(ctx).then(|| view! {
+            {move || ctx.cloud.get().is_some_and(|c| c.unsaved).then(|| view! {
+                <button class="nudge option slim warn" disabled=move || ctx.busy.get() on:click=move |_| {
+                    ctx.run("refresh_recovery", NoArgs {}, move |info: RecoveryInfo| {
+                        ctx.show_recovery(info);
+                        ctx.refresh_cloud();
+                    })
+                }>
+                    {icon("alert")}
+                    <span class="option-text">
+                        <strong>{tr!("復旧の備えがまだです", "Recovery isn't set up yet")}</strong>
+                        <span>{tr!("いま端末を失うと、パスワードを取り戻せません。", "If you lose this device now, you can't get your passwords back.")}</span>
+                    </span>
+                    {icon("chev-right")}
+                </button>
+            })}
+            {move || (can_strengthen(ctx) && !ctx.cloud.get().is_some_and(|c| c.unsaved)).then(|| view! {
                 <button class="nudge option slim" on:click=move |_| ctx.go(Screen::Settings)>
                     {icon("shield")}
                     <span class="option-text"><strong>{tr!("復旧の守りを強くできます", "Strengthen your recovery protection")}</strong></span>
@@ -1453,8 +1904,8 @@ fn List() -> impl IntoView {
                     <span class="option-text">
                         <strong>{tr!("復旧断片の預け方を新しくする", "Update how your recovery shares are stored")}</strong>
                         <span>{tr!(
-                            "いまは 1 社のアカウントに 2 個あります。1 個にして、残りの 1 個を控えます。",
-                            "One account holds two shares now. This keeps one there and gives you one to write down."
+                            "いまは 1 社のアカウントに 2 個あります。1 個にして、残りの 1 個は復旧キットとして保存します。",
+                            "One account holds two shares now. This keeps one there and gives you one to save as a recovery kit."
                         )}</span>
                     </span>
                     {icon("chev-right")}
@@ -1968,6 +2419,10 @@ fn App() -> impl IntoView {
         }
         match ctx.screen.get_untracked() {
             Screen::Settings => ctx.go(Screen::List),
+            Screen::Import => {
+                spawn_local(async { let _ = invoke::<()>("import_cancel", &NoArgs {}).await; });
+                ctx.go(Screen::List)
+            }
             Screen::Recover => ctx.go(Screen::Locked),
             Screen::Restore => ctx.go(Screen::Setup),
             _ => {}
@@ -1989,6 +2444,7 @@ fn App() -> impl IntoView {
                 Screen::List => view! { <List /> }.into_any(),
                 Screen::Settings => view! { <Settings /> }.into_any(),
                 Screen::Edit(item) => view! { <Edit item /> }.into_any(),
+                Screen::Import => view! { <Import /> }.into_any(),
             }}
             </div>
             <div class="toasts">

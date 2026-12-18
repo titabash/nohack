@@ -241,6 +241,13 @@ final class SharedModel: ObservableObject {
         return result
     }
 
+    /// 移行の確かめ待ち（`importPreview`）を、パソコンと共有の Vault に保存する。保存した数を返す。
+    func importCommit(includeDuplicates: Bool) async -> Result<UInt32, Failure> {
+        let result = await perform { try $0.importCommit(includeDuplicates: includeDuplicates) }
+        await reloadIfChanged()
+        return result
+    }
+
     func approve(_ request: DecryptRequest) {
         let id = request.id
         run(feedback: { UINotificationFeedbackGenerator().notificationOccurred(.success) }) { try $0.approve(id: id) }

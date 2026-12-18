@@ -90,6 +90,9 @@ enum Preview {
         case "setup": model.screen = .setup
         case "shares":
             model.screen = .shares(RecoveryInfo(manual: ["nhr1-2-1-k7m2q9x4c8v5b3n6-w1e0r8t7y5u3i2o9-p4a6s8d1f3g5h7j9", "nhr1-2-2-z8x6c4v2b0n9m7k5-j3h1g9f7d5s3a1p0-o8i6u4y2t0r8e6w4"], storedIn: [], tier: "manual"))
+        case "shares-cloud":
+            model.screen = .shares(RecoveryInfo(manual: ["nhr1-2-2-z8x6c4v2b0n9m7k5-j3h1g9f7d5s3a1p0-o8i6u4y2t0r8e6w4"], storedIn: ["iCloud"], tier: "single_cloud"))
+        case "recovery-banner": model.screen = .list; model.items = items; model.recoveryPending = true
         case "locked": model.screen = .locked
         case "recover": model.screen = .recover
         case "list-empty": model.screen = .list
@@ -118,6 +121,12 @@ enum Preview {
         case "shared-list", "shared-item", "shared-item-error", "shared-edit":
             model.screen = .list; model.items = Array(items.prefix(3)); approval.state = .paired
             shared.stage = .ready; shared.unlocked = true; shared.items = sharedItems; shared.itemCount = sharedItems.count
+        // 移行の画面（ファイルは読まない）。import / import-preview / import-done はパソコンと共有ありで、取り込み先を選べる。
+        case "import", "import-steps", "import-preview", "import-done":
+            model.screen = .list; model.items = items; approval.state = .paired
+            shared.stage = .ready; shared.unlocked = true; shared.items = sharedItems; shared.itemCount = sharedItems.count
+        // 取り込み先を選ばない（パソコンと共有なし）。
+        case "import-phone": model.screen = .list; model.items = items
         case "shared-list-locked":
             model.screen = .list; model.items = Array(items.prefix(3)); approval.state = .paired; shared.stage = .ready
         default:
@@ -125,6 +134,32 @@ enum Preview {
             model.screen = .list; model.items = items
         }
     }
+
+    /// 移行の画面の、始める段階。
+    static var importStep: ImportView.Step {
+        switch name {
+        case "import-preview": return .preview(importPreview)
+        case "import-done": return .done(38)
+        default: return .pick
+        }
+    }
+
+    static var importDestination: ImportView.Destination { .phone }
+
+    /// 取り込む前の確認の見本（架空の書き出し）。GitHub と Notion は、見本の一覧にすでにある。
+    static let importPreview: ImportPreview = {
+        let samples: [ImportSample] = [
+            ImportSample(title: "GitHub", username: "octo-dev", host: "github.com", duplicate: true),
+            ImportSample(title: "Amazon", username: "sample.user@example.com", host: "amazon.com", duplicate: false),
+            ImportSample(title: "Notion", username: "sample.user@example.com", host: "notion.so", duplicate: true),
+            ImportSample(title: "Dropbox", username: "sample.user@example.com", host: "dropbox.com", duplicate: false),
+            ImportSample(title: "社内ポータル（経費精算・勤怠・ワークフロー申請システム）", username: "a-very-long-user-name-for-truncation-check@corp.example.co.jp", host: "portal.example.co.jp", duplicate: false),
+            ImportSample(title: "Netflix", username: "octo-dev", host: "netflix.com", duplicate: false),
+            ImportSample(title: String(localized: "銀行の暗証番号のメモ"), username: "", host: "", duplicate: false),
+            ImportSample(title: "Discord", username: "octo_dev", host: "discord.com", duplicate: false),
+        ]
+        return ImportPreview(source: "1Password", total: 42, duplicates: 2, skipped: 3, merged: 1, withTotp: 7, samples: samples)
+    }()
 
     /// アプリの画面の代わりに出す、拡張の画面（拡張はシミュレーターで単独では開けないため）。
     @MainActor @ViewBuilder

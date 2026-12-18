@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use hardware_security::KeyProtection;
 use rand_core::{OsRng, RngCore};
+use recovery_engine::kit;
 use recovery_engine::placement::{self, ShareStore, Tier};
 use recovery_engine::RecoveryError;
 use vault_core::device_store::DeviceShareStore;
@@ -28,6 +29,7 @@ use zeroize::Zeroizing;
 #[cfg(target_os = "android")]
 mod android_keys;
 mod approval;
+mod import;
 mod shared;
 #[cfg(target_os = "android")]
 pub use android_keys::*;
@@ -362,6 +364,12 @@ impl MobileVault {
         let cloud_refs: Vec<&dyn ShareStore> = clouds.iter().map(|c| c.as_ref()).collect();
         // 先に新しい断片を書き、うまく書けたあとで古いものを片付ける（途中で止まっても、預け先が空にならないように）。
         let placed = placement::replace(vault_id, shares, &device, &cloud_refs, &everywhere(&device, &clouds));
+        // 控える断片が残っている間は、一覧で「復旧の備えがまだ」と知らせる。
+        if placed.manual.is_empty() {
+            kit::clear_pending(&self.dir);
+        } else {
+            kit::mark_pending(&self.dir);
+        }
         Ok(RecoveryInfo {
             manual: placed.manual.iter().map(|s| s.to_string()).collect(),
             stored_in: placed.stored_in,
@@ -450,6 +458,17 @@ impl MobileVault {
     pub fn add(&self, form: ItemForm) -> Result<String, MobileError> {
         let input = input(form)?;
         self.with_vault(|v| v.add(&input, &mut OsRng))
+    }
+
+    /// 移行の確かめ待ち（[`import::import_preview`]）を、この端末の Vault に保存する。保存した数を返す。
+    pub fn import_commit(&self, include_duplicates: bool) -> Result<u32, MobileError> {
+        let items = import::take(include_duplicates)?;
+        self.with_vault(|v| {
+            for item in &items {
+                v.add(item, &mut OsRng)?;
+            }
+            Ok(items.len() as u32)
+        })
     }
 
     pub fn update(&self, id: String, form: ItemForm) -> Result<(), MobileError> {
@@ -541,9 +560,24 @@ impl MobileVault {
 
     /// 復旧断片で Vault を開き直し、この端末の新しい鍵に結び付ける。
     /// この端末に預けてある断片があれば、それも使う（入力するのは残りだけでよい）。
+    ///
+    /// `shares` には、復旧キットの文章をそのまま入れてもよい（断片だけを拾う）。
     pub fn recover(&self, shares: Vec<String>) -> Result<RecoveryInfo, MobileError> {
-        let mut shares: Vec<Zeroizing<String>> =
-            shares.into_iter().filter(|s| !s.trim().is_empty()).map(Zeroizing::new).collect();
+        let mut inputs: Vec<Zeroizing<String>> = Vec::new();
+        for raw in shares.into_iter().map(Zeroizing::new) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let found = kit::find_shares(trimmed);
+            if found.is_empty() {
+                // 断片として読めない入力は、そのまま渡す（形式の誤りを、復旧の側で知らせる）。
+                inputs.push(Zeroizing::new(trimmed.to_owned()));
+            } else {
+                inputs.extend(found);
+            }
+        }
+        let mut shares = inputs;
         let vault_id = Vault::<Platform>::stored_vault_id(&self.path()).ok_or(VaultError::NoVault)?;
         let device = DeviceShareStore::new(platform()?, &self.dir);
         shares.extend(placement::collect(&vault_id, &everywhere(&device, &clouds())));
@@ -553,6 +587,28 @@ impl MobileVault {
         let (vault, new_shares) = Vault::recover(&self.path(), platform()?, &refs, PROTECTION, &mut OsRng)?;
         *self.lock_state() = Some(vault);
         self.place_shares(&vault_id, new_shares)
+    }
+
+    /// 利用者に渡した復旧断片が、まだ控えられていないか。真の間は、一覧で知らせる。
+    pub fn recovery_pending(&self) -> bool {
+        kit::is_pending(&self.dir)
+    }
+
+    /// 利用者が復旧キットを保存した（控えた）。
+    pub fn confirm_recovery(&self) {
+        kit::clear_pending(&self.dir);
+    }
+
+    /// 復旧鍵を作り直し、断片を預け直す。控えるのを後回しにした利用者に、新しいキットを出すために使う。
+    /// これまでの断片（古いキット）は使えなくなる。解錠していること。
+    pub fn refresh_recovery(&self) -> Result<RecoveryInfo, MobileError> {
+        let (vault_id, shares) = self.with_vault(|v| Ok((v.vault_id().to_owned(), v.rotate_recovery(&mut OsRng)?)))?;
+        self.place_shares(&vault_id, shares)
+    }
+
+    /// 復旧キットの文章（いまの表示言語）。ファイルに保存する・共有する・印刷するのに使う。
+    pub fn recovery_kit(&self, manual: Vec<String>, stored_in: Vec<String>) -> String {
+        kit::text(&manual, &stored_in, i18n::is_ja()).to_string()
     }
 }
 
@@ -650,6 +706,48 @@ mod tests {
 
         vault.delete(id).unwrap();
         assert!(vault.list().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovery_kit_pending_refresh_and_paste() {
+        let dir = std::env::temp_dir().join(format!("nohack-mobile-kit-{}", generate_password(12).replace(|c: char| !c.is_ascii_alphanumeric(), "x")));
+        let vault = MobileVault::new(dir.to_string_lossy().into_owned()).unwrap();
+        assert!(!vault.recovery_pending());
+
+        // 控える断片があるうちは「まだ」。控えたと答えると消える
+        let first = vault.create().unwrap();
+        assert_eq!(first.manual.len(), 2);
+        assert!(vault.recovery_pending());
+        vault.confirm_recovery();
+        assert!(!vault.recovery_pending());
+        let id = vault.add(form("GitHub", "s3cret")).unwrap();
+
+        // 作り直すと新しい断片になり、また「まだ」に戻る
+        let fresh = vault.refresh_recovery().unwrap();
+        assert_eq!(fresh.manual.len(), 2);
+        assert!(fresh.manual.iter().all(|s| !first.manual.contains(s)));
+        assert!(vault.recovery_pending());
+        assert_eq!(vault.reveal(id.clone()).unwrap().password, "s3cret");
+
+        // 古い断片では復旧できない（古い 2 個をそろえても）
+        assert!(vault.recover(first.manual.clone()).is_err());
+        // 断片として読めない入力は、形式の誤りとして断る
+        assert!(vault.recover(vec!["  nhr1-not-a-share  ".into()]).is_err());
+
+        // キットの文章を 1 つの欄にそのまま貼り付けて復旧できる（どちらの言語でも拾える）
+        let text = vault.recovery_kit(fresh.manual.clone(), fresh.stored_in.clone());
+        for share in &fresh.manual {
+            assert!(text.contains(share.as_str()));
+        }
+        let again = vault.recover(vec![format!("\n{text}\n"), String::new()]).unwrap();
+        assert_eq!(again.manual.len(), 2);
+        assert!(vault.recovery_pending());
+        assert_eq!(vault.reveal(id).unwrap().password, "s3cret");
+
+        // 施錠していると作り直せない
+        vault.lock();
+        assert!(matches!(vault.refresh_recovery(), Err(MobileError::Locked)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

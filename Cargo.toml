@@ -22,6 +22,7 @@ storage = { path = "crates/storage" }
 vault-core = { path = "crates/vault-core" }
 browser-protocol = { path = "crates/browser-protocol" }
 i18n = { path = "crates/i18n" }
+importer = { path = "crates/importer" }
 sync-engine = { path = "crates/sync-engine" }
 cloud-oauth = { path = "crates/cloud-oauth" }
 totp = { path = "crates/totp" }
@@ -51,6 +52,8 @@ serde = { version = "1", features = ["derive"] }
 hex = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde_json = "1"
+csv = "1.3"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 url = "2"
 p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 

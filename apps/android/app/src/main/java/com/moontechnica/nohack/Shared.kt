@@ -400,6 +400,16 @@ class SharedModel(app: Application) : AndroidViewModel(app) {
         return ok
     }
 
+    /** 移行の確かめ待ちを、パソコンと共有の Vault に保存する。保存した数を返す。 */
+    suspend fun importCommit(includeDuplicates: Boolean): Result<UInt> {
+        val result = attempt("import") { it.importCommit(includeDuplicates) }
+        if (result.isSuccess) syncItems()
+        return result
+    }
+
+    /** 失敗を、画面に出す文言にする（取り消しは null）。 */
+    fun describe(e: Throwable): String? = if (e is Exception) text(e) else getApplication<Application>().getString(R.string.error_failed)
+
     fun approve(request: DecryptRequest) = run { it.approve(request.id) }
     fun deny(request: DecryptRequest) = run { it.deny(request.id) }
 }

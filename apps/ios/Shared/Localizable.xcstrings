@@ -4,6 +4,44 @@
     "": {
       "shouldTranslate": false
     },
+    "%@ から %u 件を読みました": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read %#@items@ from %1$@"
+          },
+          "substitutions": {
+            "items": {
+              "argNum": 2,
+              "formatSpecifier": "u",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg item"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg items"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ から %u 件を読みました"
+          }
+        }
+      }
+    },
     "%@ に\nパスキーでログインしようとしています": {
       "localizations": {
         "en": {
@@ -164,6 +202,90 @@
         }
       }
     },
+    "%lld 件": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld item"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld items"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件"
+          }
+        }
+      }
+    },
+    "%u 件を取り込みました": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Imported %u item"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Imported %u items"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%u 件を取り込みました"
+          }
+        }
+      }
+    },
+    "%u 件を取り込む": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Import %u item"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Import %u items"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%u 件を取り込む"
+          }
+        }
+      }
+    },
     "%u 台の端末で鍵を分けます": {
       "localizations": {
         "en": {
@@ -208,22 +330,6 @@
         }
       }
     },
-    "2 個目は、この端末か iCloud に残っていれば不要です。": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Not needed if the second share is still on this device or in iCloud."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "2 個目は、この端末か iCloud に残っていれば不要です。"
-          }
-        }
-      }
-    },
     "2 個目（なくてもよい）": {
       "localizations": {
         "en": {
@@ -236,6 +342,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "2 個目（なくてもよい）"
+          }
+        }
+      }
+    },
+    "2FA つき": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "With 2FA"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2FA つき"
           }
         }
       }
@@ -368,6 +490,54 @@
         }
       }
     },
+    "Apple のパスワード / Safari": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Passwords / Safari"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple のパスワード / Safari"
+          }
+        }
+      }
+    },
+    "Bitwarden のアプリで「設定」→「保管庫」→「保管庫のエクスポート」を開き、形式に「.json」（暗号化なし）を選んで「ファイル」に保存します。パソコンや Web 版では「ツール」→「保管庫のエクスポート」です。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In the Bitwarden app, open Settings → Vault → Export vault, choose the .json format (not the encrypted one) and save it to Files. On a computer or the web vault, it's Tools → Export vault."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bitwarden のアプリで「設定」→「保管庫」→「保管庫のエクスポート」を開き、形式に「.json」（暗号化なし）を選んで「ファイル」に保存します。パソコンや Web 版では「ツール」→「保管庫のエクスポート」です。"
+          }
+        }
+      }
+    },
+    "CSV・JSON・1PUX・zip": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CSV, JSON, 1PUX, zip"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CSV・JSON・1PUX・zip"
+          }
+        }
+      }
+    },
     "Face ID か、端末のパスコードで開きます。": {
       "localizations": {
         "en": {
@@ -464,6 +634,22 @@
         }
       }
     },
+    "Mac の「パスワード」アプリで「ファイル」→「すべてのパスワードをファイルに書き出す」を選び、iCloud Drive などに保存します。iPhone の「パスワード」アプリからの移行には、まだ対応していません。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In the Passwords app on your Mac, choose File → Export All Passwords to File and save it to iCloud Drive or a similar place. Moving directly from the Passwords app on iPhone isn't supported yet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac の「パスワード」アプリで「ファイル」→「すべてのパスワードをファイルに書き出す」を選び、iCloud Drive などに保存します。iPhone の「パスワード」アプリからの移行には、まだ対応していません。"
+          }
+        }
+      }
+    },
     "NoHack": {
       "shouldTranslate": false
     },
@@ -501,6 +687,22 @@
     },
     "PASSKEY": {
       "shouldTranslate": false
+    },
+    "Proton Pass の「設定」→「エクスポート」で、暗号化しない形式（CSV または JSON）を選びます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In Proton Pass, open Settings → Export and choose an unencrypted format (CSV or JSON)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Proton Pass の「設定」→「エクスポート」で、暗号化しない形式（CSV または JSON）を選びます。"
+          }
+        }
+      }
     },
     "QR を読み取り直す": {
       "localizations": {
@@ -569,6 +771,38 @@
         }
       }
     },
+    "Web の Dashlane の「設定」→「データのエクスポート」で CSV を書き出します（zip のまま選べます）。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In Dashlane on the web, use Settings → Export data and export as CSV (you can choose the zip as is)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web の Dashlane の「設定」→「データのエクスポート」で CSV を書き出します（zip のまま選べます）。"
+          }
+        }
+      }
+    },
+    "Web の LastPass の保管庫で「詳細オプション」→「エクスポート」を選び、CSV を保存します。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In your LastPass vault on the web, choose Advanced options → Export and save the CSV."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web の LastPass の保管庫で「詳細オプション」→「エクスポート」を選び、CSV を保存します。"
+          }
+        }
+      }
+    },
     "https://": {
       "shouldTranslate": false
     },
@@ -584,6 +818,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "https://github.com に GitHub（octo-dev）を入力"
+          }
+        }
+      }
+    },
+    "iPhone の Chrome では、メニューの「パスワード マネージャー」→「設定」→「パスワードをエクスポート」で「ファイル」に保存できます。パソコンの Chrome は「設定」→「自動入力とパスワード」→「Google パスワード マネージャー」→「設定」→「パスワードをエクスポート」、Edge は「設定」→「パスワード」の「…」→「パスワードのエクスポート」です。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In Chrome on iPhone, open the menu, then Password Manager → Settings → Export Passwords, and save to Files. In Chrome on a computer, go to Settings → Autofill and passwords → Google Password Manager → Settings → Export passwords. In Edge, open Settings → Passwords, then … → Export passwords."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone の Chrome では、メニューの「パスワード マネージャー」→「設定」→「パスワードをエクスポート」で「ファイル」に保存できます。パソコンの Chrome は「設定」→「自動入力とパスワード」→「Google パスワード マネージャー」→「設定」→「パスワードをエクスポート」、Edge は「設定」→「パスワード」の「…」→「パスワードのエクスポート」です。"
           }
         }
       }
@@ -664,6 +914,54 @@
         }
       }
     },
+    "あとで": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Later"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "あとで"
+          }
+        }
+      }
+    },
+    "いま使っている製品で書き出したファイルを選んでください。形式は自動で見分けます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose the file you exported from the product you use now. The format is detected automatically."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "いま使っている製品で書き出したファイルを選んでください。形式は自動で見分けます。"
+          }
+        }
+      }
+    },
+    "いま端末を失うと、パスワードを取り戻せません。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If you lose this device now, you can't get your passwords back."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "いま端末を失うと、パスワードを取り戻せません。"
+          }
+        }
+      }
+    },
     "この iPhone": {
       "localizations": {
         "en": {
@@ -676,6 +974,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "この iPhone"
+          }
+        }
+      }
+    },
+    "この iPhone の Vault に入りました。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "They're now in this iPhone's vault."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この iPhone の Vault に入りました。"
           }
         }
       }
@@ -872,22 +1186,6 @@
         }
       }
     },
-    "この画面を閉じると、二度と表示できません。": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Once you close this screen, you can't see them again."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この画面を閉じると、二度と表示できません。"
-          }
-        }
-      }
-    },
     "この項目には 2FA が設定されていません。NoHack アプリで 2FA を設定してください。": {
       "localizations": {
         "en": {
@@ -984,6 +1282,38 @@
         }
       }
     },
+    "すでにある": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Already here"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すでにある"
+          }
+        }
+      }
+    },
+    "すでにある項目（サイトとユーザー名が同じ）も、別の項目として取り込む": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Also import items that already exist (same site and username) as separate items"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すでにある項目（サイトとユーザー名が同じ）も、別の項目として取り込む"
+          }
+        }
+      }
+    },
     "すべての項目": {
       "localizations": {
         "en": {
@@ -1000,18 +1330,62 @@
         }
       }
     },
-    "すべて控えて、別々の場所に保管しました": {
+    "そのほか（CSV）": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "I've written them all down and will keep them apart"
+            "value": "Other (CSV)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "すべて控えて、別々の場所に保管しました"
+            "value": "そのほか（CSV）"
+          }
+        }
+      }
+    },
+    "ほか %u 件": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "and %u more"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "and %u more"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほか %u 件"
+          }
+        }
+      }
+    },
+    "ほかのパスワードマネージャーから移行": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move from another password manager"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかのパスワードマネージャーから移行"
           }
         }
       }
@@ -1128,6 +1502,34 @@
         }
       }
     },
+    "カード・住所など、ログイン情報とメモ以外の %u 件は取り込みません。": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%u entry that isn't a login or note (a card, an address, …) won't be imported."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%u entries that aren't logins or notes (cards, addresses, …) won't be imported."
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "カード・住所など、ログイン情報とメモ以外の %u 件は取り込みません。"
+          }
+        }
+      }
+    },
     "キャンセル": {
       "localizations": {
         "en": {
@@ -1140,6 +1542,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "キャンセル"
+          }
+        }
+      }
+    },
+    "コピー": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コピー"
           }
         }
       }
@@ -1784,6 +2202,38 @@
         }
       }
     },
+    "パソコンと共有の Vault に入りました。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "They're now in the vault shared with your computer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンと共有の Vault に入りました。"
+          }
+        }
+      }
+    },
+    "パソコンと共有の Vault は、ロックを解除すると選べます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock the vault shared with your computer to choose it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンと共有の Vault は、ロックを解除すると選べます。"
+          }
+        }
+      }
+    },
     "パソコンと接続中": {
       "localizations": {
         "en": {
@@ -1844,6 +2294,54 @@
           "stringUnit": {
             "state": "translated",
             "value": "パソコンに接続できません。同じネットワークにあるか確かめてください。"
+          }
+        }
+      }
+    },
+    "パソコンの 1Password のアプリで「ファイル」→「書き出す」を開き、アカウントを選んで「1PUX」で書き出します。iPhone のアプリからは書き出せません。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In the 1Password app on your computer, choose File → Export, pick your account and export as 1PUX. The iPhone app can't export."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンの 1Password のアプリで「ファイル」→「書き出す」を開き、アカウントを選んで「1PUX」で書き出します。iPhone のアプリからは書き出せません。"
+          }
+        }
+      }
+    },
+    "パソコンの Firefox でアドレスバーに about:logins と入れ、右上の「…」→「パスワードをエクスポート」を選びます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In Firefox on your computer, type about:logins in the address bar, then choose … → Export passwords."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンの Firefox でアドレスバーに about:logins と入れ、右上の「…」→「パスワードをエクスポート」を選びます。"
+          }
+        }
+      }
+    },
+    "パソコンの KeePassXC で「データベース」→「エクスポート」→「CSV ファイル」を選びます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In KeePassXC on your computer, choose Database → Export → CSV File."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンの KeePassXC で「データベース」→「エクスポート」→「CSV ファイル」を選びます。"
           }
         }
       }
@@ -2036,6 +2534,114 @@
         }
       }
     },
+    "ファイルが大きすぎます。書き出したファイルをそのまま選んでください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The file is too large. Choose the exported file as is."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルが大きすぎます。書き出したファイルをそのまま選んでください。"
+          }
+        }
+      }
+    },
+    "ファイルの中で重なっていた %u 件は 1 つにまとめました。": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%u duplicate within the file was merged."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%u duplicates within the file were merged."
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルの中で重なっていた %u 件は 1 つにまとめました。"
+          }
+        }
+      }
+    },
+    "ファイルはこの iPhone の中だけで読みます。どこにも送りません。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The file is read only on this iPhone. It isn't sent anywhere."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルはこの iPhone の中だけで読みます。どこにも送りません。"
+          }
+        }
+      }
+    },
+    "ファイルを読めませんでした。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't read the file."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルを読めませんでした。"
+          }
+        }
+      }
+    },
+    "ファイルを選び直す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose another file"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルを選び直す"
+          }
+        }
+      }
+    },
+    "ファイルを選ぶ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a file"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルを選ぶ"
+          }
+        }
+      }
+    },
     "ペアリング": {
       "localizations": {
         "en": {
@@ -2080,6 +2686,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "メモ"
+          }
+        }
+      }
+    },
+    "メモの項目": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Note"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メモの項目"
           }
         }
       }
@@ -2320,6 +2942,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "一致する項目がありません"
+          }
+        }
+      }
+    },
+    "一覧へ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Go to items"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一覧へ"
           }
         }
       }
@@ -2608,6 +3246,102 @@
         }
       }
     },
+    "前のパスワードマネージャーのデータは、NoHack で使えることを確かめてから消すと安心です。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep your old password manager's data until you've checked everything works in NoHack."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前のパスワードマネージャーのデータは、NoHack で使えることを確かめてから消すと安心です。"
+          }
+        }
+      }
+    },
+    "取り込み先": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import into"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取り込み先"
+          }
+        }
+      }
+    },
+    "取り込み先: この iPhone": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importing into: This iPhone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取り込み先: この iPhone"
+          }
+        }
+      }
+    },
+    "取り込み先: パソコンと共有": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importing into: Shared with Computer"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取り込み先: パソコンと共有"
+          }
+        }
+      }
+    },
+    "取り込む前の確認": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review before importing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取り込む前の確認"
+          }
+        }
+      }
+    },
+    "取り込んでいます…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importing…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取り込んでいます…"
+          }
+        }
+      }
+    },
     "同じなら、パソコンで「登録する」を押す": {
       "localizations": {
         "en": {
@@ -2620,6 +3354,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "同じなら、パソコンで「登録する」を押す"
+          }
+        }
+      }
+    },
+    "多くの製品は CSV で書き出せます。1 行目に「name」「url」「username」「password」などの見出しがあれば読めます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Most products can export a CSV. It can be read if the first row has headings such as name, url, username and password."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "多くの製品は CSV で書き出せます。1 行目に「name」「url」「username」「password」などの見出しがあれば読めます。"
           }
         }
       }
@@ -2640,18 +3390,18 @@
         }
       }
     },
-    "完了すると古い断片は使えなくなり、新しい断片を発行します。": {
+    "完了すると古い復旧キットは使えなくなり、新しい復旧キットを発行します。": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "When it's done, your old shares stop working and you get new ones."
+            "value": "When it's done, your old recovery kit stops working and you get a new one."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "完了すると古い断片は使えなくなり、新しい断片を発行します。"
+            "value": "完了すると古い復旧キットは使えなくなり、新しい復旧キットを発行します。"
           }
         }
       }
@@ -2736,6 +3486,22 @@
         }
       }
     },
+    "復旧に使うデータの一部は、%@に保存しました。残りが、この復旧キットです。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Part of your recovery data is saved in %@. This recovery kit is the rest."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "復旧に使うデータの一部は、%@に保存しました。残りが、この復旧キットです。"
+          }
+        }
+      }
+    },
     "復旧に使うデータを iCloud に預けます。": {
       "localizations": {
         "en": {
@@ -2748,6 +3514,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "復旧に使うデータを iCloud に預けます。"
+          }
+        }
+      }
+    },
+    "復旧の備えがまだです": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recovery isn't set up yet"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "復旧の備えがまだです"
           }
         }
       }
@@ -2768,6 +3550,70 @@
         }
       }
     },
+    "復旧キットの中身をそのまま貼り付けられます。2 個目は、この端末か iCloud に残っていれば不要です。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can paste the whole recovery kit as it is. The second share isn't needed if it's still on this device or in iCloud."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "復旧キットの中身をそのまま貼り付けられます。2 個目は、この端末か iCloud に残っていれば不要です。"
+          }
+        }
+      }
+    },
+    "復旧キットを保存": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save recovery kit"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "復旧キットを保存"
+          }
+        }
+      }
+    },
+    "復旧キットを保存してください": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save your recovery kit"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "復旧キットを保存してください"
+          }
+        }
+      }
+    },
+    "復旧キットを保存しました。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recovery kit saved."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "復旧キットを保存しました。"
+          }
+        }
+      }
+    },
     "復旧断片": {
       "localizations": {
         "en": {
@@ -2780,22 +3626,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "復旧断片"
-          }
-        }
-      }
-    },
-    "復旧断片を控えてください": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Write down your recovery shares"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "復旧断片を控えてください"
           }
         }
       }
@@ -2880,6 +3710,22 @@
         }
       }
     },
+    "控えました": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I've written it down"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "控えました"
+          }
+        }
+      }
+    },
     "操作に失敗しました。": {
       "localizations": {
         "en": {
@@ -2928,6 +3774,22 @@
         }
       }
     },
+    "新しい項目": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しい項目"
+          }
+        }
+      }
+    },
     "暗号化して保存し、あなたの端末だけで使えます。": {
       "localizations": {
         "en": {
@@ -2940,6 +3802,118 @@
           "stringUnit": {
             "state": "translated",
             "value": "暗号化して保存し、あなたの端末だけで使えます。"
+          }
+        }
+      }
+    },
+    "書き出したファイルには、パスワードがそのまま入っています。「ファイル」アプリで削除し、「最近削除した項目」からも消してください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The exported file contains your passwords in plain text. Delete it in the Files app, then remove it from Recently Deleted too."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書き出したファイルには、パスワードがそのまま入っています。「ファイル」アプリで削除し、「最近削除した項目」からも消してください。"
+          }
+        }
+      }
+    },
+    "書き出したファイルは、iCloud Drive など「ファイル」アプリから見える場所に保存してください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save the exported file somewhere the Files app can see, such as iCloud Drive."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書き出したファイルは、iCloud Drive など「ファイル」アプリから見える場所に保存してください。"
+          }
+        }
+      }
+    },
+    "書き出したファイルを、この iPhone の中で読み込みます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read an exported file right here on this iPhone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書き出したファイルを、この iPhone の中で読み込みます。"
+          }
+        }
+      }
+    },
+    "書き出したファイルを削除してください": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete the exported file"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書き出したファイルを削除してください"
+          }
+        }
+      }
+    },
+    "書き出し方": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "How to export"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書き出し方"
+          }
+        }
+      }
+    },
+    "書き出し方を見る": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows the export steps"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書き出し方を見る"
+          }
+        }
+      }
+    },
+    "書き出し方を閉じる": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hides the export steps"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書き出し方を閉じる"
           }
         }
       }
@@ -3052,6 +4026,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "準備しています…"
+          }
+        }
+      }
+    },
+    "画面に表示して書き写す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show on screen and write it down"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画面に表示して書き写す"
           }
         }
       }
@@ -3302,34 +4292,18 @@
         }
       }
     },
-    "端末を失ったときは、この断片で復旧します。\n紙に書くなどして、別々の場所に保管してください。": {
+    "端末を失ったときに、Vault を開き直すためのものです。ファイルに保存するか、印刷して、他人に見られない場所に保管してください。": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "If you lose this device, these shares let you recover.\nWrite them on paper and keep them in separate places."
+            "value": "You'll need it to reopen your vault if you lose this device. Save it as a file or print it, and keep it where nobody else can see it."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "端末を失ったときは、この断片で復旧します。\n紙に書くなどして、別々の場所に保管してください。"
-          }
-        }
-      }
-    },
-    "続ける": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Continue"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "続ける"
+            "value": "端末を失ったときに、Vault を開き直すためのものです。ファイルに保存するか、印刷して、他人に見られない場所に保管してください。"
           }
         }
       }
@@ -3398,18 +4372,18 @@
         }
       }
     },
-    "解除できないときは、復旧断片で復旧": {
+    "解除できないときは、復旧キットで復旧": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Can't unlock? Use your recovery shares"
+            "value": "Can't unlock? Use your recovery kit"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "解除できないときは、復旧断片で復旧"
+            "value": "解除できないときは、復旧キットで復旧"
           }
         }
       }
@@ -3494,6 +4468,38 @@
         }
       }
     },
+    "読んだ項目": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Items read"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読んだ項目"
+          }
+        }
+      }
+    },
+    "読んでいます…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reading…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読んでいます…"
+          }
+        }
+      }
+    },
     "通信が暗号化されていません": {
       "localizations": {
         "en": {
@@ -3506,6 +4512,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "通信が暗号化されていません"
+          }
+        }
+      }
+    },
+    "銀行の暗証番号のメモ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bank PIN note"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "銀行の暗証番号のメモ"
           }
         }
       }

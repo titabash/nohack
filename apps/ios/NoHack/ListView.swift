@@ -8,6 +8,8 @@ struct ListView: View {
     @FocusState private var searching: Bool
     /// 開いている共有の項目（詳細の画面）。
     @State private var openShared: String?
+    /// ほかのパスワードマネージャーからの移行の画面。
+    @State private var importing = false
 
     private func matching(_ items: [Item]) -> [Item] {
         let q = query.lowercased()
@@ -32,6 +34,7 @@ struct ListView: View {
                 if model.items.isEmpty && !showShared {
                     VStack(spacing: 0) {
                         header.padding(.horizontal, 20).padding(.top, 8)
+                        if model.recoveryPending { recoveryBanner.padding(.horizontal, 20).padding(.top, 14) }
                         Spacer()
                         VStack(spacing: 0) {
                             VaultRing(size: 88, systemName: "key.fill")
@@ -39,7 +42,9 @@ struct ListView: View {
                             Text("ログイン情報を追加すると、ここに並びます。").font(.subheadline).foregroundStyle(Brand.muted)
                                 .multilineTextAlignment(.center).padding(.top, 8)
                             Button { model.startDraft(nil) } label: { Label("最初の項目を追加", systemImage: "plus") }
-                                .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 260).padding(.top, 24)
+                                .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 300).padding(.top, 24)
+                            Button { importing = true } label: { Text("ほかのパスワードマネージャーから移行") }
+                                .buttonStyle(SecondaryButtonStyle()).frame(maxWidth: 300).padding(.top, 10)
                         }
                         .padding(.horizontal, 32)
                         Spacer()
@@ -50,6 +55,7 @@ struct ListView: View {
                         Section {
                             VStack(alignment: .leading, spacing: 14) {
                                 header
+                                if model.recoveryPending { recoveryBanner }
                                 searchField
                                 chips
                             }
@@ -72,6 +78,14 @@ struct ListView: View {
                         .listSectionSeparator(.hidden)
                         if showShared && !(shared.unlocked && !query.isEmpty && sharedFiltered.isEmpty) {
                             SharedListSection(items: sharedFiltered, searching: !query.isEmpty) { openShared = $0.id }
+                        }
+                        if query.isEmpty {
+                            Section {
+                                importRow
+                                    .listRowInsets(EdgeInsets(top: 18, leading: 20, bottom: 24, trailing: 20))
+                                    .listRowBackground(Color.clear).listRowSeparator(.hidden)
+                            }
+                            .listSectionSeparator(.hidden)
                         }
                     }
                     .listStyle(.plain)
@@ -99,6 +113,7 @@ struct ListView: View {
             // 閉じるのは、編集画面が `endDraft()` を呼んだときだけ。
             .sheet(item: Binding(get: { model.draft }, set: { _ in })) { draft in EditView(draft: draft) }
             .navigationDestination(item: $openShared) { id in SharedItemView(id: id) }
+            .sheet(isPresented: $importing) { importSheet }
             .refreshable { await model.reload(); await shared.reloadIfChanged() }
             #if DEBUG
             .task {
@@ -106,9 +121,67 @@ struct ListView: View {
                 if Preview.name == "shared-edit" { model.startDraft(Preview.sharedItems[0], shared: true) }
                 if Preview.name == "edit" { model.startDraft(Preview.items[0]) }
                 if Preview.name == "edit-new" || Preview.name == "scanner" { model.startDraft(nil) }
+                if Preview.name?.hasPrefix("import") == true { importing = true }
             }
             #endif
         }
+    }
+
+    /// 移行の画面。見た目の確認では、見本の段階から始める。
+    @ViewBuilder
+    private var importSheet: some View {
+        #if DEBUG
+        if let name = Preview.name, name.hasPrefix("import") {
+            ImportView(step: Preview.importStep, destination: Preview.importDestination, expanded: name == "import-steps" ? "chrome" : nil)
+        } else {
+            ImportView()
+        }
+        #else
+        ImportView()
+        #endif
+    }
+
+    /// 復旧キットをまだ保存していないときの知らせ。押すと、新しい復旧キットを出す。
+    private var recoveryBanner: some View {
+        Button { Task { await model.renewRecovery() } } label: {
+            HStack(spacing: 12) {
+                IconBox(systemName: "exclamationmark.triangle.fill", tint: Brand.warn, background: Brand.warnSoft, size: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("復旧の備えがまだです").font(.subheadline.weight(.semibold)).foregroundStyle(Brand.warn)
+                    Text("いま端末を失うと、パスワードを取り戻せません。").font(.footnote).foregroundStyle(Brand.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Brand.faint)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .background(Brand.warnSoft, in: RoundedRectangle(cornerRadius: Brand.radius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Brand.radius, style: .continuous).strokeBorder(Brand.warn.opacity(0.25)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(model.busy)
+        .accessibilityHint("復旧キットを保存")
+    }
+
+    /// 一覧のいちばん下の、移行の入り口。
+    private var importRow: some View {
+        Button { importing = true } label: {
+            HStack(spacing: 12) {
+                IconBox(systemName: "square.and.arrow.down", tint: Brand.muted, background: Brand.surface3, size: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("ほかのパスワードマネージャーから移行").font(.subheadline.weight(.semibold)).foregroundStyle(Brand.text)
+                    Text("書き出したファイルを、この iPhone の中で読み込みます。").font(.footnote).foregroundStyle(Brand.muted)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Brand.faint)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .vaultCard(radius: Brand.radius)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     /// 印と「NoHack」、右にロック・承認・追加のボタン。

@@ -21,6 +21,7 @@ required-features = ["bindgen"]
 [dependencies]
 uniffi = "0.33"
 vault-core.workspace = true
+importer.workspace = true
 totp.workspace = true
 browser-protocol.workspace = true
 i18n.workspace = true

@@ -162,49 +162,131 @@ struct SetupView: View {
     }
 }
 
+/// 復旧キットを保存する画面。保存は後回しにできる（一覧の上で知らせ続ける）。
 struct SharesView: View {
     @EnvironmentObject var model: AppModel
     let info: RecoveryInfo
-    @State private var confirmed = false
+    /// 共有シートに渡している、復旧キットのファイル。
+    @State private var sharing: KitFile?
+    @State private var showShares = false
+
+    private var places: String {
+        var names: [String] = []
+        for name in info.storedIn where !names.contains(name) { names.append(name) }
+        return names.formatted(.list(type: .and))
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("復旧断片を控えてください").font(.title2.bold()).foregroundStyle(Brand.text).padding(.top, 24)
-                Text("端末を失ったときは、この断片で復旧します。\n紙に書くなどして、別々の場所に保管してください。")
-                    .font(.subheadline).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
-                Label("この画面を閉じると、二度と表示できません。", systemImage: "exclamationmark.triangle.fill")
-                    .font(.footnote.weight(.semibold)).foregroundStyle(Brand.warn)
-                    .padding(.horizontal, 14).padding(.vertical, 12).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Brand.warnSoft, in: RoundedRectangle(cornerRadius: Brand.radius, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: Brand.radius, style: .continuous).strokeBorder(Brand.warn.opacity(0.25)))
-                ForEach(Array(info.manual.enumerated()), id: \.offset) { index, share in
-                    VStack(alignment: .leading, spacing: 8) {
-                        SectionLabel(text: "断片 \(index + 1) / \(info.manual.count)")
-                        Text(share).font(.system(.subheadline, design: .monospaced).weight(.medium)).foregroundStyle(Brand.text)
-                            .lineSpacing(3).textSelection(.enabled)
+                Text("復旧キットを保存してください").font(.title2.bold()).foregroundStyle(Brand.text).padding(.top, 24)
+                VStack(alignment: .leading, spacing: 8) {
+                    if !info.storedIn.isEmpty {
+                        Text("復旧に使うデータの一部は、\(places)に保存しました。残りが、この復旧キットです。")
                     }
-                    .padding(16).frame(maxWidth: .infinity, alignment: .leading)
-                    .vaultCard(radius: Brand.radius)
+                    Text("端末を失ったときに、Vault を開き直すためのものです。ファイルに保存するか、印刷して、他人に見られない場所に保管してください。")
                 }
+                .font(.subheadline).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                DisclosureGroup(isExpanded: $showShares) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(Array(info.manual.enumerated()), id: \.offset) { index, share in
+                            VStack(alignment: .leading, spacing: 8) {
+                                SectionLabel(text: "断片 \(index + 1) / \(info.manual.count)")
+                                Text(share).font(.system(.subheadline, design: .monospaced).weight(.medium)).foregroundStyle(Brand.text)
+                                    .lineSpacing(3).textSelection(.enabled)
+                                Button { model.copy(share, label: String(localized: "復旧断片"), clearAfter: 60) } label: {
+                                    Label("コピー", systemImage: "doc.on.doc")
+                                }
+                                .buttonStyle(SecondaryButtonStyle())
+                            }
+                            .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                            .vaultCard(radius: Brand.radius)
+                        }
+                        Button { model.finishRecovery(saved: true) } label: { Text("控えました") }
+                            .buttonStyle(SecondaryButtonStyle())
+                    }
+                    .padding(.top, 12)
+                } label: {
+                    Text("画面に表示して書き写す").font(.subheadline.weight(.medium)).foregroundStyle(Brand.brandText)
+                        .frame(minHeight: 44)
+                }
+                .tint(Brand.brandText)
             }
             .padding(.horizontal, 20).padding(.bottom, 16)
         }
         .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 14) {
-                Toggle("すべて控えて、別々の場所に保管しました", isOn: $confirmed).font(.subheadline.weight(.medium))
-                    .foregroundStyle(Brand.text).tint(Brand.brand)
-                    .frame(minHeight: 44)
-                Button {
-                    model.go(.list)
-                    Task { await model.reload() }
-                } label: { Text("続ける") }
-                    .buttonStyle(PrimaryButtonStyle()).disabled(!confirmed)
+            VStack(spacing: 6) {
+                Button { sharing = KitFile.write(model.recoveryKit(info)) } label: {
+                    Label("復旧キットを保存", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                Button("あとで") { model.finishRecovery(saved: false) }
+                    .buttonStyle(QuietButtonStyle())
             }
             .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 12)
             .background { BottomFade() }
         }
+        .sheet(item: $sharing, onDismiss: { KitFile.clear() }) { file in
+            KitShareSheet(file: file) { saved in
+                sharing = nil
+                KitFile.clear()
+                if saved { model.finishRecovery(saved: true) }
+            }
+            .ignoresSafeArea()
+        }
+        .onDisappear { KitFile.clear() }
     }
+}
+
+/// 共有シートに渡すための、復旧キットの一時ファイル。アプリのキャッシュの中にだけ置き、渡し終えたら消す。
+struct KitFile: Identifiable {
+    let id = UUID()
+    let url: URL
+    let text: String
+
+    private static var base: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("recovery-kit", isDirectory: true)
+    }
+
+    /// 一時ファイルを消す。
+    static func clear() {
+        try? FileManager.default.removeItem(at: base)
+    }
+
+    static func write(_ text: String) -> KitFile? {
+        guard !text.isEmpty else { return nil }
+        let manager = FileManager.default
+        // 前に残ったものがあれば片付ける（途中でアプリが終わったときの残り）。
+        clear()
+        let dir = base.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let url = dir.appendingPathComponent("NoHack-recovery-kit.txt")
+        do {
+            try manager.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: url, options: [.atomic, .completeFileProtection])
+        } catch {
+            clear()
+            return nil
+        }
+        return KitFile(url: url, text: text)
+    }
+}
+
+/// OS の共有シート（「ファイル」に保存・AirDrop・プリントなど）。`done` に、渡し終えたかを返す。
+private struct KitShareSheet: UIViewControllerRepresentable {
+    let file: KitFile
+    let done: (Bool) -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        // 文章の印刷用の形も渡す（「プリント」を選べるようにする）。ほかの渡し先はファイルを使う。
+        let printer = UISimpleTextPrintFormatter(text: file.text)
+        let sheet = UIActivityViewController(activityItems: [file.url, printer], applicationActivities: nil)
+        // クリップボードには、消える期限を付けられないので出さない（断片ごとの「コピー」は期限つき）。
+        sheet.excludedActivityTypes = [.copyToPasteboard]
+        sheet.completionWithItemsHandler = { _, completed, _, _ in done(completed) }
+        return sheet
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 // MARK: 解錠・復旧
@@ -227,7 +309,7 @@ struct LockedView: View {
                 Label(model.busy ? "本人確認を待っています…" : "ロックを解除", systemImage: "faceid")
             }
             .buttonStyle(PrimaryButtonStyle()).disabled(model.busy)
-            Button("解除できないときは、復旧断片で復旧") { model.go(.recover) }
+            Button("解除できないときは、復旧キットで復旧") { model.go(.recover) }
                 .buttonStyle(QuietButtonStyle()).padding(.top, 6)
         }
         .padding(.horizontal, 20).padding(.bottom, 4)
@@ -246,7 +328,7 @@ struct RecoverView: View {
             Form {
                 Group {
                     Section {
-                        TextField("1 個目（nhr1-…）", text: $first, axis: .vertical).lineLimit(1...3)
+                        TextField("1 個目（nhr1-…）", text: $first, axis: .vertical).lineLimit(1...4)
                             .font(.system(.body, design: .monospaced))
                             .autocorrectionDisabled().textInputAutocapitalization(.never)
                         TextField("2 個目（なくてもよい）", text: $second, axis: .vertical).lineLimit(1...3)
@@ -255,12 +337,12 @@ struct RecoverView: View {
                     } header: {
                         FormHeader(text: "復旧断片")
                     } footer: {
-                        Text("2 個目は、この端末か iCloud に残っていれば不要です。").foregroundStyle(Brand.faint)
+                        Text("復旧キットの中身をそのまま貼り付けられます。2 個目は、この端末か iCloud に残っていれば不要です。").foregroundStyle(Brand.faint)
                     }
                     Section {
                         VStack(alignment: .leading, spacing: 10) {
                             point("key.fill", "Vault を開き直し、この iPhone の新しい鍵に結び付けます。")
-                            point("arrow.triangle.2.circlepath", "完了すると古い断片は使えなくなり、新しい断片を発行します。")
+                            point("arrow.triangle.2.circlepath", "完了すると古い復旧キットは使えなくなり、新しい復旧キットを発行します。")
                         }
                         .padding(.vertical, 4)
                     } header: {

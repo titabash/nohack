@@ -33,26 +33,35 @@
     <string name="feature_device_title">鍵はこの端末の中だけ</string>
     <string name="feature_device_text">端末の鍵ストアで守り、外には出しません。</string>
     <string name="feature_recovery_title">機種変更にも備える</string>
-    <string name="feature_recovery_text">復旧断片を控えて、別々の場所に保管します。</string>
+    <string name="feature_recovery_text">復旧キットを保存しておけば、新しい端末で元に戻せます。</string>
     <string name="preparing">準備しています…</string>
     <string name="get_started">始める</string>
 
-    <!-- 復旧断片 -->
-    <string name="shares_title">復旧断片を控えてください</string>
-    <string name="shares_text">端末を失ったときに、この断片で復旧します。紙に書くなどして、別々の場所に保管してください。</string>
-    <string name="shares_warning">この画面を閉じると、二度と表示できません。</string>
+    <!-- 復旧キット -->
+    <string name="kit_title">復旧キットを保存してください</string>
+    <string name="kit_text">端末を失ったときに、Vault を開き直すためのものです。ファイルに保存するか、印刷して、他人に見られない場所に保管してください。</string>
+    <string name="kit_stored_in">復旧に使うデータの一部は、%1$sに保存しました。残りが、この復旧キットです。</string>
+    <string name="kit_save">復旧キットを保存</string>
+    <string name="kit_show">画面に表示して書き写す</string>
+    <string name="copy">コピー</string>
+    <string name="kit_written">控えました</string>
+    <string name="later">あとで</string>
+    <string name="kit_saved">復旧キットを保存しました。</string>
+    <string name="kit_save_failed">復旧キットを保存できませんでした。別の場所を選んでください。</string>
+    <string name="label_recovery_share">復旧断片</string>
+    <string name="recovery_pending_title">復旧の備えがまだです</string>
+    <string name="recovery_pending_text">いま端末を失うと、パスワードを取り戻せません。</string>
     <string name="share_n_of">断片 %1$d / %2$d</string>
-    <string name="shares_confirm">すべて控えて、別々の場所に保管します</string>
-    <string name="continue_">続ける</string>
 
     <!-- ロック・復旧 -->
     <string name="waiting_verification">本人確認を待っています…</string>
-    <string name="recover_link">解除できないときは、復旧断片で復旧</string>
+    <string name="recover_link">解除できないときは、復旧キットで復旧</string>
     <string name="recover_title">復旧</string>
-    <string name="recover_text">控えておいた復旧断片で、この端末の Vault を開き直します。</string>
-    <string name="recover_bullet_old">復旧すると、古い断片は使えなくなります。</string>
-    <string name="recover_bullet_new">代わりに、新しい断片が発行されます。</string>
+    <string name="recover_text">保存しておいた復旧キットで、この端末の Vault を開き直します。</string>
+    <string name="recover_bullet_old">復旧すると、古い復旧キットは使えなくなります。</string>
+    <string name="recover_bullet_new">代わりに、新しい復旧キットが発行されます。</string>
     <string name="share_first">1 個目の断片</string>
+    <string name="share_first_note">復旧キットの中身をそのまま貼り付けられます。</string>
     <string name="share_second">2 個目の断片</string>
     <string name="share_second_hint">この端末に残っていれば不要</string>
     <string name="recovering">復旧しています…</string>
@@ -289,4 +298,63 @@
     <string name="update_text">NoHack の新しい版があります。押すと入れます。</string>
     <string name="update_downloading">新しい版を取ってきています…</string>
     <string name="update_failed">更新を入れられませんでした。押すともう一度試します。</string>
+    <!-- ほかのパスワードマネージャーからの移行 -->
+    <string name="import_entry">ほかのパスワードマネージャーから移行</string>
+    <string name="import_bar_title">移行</string>
+    <string name="more_menu">そのほかの操作</string>
+    <string name="import_title">ほかのパスワードマネージャーから移行</string>
+    <string name="import_text">いま使っている製品で書き出したファイルを選んでください。形式は自動で見分けます。</string>
+    <string name="import_on_device">ファイルはこのスマートフォンの中だけで読みます。どこにも送らず、NoHack の中にも写しません。</string>
+    <string name="import_sources_label">書き出しの手順</string>
+    <string name="import_choose_file">ファイルを選ぶ</string>
+    <string name="import_formats">CSV・JSON・1PUX・zip</string>
+    <string name="import_reading">読んでいます…</string>
+    <string name="import_read_failed">ファイルを読めませんでした。もう一度選んでください。</string>
+    <string name="import_too_large">ファイルが大きすぎます。書き出しファイルを選んでください。</string>
+    <string name="import_source_google">Google パスワード マネージャー / Chrome</string>
+    <string name="import_source_other">そのほか（CSV）</string>
+    <string name="import_source_apple">Apple のパスワード / Safari</string>
+    <string name="import_steps_google">このスマートフォンの「設定」→「パスワードとアカウント」→「Google」を開き、歯車のボタンから「パスワードをエクスポート」を選びます。Chrome では「設定」→「Google パスワード マネージャー」→「設定」→「パスワードをエクスポート」です。ファイルは「ダウンロード」に保存されます。</string>
+    <string name="import_steps_1password">パソコンの 1Password のアプリで「ファイル」→「書き出す」を開き、アカウントを選んで「1PUX」で書き出します。そのファイルをこのスマートフォンに移してください。</string>
+    <string name="import_steps_bitwarden">Bitwarden で「設定」→「保管庫」→「保管庫のエクスポート」（パソコンでは「ツール」→「保管庫のエクスポート」）を開き、形式に「.json」（暗号化なし）を選びます。</string>
+    <string name="import_steps_apple">Mac の「パスワード」アプリで「ファイル」→「すべてのパスワードをファイルに書き出す」を選びます。そのファイルをこのスマートフォンに移してください。</string>
+    <string name="import_steps_firefox">パソコンの Firefox でアドレスバーに about:logins と入れ、右上の「…」→「パスワードをエクスポート」を選びます。そのファイルをこのスマートフォンに移してください。</string>
+    <string name="import_steps_lastpass">LastPass の保管庫で「詳細オプション」→「エクスポート」を選び、CSV を保存します。</string>
+    <string name="import_steps_dashlane">Dashlane の「設定」→「データのエクスポート」で CSV を書き出します（zip のまま選べます）。</string>
+    <string name="import_steps_proton">Proton Pass の「設定」→「エクスポート」で、暗号化しない形式（CSV または JSON）を選びます。</string>
+    <string name="import_steps_keepassxc">KeePassXC で「データベース」→「エクスポート」→「CSV ファイル」を選びます。</string>
+    <string name="import_steps_other">多くの製品は CSV で書き出せます。1 行目に「name」「url」「username」「password」などの見出しがあれば読めます。</string>
+    <plurals name="import_read_title">
+        <item quantity="other">%1$s から %2$d 件を読みました</item>
+    </plurals>
+    <string name="import_stat_new">新しい項目</string>
+    <string name="import_stat_existing">すでにある</string>
+    <string name="import_stat_totp">2FA つき</string>
+    <plurals name="import_skipped">
+        <item quantity="other">カード・住所など、ログイン情報とメモ以外の %1$d 件は取り込みません。</item>
+    </plurals>
+    <plurals name="import_merged">
+        <item quantity="other">ファイルの中で重なっていた %1$d 件は 1 つにまとめました。</item>
+    </plurals>
+    <string name="import_include_duplicates">すでにある項目（サイトとユーザー名が同じ）も、別の項目として取り込む</string>
+    <string name="import_destination">取り込み先</string>
+    <string name="import_dest_phone">この端末</string>
+    <string name="import_dest_phone_text">このスマートフォンだけで使います</string>
+    <string name="import_dest_shared">パソコンと共有</string>
+    <string name="import_dest_shared_text">このスマートフォンとパソコンで使えます</string>
+    <string name="import_dest_shared_locked">施錠中です。一覧で開いてから選べます。</string>
+    <string name="import_exists">すでにある</string>
+    <string name="import_note">メモ</string>
+    <plurals name="import_more">
+        <item quantity="other">ほか %1$d 件</item>
+    </plurals>
+    <string name="import_choose_another">ファイルを選び直す</string>
+    <plurals name="import_commit">
+        <item quantity="other">%1$d 件を取り込む</item>
+    </plurals>
+    <plurals name="import_done">
+        <item quantity="other">%1$d 件を取り込みました</item>
+    </plurals>
+    <string name="import_done_warning">書き出したファイルには、パスワードがそのまま入っています。「ダウンロード」など保存した場所から消し、ゴミ箱からも消してください。前のパスワードマネージャーのデータは、NoHack で使えることを確かめてから消すと安心です。</string>
+    <string name="import_go_to_items">一覧へ</string>
 </resources>

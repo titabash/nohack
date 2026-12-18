@@ -435,6 +435,22 @@ impl SharedDevice {
         Ok(())
     }
 
+    /// 移行の確かめ待ちを、パソコンと共有の Vault に保存し、他の端末には 1 回だけ知らせる。
+    pub fn import_commit(&self, include_duplicates: bool) -> Result<u32, MobileError> {
+        let running = self.running()?;
+        let ctx = self.context(&running)?;
+        let items = crate::import::take(include_duplicates)?;
+        let mut saved = 0u32;
+        let result = {
+            let vault = lock(&running.vault);
+            items.iter().try_for_each(|item| vault.add(&ctx, item, &mut OsRng).map(|_| saved += 1)).map_err(sync_error)
+        };
+        if saved > 0 {
+            self.announce_change(&running, ctx.peers);
+        }
+        result.map(|()| saved)
+    }
+
     pub fn delete(&self, id: String) -> Result<(), MobileError> {
         let running = self.running()?;
         let ctx = self.context(&running)?;

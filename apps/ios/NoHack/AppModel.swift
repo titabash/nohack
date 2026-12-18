@@ -41,7 +41,7 @@ final class AppModel: ObservableObject {
     enum Screen: Equatable {
         case loading
         case setup
-        /// 利用者が控える復旧断片。控えたことを確かめるまで先へ進めない。
+        /// 復旧キット（利用者が保存する復旧断片）。保存は後回しにもできる。
         case shares(RecoveryInfo)
         case locked
         case recover
@@ -53,6 +53,8 @@ final class AppModel: ObservableObject {
     @Published var error: String?
     @Published var notice: String?
     @Published var busy = false
+    /// 復旧キットをまだ保存していない（一覧の上で知らせる）。
+    @Published var recoveryPending = false
     /// 書きかけの追加・編集。あれば、一覧の上に編集画面を出す。
     @Published private(set) var draft: Draft?
 
@@ -189,6 +191,12 @@ final class AppModel: ObservableObject {
             _ = await run { try $0.passkeyCreate(rpId: "example.com", userName: "alice", displayName: "Alice", userHandle: Data("a".utf8), clientDataHash: Data(repeating: 1, count: 32)) }
         }
         #endif
+        #if DEBUG
+        let previewing = Preview.active
+        #else
+        let previewing = false
+        #endif
+        if !previewing, let vault { recoveryPending = vault.recoveryPending() }
         if let list = await run({ try $0.list() }) {
             items = list
             let passkeys = await run({ try $0.passkeys() }) ?? []
@@ -242,6 +250,30 @@ final class AppModel: ObservableObject {
         return ok == true
     }
 
+    /// 移行の確かめ待ち（`importPreview`）を、この iPhone の Vault に保存する。保存した数を返す。
+    /// 失敗は一覧の知らせではなく、取り込みの画面に出す（`message` が nil なら取り消し）。
+    func importCommit(includeDuplicates: Bool) async -> Result<UInt32, SharedModel.Failure> {
+        guard let vault else { return .failure(SharedModel.Failure(message: String(localized: "操作に失敗しました。"))) }
+        // 解錠の直後の読み込みなど、ほかの処理が終わるのを待つ。
+        while busy { try? await Task.sleep(nanoseconds: 40_000_000) }
+        busy = true
+        let result = await Task.detached { Result { try vault.importCommit(includeDuplicates: includeDuplicates) } }.value
+        busy = false
+        switch result {
+        case .success(let count):
+            await reload()
+            fetchIcons()
+            return .success(count)
+        case .failure(let error):
+            switch error as? MobileError {
+            case .Locked?: items = []; screen = .locked; return .failure(SharedModel.Failure(message: nil))
+            case .Cancelled?: return .failure(SharedModel.Failure(message: nil))
+            case .Failed(let message)?: return .failure(SharedModel.Failure(message: message))
+            default: return .failure(SharedModel.Failure(message: String(localized: "操作に失敗しました。")))
+            }
+        }
+    }
+
     func secret(_ id: String) async -> ItemSecret? {
         await run { try $0.reveal(id: id) }
     }
@@ -267,6 +299,44 @@ final class AppModel: ObservableObject {
     }
 
     func generate() -> String { generatePassword(length: 20) }
+
+    // MARK: 復旧キット
+
+    /// 復旧キットの文章（保存・共有・印刷する中身）。
+    func recoveryKit(_ info: RecoveryInfo) -> String {
+        vault?.recoveryKit(manual: info.manual, storedIn: info.storedIn) ?? ""
+    }
+
+    /// 復旧キットの画面を閉じる。`saved` なら、保存した（控えた）ことを覚える。
+    func finishRecovery(saved: Bool) {
+        if saved {
+            vault?.confirmRecovery()
+            recoveryPending = false
+        } else {
+            recoveryPending = vault?.recoveryPending() ?? false
+        }
+        error = nil
+        // 保存先の画面へ移っている間に施錠されていたら、解錠から。
+        if vault?.status().unlocked == true {
+            screen = .list
+            Task { await reload() }
+        } else {
+            items = []
+            screen = .locked
+        }
+        if saved { flash(String(localized: "復旧キットを保存しました。")) }
+    }
+
+    /// 一覧の知らせから。復旧鍵を作り直して、新しい復旧キットの画面を出す（古い断片は使えなくなる）。
+    func renewRecovery() async {
+        guard let info = await run({ try $0.refreshRecovery() }) else { return }
+        if info.manual.isEmpty {
+            // 預け先がそろい、控えるものがなくなった。
+            recoveryPending = false
+        } else {
+            screen = .shares(info)
+        }
+    }
 
     private func showRecovery(_ info: RecoveryInfo) {
         if info.manual.isEmpty {

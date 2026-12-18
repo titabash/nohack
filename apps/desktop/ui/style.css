@@ -302,6 +302,16 @@ code.box { background: var(--bg); max-height: 96px; overflow-y: auto; display: b
 .nudge.option { background: var(--brand-soft); border-color: transparent; color: var(--brand-text); }
 .nudge.option > .ic:last-child { color: inherit; opacity: 0.6; }
 .nudge.option:hover:not(:disabled) { background: var(--brand-soft); border-color: var(--brand); }
+.nudge.option.warn { background: var(--warn-soft); color: var(--warn-text); }
+.nudge.option.warn:hover:not(:disabled) { background: var(--warn-soft); border-color: var(--warn-text); }
+.nudge.option.warn .option-text > span { color: inherit; opacity: 0.85; }
+/* ふだんは畳んでおく、補助の操作 */
+details.more { display: flex; flex-direction: column; gap: 10px; }
+details.more > summary { cursor: pointer; color: var(--muted); font-size: 12.5px; padding: 4px 2px; }
+details.more > summary:hover { color: var(--text); }
+details.more[open] > summary { margin-bottom: 8px; }
+details.more > .share { margin-bottom: 10px; }
+details.more > .share > button { align-self: flex-start; }
 
 /* 確認（ブラウザ拡張・AI エージェントからの依頼） */
 .overlay { position: fixed; inset: 0; background: var(--bg); padding: 18px 16px 16px; display: flex; z-index: 30; animation: rise 0.18s ease-out; isolation: isolate; }
@@ -384,3 +394,34 @@ footer { color: var(--faint); font-size: 11px; text-align: center; padding: 7px 
   .spinner { animation-duration: 2.4s; }
   button, input { transition: none; }
 }
+
+/* 移行 */
+.sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.source {
+  display: flex; align-items: center; gap: 9px; justify-content: flex-start; min-height: 46px; padding: 6px 10px 6px 7px;
+  border-color: var(--line); border-radius: 12px; background: var(--surface); font-weight: 500; font-size: 12.5px; text-align: left; white-space: normal;
+}
+.source > span { overflow: hidden; text-overflow: ellipsis; }
+.source.on { border-color: var(--brand); background: var(--brand-soft); color: var(--text); box-shadow: inset 0 0 0 1px var(--brand); }
+.dropzone {
+  position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-height: 120px; padding: 16px;
+  border: 1.5px dashed var(--line); border-radius: 16px; background: var(--surface); color: var(--muted); text-align: center; cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+.dropzone:hover, .dropzone.over { border-color: var(--brand); background: var(--brand-soft); }
+.dropzone:focus-within { border-color: var(--brand); }
+.dropzone > .ic { width: 22px; height: 22px; color: var(--brand-text); }
+.dropzone > strong { color: var(--text); font-size: 14px; }
+.dropzone > span { font-size: 12px; }
+.dropzone > input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.dropzone.busy { cursor: progress; }
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.stats > div { display: flex; flex-direction: column; gap: 2px; padding: 9px 10px; border-radius: 12px; background: var(--surface-2); }
+.stats strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+.stats span { color: var(--muted); font-size: 11.5px; }
+.import-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.import-list li { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 10px; }
+.import-list li.dim { opacity: 0.45; }
+.import-list li.more { color: var(--muted); font-size: 12px; justify-content: center; }
+.import .done { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 22px 0 6px; text-align: center; }
+.import .done > strong { font-size: 16px; }

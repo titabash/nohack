@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
@@ -44,6 +46,17 @@ class MainActivity : FragmentActivity() {
     private lateinit var model: AppModel
     private lateinit var approval: ApprovalModel
     private lateinit var shared: SharedModel
+    private val handler = Handler(Looper.getMainLooper())
+
+    /** ファイルを選ぶ画面から戻らないまま期限を過ぎたときの施錠。 */
+    private val lockLater = Runnable { lockAll() }
+
+    /** 裏に回ったときの施錠。 */
+    private fun lockAll() {
+        model.lockNow()
+        approval.stop()
+        shared.stop()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,6 +100,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        handler.removeCallbacks(lockLater)
         KeystoreKeys.activity = WeakReference(this)
         approval.start()
         shared.start()
@@ -105,13 +119,22 @@ class MainActivity : FragmentActivity() {
         shared.pause()
     }
 
+    override fun onDestroy() {
+        // ファイルを選んでいる間に閉じられたら、待たずに施錠する。
+        if (handler.hasCallbacks(lockLater)) {
+            handler.removeCallbacks(lockLater)
+            lockAll()
+        }
+        super.onDestroy()
+    }
+
     override fun onStop() {
         super.onStop()
         // 裏に回ったら、すぐ施錠する（画面の回転などでは施錠しない）。
         if (!isChangingConfigurations) {
-            model.lockNow()
-            approval.stop()
-            shared.stop()
+            // 移行のファイルを選ぶ OS の画面へ移っただけなら、戻ってくるまで待つ（期限を過ぎたら施錠する）。
+            val grace = model.pickerGraceLeft()
+            if (grace != null) handler.postDelayed(lockLater, grace) else lockAll()
         }
     }
 }

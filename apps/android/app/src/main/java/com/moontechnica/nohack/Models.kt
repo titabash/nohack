@@ -39,7 +39,7 @@ sealed interface Screen {
     data object Loading : Screen
     data object Setup : Screen
 
-    /** 利用者が控える復旧断片。控えたことを確かめるまで先へ進めない。 */
+    /** 復旧キット（利用者が保存する復旧断片）。保存は後回しにもできる。 */
     data class Shares(val info: RecoveryInfo) : Screen
     data object Locked : Screen
     data object Recover : Screen
@@ -74,6 +74,9 @@ class Draft(val item: Item?) {
 /** 書きかけを残しておく時間。 */
 private const val DRAFT_KEEP_MS = 10 * 60 * 1000L
 
+/** ファイルを選ぶ OS の画面を開いている間、施錠を待つ時間。過ぎたら、選んでいる途中でも施錠する。 */
+private const val PICKER_GRACE_MS = 3 * 60 * 1000L
+
 /**
  * 画面の状態と、コア（MobileVault）への呼び出し。
  * 画面は鍵も Vault も持たない。パスワードを受け取るのは、編集画面を開いたときとコピーするときだけ。
@@ -95,9 +98,20 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     var busy by mutableStateOf(false)
         private set
 
+    /** 復旧キットをまだ保存していない（一覧の上で知らせる）。 */
+    var recoveryPending by mutableStateOf(false)
+        private set
+
     /** 書きかけの追加・編集。あれば、一覧の代わりに編集画面を出す。 */
     var draft by mutableStateOf<Draft?>(null)
         private set
+
+    /** ほかのパスワードマネージャーからの移行の途中。あれば、一覧の代わりに移行の画面を出す。 */
+    var importFlow by mutableStateOf<ImportFlow?>(null)
+        private set
+
+    /** ファイルを選ぶ OS の画面を開いている間の、施錠を待つ期限（端末の起動からの経過時間）。0 なら開いていない。 */
+    private var pickerUntil = 0L
 
     private var vault: MobileVault? = null
     private var didAutoUnlock = false
@@ -118,11 +132,59 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 検証用: 本人確認を始めずに、指定の画面を見本として出す（確認用のビルドだけ）。 */
-    fun preview(next: Screen, sample: List<Item>? = null) {
+    fun preview(next: Screen, sample: List<Item>? = null, pending: Boolean = false) {
         if (!BuildConfig.DEBUG) return
         didAutoUnlock = true
         screen = next
         if (sample != null) items = sample
+        recoveryPending = pending
+    }
+
+    /** 検証用: 移行の画面を、見本の状態で出す（確認用のビルドだけ）。 */
+    fun previewImport(step: ImportStep, toShared: Boolean = false, expanded: Int? = null) {
+        if (!BuildConfig.DEBUG) return
+        importFlow = ImportFlow().also {
+            it.step = step
+            it.toShared = toShared
+            it.expanded = expanded
+        }
+    }
+
+    // 移行
+
+    fun startImport() {
+        importFlow = ImportFlow()
+    }
+
+    /** 移行を終える。読んだまま取り込んでいない項目は捨てる。 */
+    fun endImport() {
+        importFlow = null
+        importCancelQuietly()
+    }
+
+    /** 移行の確かめ待ちを、この端末の Vault に保存する。保存した数を返す（失敗は null。理由は error に出る）。 */
+    suspend fun importCommit(includeDuplicates: Boolean): UInt? {
+        val count = core { it.importCommit(includeDuplicates) } ?: return null
+        reload()
+        fetchIcons()
+        return count
+    }
+
+    /** ファイルを選ぶ OS の画面を開く直前に呼ぶ。その間だけ、裏に回っても施錠を待つ。 */
+    fun pickerOpening() {
+        pickerUntil = SystemClock.elapsedRealtime() + PICKER_GRACE_MS
+    }
+
+    fun pickerClosed() {
+        pickerUntil = 0L
+    }
+
+    /** ファイルを選ぶ画面を開いているなら、施錠するまでの残りの時間。開いていなければ null。 */
+    fun pickerGraceLeft(): Long? {
+        // 一覧（移行のファイル選び）と、復旧キットの保存先選びの間だけ。
+        if (pickerUntil == 0L || (screen != Screen.List && screen !is Screen.Shares)) return null
+        val left = pickerUntil - SystemClock.elapsedRealtime()
+        return if (left > 0) left else null
     }
 
     // 画面の切り替え
@@ -134,6 +196,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     /** 施錠する。`manual` は利用者が押したとき。その場で本人確認を始めたりはしない（前面に戻ったときだけ始める）。 */
     fun lockNow(manual: Boolean = false) {
+        pickerUntil = 0L
+        // 移行の途中なら取りやめる（読んだパスワードを、施錠したあとまでメモリーに残さない）。
+        if (importFlow != null) endImport()
         iconJob?.cancel()
         iconJob = null
         vault?.lock()
@@ -242,6 +307,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     suspend fun reload() {
+        vault?.let { v -> recoveryPending = withContext(Dispatchers.IO) { v.recoveryPending() } }
         core { it.list() }?.let { items = it }
     }
 
@@ -305,6 +371,35 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     suspend fun totpCode(id: String): TotpCode? = core { it.totpCode(id) }
 
     fun generate(): String = generatePassword(20u)
+
+    // 復旧キット
+
+    /** 復旧キットの文章（保存する中身）。 */
+    fun recoveryKit(info: RecoveryInfo): String = vault?.recoveryKit(info.manual, info.storedIn) ?: ""
+
+    /** 復旧キットの画面を閉じる。`saved` なら、保存した（控えた）ことを覚える。 */
+    fun finishRecovery(saved: Boolean) {
+        val v = vault ?: return
+        if (saved) v.confirmRecovery()
+        recoveryPending = !saved && v.recoveryPending()
+        error = null
+        // 保存先の画面へ移っている間に施錠されていたら、解錠から。
+        if (v.status().unlocked) {
+            screen = Screen.List
+            refresh()
+        } else {
+            items = emptyList()
+            screen = Screen.Locked
+        }
+        if (saved) flash(str(R.string.kit_saved))
+    }
+
+    /** 一覧の知らせから。復旧鍵を作り直して、新しい復旧キットの画面を出す（古い断片は使えなくなる）。 */
+    fun renewRecovery() = viewModelScope.launch {
+        val info = core { it.refreshRecovery() } ?: return@launch
+        // 控えるものがなくなっていたら、知らせを消すだけ。
+        if (info.manual.isEmpty()) recoveryPending = false else screen = Screen.Shares(info)
+    }
 
     private fun showRecovery(info: RecoveryInfo) {
         if (info.manual.isEmpty()) {

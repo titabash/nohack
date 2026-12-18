@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod kit;
 pub mod placement;
 
 use curve25519_dalek::ristretto::RistrettoPoint;
