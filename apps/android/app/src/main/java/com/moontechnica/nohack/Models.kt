@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +49,29 @@ sealed interface Screen {
 internal fun dataDir(app: Application) = File(app.noBackupFilesDir, "vault")
 
 /**
+ * 書きかけの追加・編集。`item` が null なら、新しい項目。
+ * 画面ではなくここ（AppModel）に持つ。URL を写しにブラウザへ切り替えると施錠されるが、戻って解錠したら続きから書ける。
+ * メモリの中だけに置き、保存・キャンセルしたときと、裏に回って 10 分たったときに消す。
+ */
+class Draft(val item: Item?) {
+    var title by mutableStateOf(item?.title ?: "")
+    var username by mutableStateOf(item?.username ?: "")
+    var url by mutableStateOf(item?.url ?: "")
+    var password by mutableStateOf("")
+    var notes by mutableStateOf("")
+    var totp by mutableStateOf("")
+
+    /** 既存の項目の秘密（パスワード・メモ・2FA）を読み込めたか。読み込む前に保存すると、空で上書きしてしまう。 */
+    var loaded by mutableStateOf(item == null)
+
+    /** 読み込みに失敗した（やり直しのボタンを出す）。 */
+    var loadFailed by mutableStateOf(false)
+}
+
+/** 書きかけを残しておく時間。 */
+private const val DRAFT_KEEP_MS = 10 * 60 * 1000L
+
+/**
  * 画面の状態と、コア（MobileVault）への呼び出し。
  * 画面は鍵も Vault も持たない。パスワードを受け取るのは、編集画面を開いたときとコピーするときだけ。
  */
@@ -68,9 +92,16 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     var busy by mutableStateOf(false)
         private set
 
+    /** 書きかけの追加・編集。あれば、一覧の代わりに編集画面を出す。 */
+    var draft by mutableStateOf<Draft?>(null)
+        private set
+
     private var vault: MobileVault? = null
     private var didAutoUnlock = false
     private val main = Handler(Looper.getMainLooper())
+    private val dropDraft = Runnable { draft = null }
+    /** 書きかけを残したまま施錠した時刻（端末の起動からの経過時間）。施錠していなければ null。 */
+    private var draftLockedAt: Long? = null
     private var clearClipboard: Runnable? = null
 
     init {
@@ -106,10 +137,60 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         items = emptyList()
         if (screen == Screen.List) screen = Screen.Locked
         didAutoUnlock = manual
+        // 書きかけは、しばらくの間だけ残す。
+        if (draft != null && draftLockedAt == null) {
+            draftLockedAt = SystemClock.elapsedRealtime()
+            main.postDelayed(dropDraft, DRAFT_KEEP_MS)
+        }
+    }
+
+    /** 残す時間を過ぎた書きかけを消す（裏にいる間は、予約した消去が動かないことがある）。 */
+    private fun expireDraft() {
+        val since = draftLockedAt ?: return
+        if (SystemClock.elapsedRealtime() - since >= DRAFT_KEEP_MS) endDraft()
+    }
+
+    /** 追加・編集を始める。 */
+    fun startDraft(item: Item?) {
+        draft = Draft(item)
+    }
+
+    /** 追加・編集を終える（保存した・キャンセルした・削除した）。 */
+    fun endDraft() {
+        main.removeCallbacks(dropDraft)
+        draftLockedAt = null
+        draft = null
+    }
+
+    /**
+     * 編集する項目の秘密を読み込む。読み込めるまで、保存はさせない。
+     * 解錠の直後は一覧の読み込みと重なるので、ほかの処理が終わるのを待ってから読む。
+     */
+    suspend fun loadDraft(): List<PasskeyInfo> {
+        val d = draft ?: return emptyList()
+        val item = d.item ?: return emptyList()
+        d.loadFailed = false
+        while (busy) delay(40)
+        val keys = if (item.hasPasskey) passkeys(item.id) else emptyList()
+        if (d.loaded) return keys
+        while (busy) delay(40)
+        val secret = secret(item.id)
+        if (draft !== d) return keys
+        if (secret != null) {
+            d.password = secret.password
+            d.notes = secret.notes
+            d.totp = secret.totp
+            d.loaded = true
+        } else if (screen == Screen.List) {
+            // 施錠で読めなかったときは、解錠のあとに読み直す。それ以外の失敗は、やり直しを出す。
+            d.loadFailed = true
+        }
+        return keys
     }
 
     /** 前面に戻ったとき、施錠されていれば本人確認を始める（取り消されたら、ボタンで再開する）。 */
     fun becameActive() {
+        expireDraft()
         if (screen == Screen.Locked && !didAutoUnlock) {
             didAutoUnlock = true
             unlock()
@@ -148,6 +229,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     fun unlock() = viewModelScope.launch {
         core { it.unlock() } ?: return@launch
+        // 書きかけが残っていれば、続きから書ける（残す時間を過ぎていたら消す）。
+        expireDraft()
+        main.removeCallbacks(dropDraft)
+        draftLockedAt = null
         screen = Screen.List
         reload()
         fetchIcons()
@@ -270,6 +355,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 }
 
+/** 承認の期限を見るときに許す、端末とパソコンの時計のずれ。 */
+private const val CLOCK_SLACK_MS = 120_000uL
+
 sealed interface PairState {
     data object Unpaired : PairState
 
@@ -374,8 +462,9 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
                 text(e)?.let { message = it }
             }
             PairState.Paired -> try {
+                // 端末の時計がずれていても依頼が消えないように、期限は 2 分の余裕を見る（期限切れはパソコンが断る）。
                 val now = System.currentTimeMillis().toULong()
-                pending = io { it.pending() }.filter { it.expiresAtMs > now && it.requestId !in handled }
+                pending = io { it.pending() }.filter { it.expiresAtMs + CLOCK_SLACK_MS > now && it.requestId !in handled }
                 // 問い合わせの失敗（つながらないなど）の知らせは、つながったら消す。
                 if (message != null && message == pollError) message = null
                 pollError = null
@@ -412,7 +501,8 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
         busy = true
         viewModelScope.launch {
             try {
-                io { if (approve) it.approve(item.requestId) else it.deny(item.requestId) }
+                // 承認は、画面に出した中身（H）に対してだけ。中身が変わっていたら、コアが断る。
+                io { if (approve) it.approve(item.requestId, item.hash) else it.deny(item.requestId) }
                 handled += item.requestId
                 pending = pending.filter { it.requestId != item.requestId }
             } catch (e: Exception) {

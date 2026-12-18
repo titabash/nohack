@@ -45,9 +45,24 @@ type Platform = android_keys::AndroidKeys;
 type Platform = hardware_security::PlatformKeys;
 
 // 鍵を守る仕組みについての、画面に出す文言。
+/// 直前の失敗が「鍵が無効になった」（Android で、画面ロックを外した・設定し直したなど）なら、その説明。
+/// やり直しても開かないので、復旧のしかたを伝える。
+#[cfg(target_os = "android")]
+fn key_invalidated() -> Option<&'static str> {
+    android_keys::take_invalidated().then(|| {
+        i18n::tr!(
+            "画面ロックの設定が変わったため、この端末の鍵が使えなくなりました。Vault は復旧断片で復旧してください（パソコンの承認に使っていた場合は、登録し直してください）。",
+            "This device's key can no longer be used because the screen lock settings changed. Restore your vault with your recovery shares (if you approve actions for your computer, pair this device again)."
+        )
+    })
+}
+#[cfg(not(target_os = "android"))]
+fn key_invalidated() -> Option<&'static str> {
+    None
+}
 #[cfg(target_os = "android")]
 pub(crate) fn key_store_failed() -> &'static str {
-    i18n::tr!("端末の鍵ストアの操作に失敗しました。", "The device key store operation failed.")
+    key_invalidated().unwrap_or(i18n::tr!("端末の鍵ストアの操作に失敗しました。", "The device key store operation failed."))
 }
 #[cfg(not(target_os = "android"))]
 pub(crate) fn key_store_failed() -> &'static str {
@@ -117,7 +132,8 @@ impl From<VaultError> for MobileError {
             VaultError::UserVerification => return Self::Cancelled,
             VaultError::AlreadyExists => i18n::tr!("Vault は既に作成されています。", "A vault already exists."),
             VaultError::NoVault => i18n::tr!("Vault がまだありません。", "There is no vault yet."),
-            VaultError::Unlock => i18n::tr!("この端末の鍵ではこの Vault を開けません。復旧断片で復旧してください。", "This device's key cannot open this vault. Restore it with your recovery shares."),
+            VaultError::Unlock => key_invalidated()
+                .unwrap_or(i18n::tr!("この端末の鍵ではこの Vault を開けません。復旧断片で復旧してください。", "This device's key cannot open this vault. Restore it with your recovery shares.")),
             VaultError::NotFound => i18n::tr!("項目が見つかりません。", "Item not found."),
             VaultError::InvalidIcon => i18n::tr!("サイトのアイコンを読み込めませんでした。", "Could not load the site icon."),
             VaultError::Recovery(RecoveryError::MalformedShare) => {

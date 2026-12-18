@@ -44,6 +44,8 @@ use zeroize::Zeroizing;
 
 /// 操作がないまま施錠するまでの時間。
 const AUTO_LOCK: Duration = Duration::from_secs(5 * 60);
+/// 定期的な処理（2 秒ごと）の間隔がこれ以上あいたら、端末が眠っていたとみなして施錠する。
+const SLEEP_GAP: Duration = Duration::from_secs(30);
 /// コピーしたパスワードをクリップボードから消すまでの時間。
 const CLIPBOARD_CLEAR: Duration = Duration::from_secs(30);
 /// ブラウザ拡張への入力の確認を待つ時間。過ぎたら拒否として扱う。
@@ -74,6 +76,8 @@ struct AppState {
     backup_state: Mutex<&'static str>,
     /// 端末（iPhone）による承認。使い始めるまで通信は始めない。
     link: Mutex<Option<Arc<link::Link>>>,
+    /// 施錠中に AI エージェントがログインを頼んできて、利用者の解錠を待っている。エージェントが名乗った名前。
+    unlock_wanted: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -178,6 +182,9 @@ struct Status {
     approval: Option<approval::ApprovalView>,
     /// 端末（iPhone）による承認の状態。
     link: LinkBrief,
+    /// 施錠中に、AI エージェントがログインを頼んで解錠を待っている。エージェントが名乗った名前。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unlock_wanted: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -237,6 +244,7 @@ fn status(state: State<'_, AppState>) -> Status {
             unlocked: ready && shared.is_unlocked(),
             approval: state.approvals.view(),
             link: link_brief(&state),
+            unlock_wanted: state.unlock_wanted.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             mode: if ready { "shared" } else { "pairing" },
             // 分散モードでは、他の端末がバックアップの役割を持つ。
             backup: "off",
@@ -255,6 +263,7 @@ fn status(state: State<'_, AppState>) -> Status {
         unlocked: inner.vault.as_ref().is_some_and(DeviceVault::is_unlocked),
         approval: state.approvals.view(),
         link: link_brief(&state),
+        unlock_wanted: state.unlock_wanted.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         mode: if exists { "standard" } else { "none" },
         pairing: None,
         backup: *state.backup_state.lock().unwrap_or_else(|e| e.into_inner()),
@@ -337,6 +346,15 @@ fn shared_create(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
 #[tauri::command(async)]
 fn sync_now(state: State<'_, AppState>) -> usize {
     state.shared_ready().map_or(0, |s| s.sync_once())
+}
+
+/// 画面での操作（キー入力やクリック）を、自動ロックの「操作」に数える。開いているときだけ。
+/// コマンドを呼ばない操作（長いメモを書いている間など）で施錠して、入力を失わせないため。
+#[tauri::command(async)]
+fn touch(state: State<'_, AppState>) {
+    if state.user_present() {
+        drop(state.lock());
+    }
 }
 
 /// 確認画面での利用者の答え。
@@ -755,7 +773,18 @@ fn cloud_connect(state: State<'_, AppState>, account: Account) -> Result<Recover
 
 fn finish_in_browser(sign_in: SignIn) -> Result<Zeroizing<String>, cloud_oauth::OAuthError> {
     // 利用者の既定のブラウザで開く。
-    let _ = std::process::Command::new("open").arg(&sign_in.url).status();
+    #[cfg(target_os = "macos")]
+    let mut opener = std::process::Command::new("open");
+    #[cfg(windows)]
+    let mut opener = {
+        // `cmd /C start` は URL の中の & を区切りとして読むので使わない。
+        let mut command = std::process::Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut opener = std::process::Command::new("xdg-open");
+    let _ = opener.arg(&sign_in.url).status();
     sign_in.finish(Duration::from_secs(180))
 }
 
@@ -845,6 +874,8 @@ fn unlock<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> Result<(
 }
 
 fn lock_now(state: &AppState) {
+    // コピーした秘密がクリップボードに残っていれば消す。
+    clear_copied_secret();
     // 施錠したら、確認待ちの入力も取り消す。
     state.approvals.cancel();
     if let Some(link) = state.link() {
@@ -919,6 +950,14 @@ fn fetch_missing_icons<R: Runtime>(app: &AppHandle<R>) {
 fn save_item<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, id: Option<String>, form: ItemForm) -> Result<(), String> {
     if form.title.trim().is_empty() {
         return Err(tr!("題名を入力してください。", "Enter a title.").into());
+    }
+    // 打ち間違えたセットアップキーを、黙って保存しない（ログインのときに初めて気づくことになる）。
+    if !form.totp.trim().is_empty() && totp::Totp::parse(form.totp.trim()).is_err() {
+        return Err(tr!(
+            "2 段階認証のセットアップキーの形式が正しくありません。サイトに表示された英数字（または otpauth:// で始まる文字列）を入力してください。",
+            "That two-factor setup key isn't valid. Enter the letters and numbers the site showed you (or the text starting with otpauth://)."
+        )
+        .into());
     }
     if let Some(shared) = state.shared_ready() {
         drop(state.lock());
@@ -1001,6 +1040,53 @@ fn set_clipboard(text: &str) -> Result<(), String> {
         .map_err(|_| tr!("クリップボードに書き込めませんでした。", "Couldn't copy to the clipboard.").to_string())
 }
 
+/// 秘密（パスワード・確認コード）をクリップボードへ書き込む。クリップボードの履歴を残すアプリや、
+/// ほかの端末への共有に載らないよう、OS ごとの「秘密」の印を付ける。
+fn set_clipboard_secret(text: &str) -> Result<(), String> {
+    let written = arboard::Clipboard::new().and_then(|mut c| {
+        let set = c.set();
+        #[cfg(target_os = "macos")]
+        let set = arboard::SetExtApple::exclude_from_history(set);
+        #[cfg(windows)]
+        let set = {
+            use arboard::SetExtWindows;
+            set.exclude_from_history().exclude_from_cloud()
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let set = arboard::SetExtLinux::exclude_from_history(set);
+        set.text(text)
+    });
+    written.map_err(|_| tr!("クリップボードに書き込めませんでした。", "Couldn't copy to the clipboard.").to_string())
+}
+
+/// 最後にコピーした秘密。施錠や終了のときに、クリップボードに残っていれば消すために覚えておく。
+static LAST_COPIED: Mutex<Option<Zeroizing<String>>> = Mutex::new(None);
+
+/// クリップボードの中身が、最後にコピーした秘密のままなら消す。
+fn clear_copied_secret() {
+    let Some(secret) = LAST_COPIED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+        if clipboard.get_text().is_ok_and(|current| current == *secret) {
+            let _ = clipboard.set_text("");
+        }
+    }
+}
+
+/// 秘密をコピーし、一定時間後、まだ同じ内容なら消す。
+fn copy_secret<R: Runtime>(app: AppHandle<R>, state: &AppState, secret: Zeroizing<String>) -> Result<(), String> {
+    set_clipboard_secret(&secret)?;
+    *LAST_COPIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(secret.clone());
+    let generation = state.clipboard_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        std::thread::sleep(CLIPBOARD_CLEAR);
+        let state = app.state::<AppState>();
+        if state.clipboard_generation.load(Ordering::SeqCst) == generation {
+            clear_copied_secret();
+        }
+    });
+    Ok(())
+}
+
 /// パスワードをクリップボードへ書き込む。画面には渡さない。一定時間後、まだ同じ内容なら消す。
 #[tauri::command(async, rename_all = "snake_case")]
 fn copy_password<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, id: String) -> Result<(), String> {
@@ -1011,21 +1097,25 @@ fn copy_password<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, id: 
         }
         None => with_vault(&state, |v| v.reveal(&id).map(|s| s.password.clone()))?,
     });
-    set_clipboard(&password)?;
-    let generation = state.clipboard_generation.fetch_add(1, Ordering::SeqCst) + 1;
-    std::thread::spawn(move || {
-        std::thread::sleep(CLIPBOARD_CLEAR);
-        let state = app.state::<AppState>();
-        if state.clipboard_generation.load(Ordering::SeqCst) != generation {
-            return;
+    copy_secret(app, &state, password)
+}
+
+/// いまの確認コード（2FA）をクリップボードへ書き込む。設定（秘密鍵）は画面に渡さない。残りの秒数を返す。
+#[tauri::command(async, rename_all = "snake_case")]
+fn copy_totp<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, id: String) -> Result<u64, String> {
+    let setup = Zeroizing::new(match state.shared_ready() {
+        Some(shared) => {
+            drop(state.lock());
+            shared.open(&id, None, false)?.totp.to_string()
         }
-        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            if clipboard.get_text().is_ok_and(|current| current == *password) {
-                let _ = clipboard.set_text("");
-            }
-        }
+        None => with_vault(&state, |v| v.reveal(&id).map(|s| s.totp.clone()))?,
     });
-    Ok(())
+    let totp = totp::Totp::parse(&setup)
+        .map_err(|_| tr!("この項目には、確認コードの設定がありません。", "This item has no verification code set up.").to_string())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let code = totp.at(now);
+    copy_secret(app, &state, Zeroizing::new(code.code))?;
+    Ok(code.seconds_left)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -1085,7 +1175,8 @@ fn passkey_request<R: Runtime>(
         Err(code) => return Response::error(code),
     };
     let described = {
-        let inner = state.lock();
+        // ページからの依頼は、利用者の操作に数えない（ページが依頼を繰り返して、自動ロックを先送りできないように）。
+        let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         let exists = inner.vault.is_some() || DeviceVault::exists(&state.vault_path);
         match inner.vault.as_ref().filter(|v| v.is_unlocked()) {
             None => return Response::error(if exists { ErrorCode::Locked } else { ErrorCode::NoVault }),
@@ -1106,7 +1197,7 @@ fn passkey_request<R: Runtime>(
             Some((agent, purpose)) => link::agent_operation(kind, agent, purpose, &parsed.origin, None, &described.title, &described.username),
             None => link::use_operation(kind, &parsed.origin, None, &described.title, &described.username),
         }),
-        None => state.approvals.request_from(
+        None => match state.approvals.request_outcome(
             kind,
             agent.map_or("", |a| a.0),
             agent.map_or("", |a| a.1),
@@ -1115,16 +1206,29 @@ fn passkey_request<R: Runtime>(
             &described.username,
             APPROVAL_TIMEOUT,
             move || show_main(&notify_app),
-        ),
+        ) {
+            approval::Outcome::Allowed => true,
+            // 別の確認が出ていて、利用者はこの依頼を見ていない。「断られた」ではなく「使えない」と答える
+            // （ページは、ブラウザ自身のパスキーの画面に進める）。
+            approval::Outcome::Busy => return Response::error(ErrorCode::Unavailable),
+            approval::Outcome::Denied | approval::Outcome::NoAnswer => false,
+        },
     };
     if !ok {
         return Response::error(ErrorCode::Denied);
     }
-    let mut inner = state.lock();
-    match inner.vault.as_mut().filter(|v| v.is_unlocked()) {
-        Some(vault) => passkey_bridge::finish(vault, &parsed, &described),
-        None => Response::error(ErrorCode::Locked),
+    let response = {
+        let mut inner = state.lock();
+        match inner.vault.as_mut().filter(|v| v.is_unlocked()) {
+            Some(vault) => passkey_bridge::finish(vault, &parsed, &described),
+            None => Response::error(ErrorCode::Locked),
+        }
+    };
+    // 作ったパスキーは、そのサイトに入る唯一の手段かもしれない。すぐバックアップに入れる。
+    if matches!(response, Response::PasskeyCreated { .. }) {
+        backup_now(state);
     }
+    response
 }
 
 fn show_main<R: Runtime>(app: &AppHandle<R>) {
@@ -1163,6 +1267,7 @@ fn vault_path(app: &AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
 fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder.invoke_handler(tauri::generate_handler![
         status,
+        touch,
         answer_approval,
         cloud_status,
         cloud_connect,
@@ -1190,6 +1295,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         delete_item,
         reveal_item,
         copy_password,
+        copy_totp,
         copy_text,
         generate_password,
         set_language,
@@ -1254,6 +1360,7 @@ fn main() {
                 backup_dir: std::env::var_os("NOHACK_BACKUP_DIR").map(PathBuf::from).or_else(default_backup_dir),
                 backup_state: Mutex::new("off"),
                 link: Mutex::new(None),
+                unlock_wanted: Mutex::new(None),
                 shared: Mutex::new(None),
                 // 既定では n0 の公開リレーを使う。同じ LAN や検証では NOHACK_P2P=direct で直接接続だけにする。
                 connectivity: match std::env::var("NOHACK_P2P").as_deref() {
@@ -1319,13 +1426,24 @@ fn main() {
             // 定期的な処理: 操作がなければ施錠、端末の状態の保存、他の端末からの取り込み。
             let handle = app.handle().clone();
             std::thread::spawn(move || {
+                // 操作がない状態が続いている間は、施錠を繰り返さない（切り替わったときに 1 回だけ）。
+                let mut was_idle = false;
                 for tick in 0u64.. {
+                    // スリープの間は、経過時間の時計（Instant）が止まる OS がある。壁時計が飛んでいたら、
+                    // 眠っていたとみなして施錠する（ふたを閉じて持ち歩いた端末が、開いたまま戻らないように）。
+                    // 測るのは、この待ちの間だけ（下の同期などにかかった時間を、眠っていた時間に数えない）。
+                    let before = std::time::SystemTime::now();
                     std::thread::sleep(Duration::from_secs(2));
+                    let slept = before.elapsed().is_ok_and(|gap| gap >= SLEEP_GAP);
                     let state = handle.state::<AppState>();
-                    let idle = state.inner.lock().unwrap_or_else(|e| e.into_inner()).last_activity.elapsed();
-                    if idle >= AUTO_LOCK {
+                    let idle = state.inner.lock().unwrap_or_else(|e| e.into_inner()).last_activity.elapsed() >= AUTO_LOCK;
+                    // 確認の画面に答えている最中には、時間切れの施錠で取り消さない（確認には、それ自身の時間切れがある）。
+                    let answering = state.approvals.view().is_some();
+                    if slept || (idle && !was_idle && !answering) {
                         lock_now(&state);
                     }
+                    // 確認に答えている間に来た時間切れは、確認が終わってから施錠する。
+                    was_idle = idle && (slept || !answering);
                     if let Some(shared) = state.shared() {
                         shared.ensure_open();
                         shared.persist_if_changed();
@@ -1462,6 +1580,7 @@ mod tests {
             backup_dir: None,
             backup_state: Mutex::new("off"),
             link: Mutex::new(None),
+            unlock_wanted: Mutex::new(None),
         });
         let w = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
 
@@ -1582,6 +1701,7 @@ mod tests {
             // データ置き場の隣の共有フォルダを、利用者のクラウドに見立てる。
             backup_dir: dir.parent().map(|p| p.join("cloud")),
             link: Mutex::new(None),
+            unlock_wanted: Mutex::new(None),
             backup_state: Mutex::new("off"),
         };
         // 実際の起動時と同じく、保存済みの分散モードがあれば再開する。
@@ -1751,12 +1871,12 @@ mod tests {
 
         // スマートフォンで断ると、何も渡らない
         screen.allow.store(false, Ordering::SeqCst);
-        assert!(!host.approve("claude", "", "https://github.com", &item));
+        assert_eq!(host.approve("claude", "", "https://github.com", &item), agent_gateway::Answer::Denied);
         assert_eq!(host.password(&item), None);
 
         // 認めると、そのログインの分だけ渡る（パスワードと確認コードを 1 回ずつ）
         screen.allow.store(true, Ordering::SeqCst);
-        assert!(host.approve("claude", "", "https://github.com", &item));
+        assert_eq!(host.approve("claude", "", "https://github.com", &item), agent_gateway::Answer::Allowed);
         assert_eq!(host.password(&item).as_deref(), Some("hunter2"));
         assert_eq!(host.password(&item), None);
         let code = host.code(&item).unwrap();

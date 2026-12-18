@@ -90,8 +90,9 @@ final class ApprovalModel: ObservableObject {
         case .paired:
             do {
                 let list = try await Task.detached { try device.pending() }.value
+                // 端末の時計がずれていても依頼が消えないように、期限は 2 分の余裕を見る（期限切れはパソコンが断る）。
                 let now = UInt64(Date().timeIntervalSince1970 * 1000)
-                let live = list.filter { $0.expiresAtMs > now && !handled.contains($0.requestId) }
+                let live = list.filter { $0.expiresAtMs &+ 120_000 > now && !handled.contains($0.requestId) }
                 if live.count > pending.count { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
                 pending = live
                 if let shown = pollMessage, message == shown { message = nil }
@@ -132,7 +133,8 @@ final class ApprovalModel: ObservableObject {
         Task {
             defer { busy = false }
             do {
-                try await Task.detached { try device.approve(requestId: item.requestId) }.value
+                // 承認は、画面に出した中身（H）に対してだけ。中身が変わっていたら、コアが断る。
+                try await Task.detached { try device.approve(requestId: item.requestId, hash: item.hash) }.value
                 handled.insert(item.requestId)
                 pending.removeAll { $0.requestId == item.requestId }
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -177,6 +179,12 @@ struct ApprovalSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var scanning = false
     @State private var confirmUnpair = false
+    /// 依頼の並びが変わった直後は false。ボタンを 1 秒だけ止める。
+    @State private var settled = true
+    @State private var settling: Task<Void, Never>?
+
+    /// 出している依頼の並び。
+    private var order: [String] { approval.pending.map(\.requestId) + shared.requests.map(\.id) }
 
     private var proposing: Bool { if case .proposal = shared.stage { return true } else { return false } }
     private var nothingWaiting: Bool { approval.pending.isEmpty && shared.requests.isEmpty && !proposing }
@@ -244,6 +252,17 @@ struct ApprovalSheet: View {
                 } else if let request = leadShared {
                     RequestActions(secondsLeft: request.secondsLeft, busy: shared.busy,
                                    deny: { shared.deny(request) }, approve: { shared.approve(request) })
+                }
+            }
+            // 並びが変わった直後（別の依頼に入れ替わった・件数が変わった）は、ボタンを 1 秒だけ止める。
+            // 押そうとした瞬間に、同じ場所のボタンが別の依頼のものに替わっても、押し間違えないようにする。
+            .environment(\.requestsSettled, settled)
+            .onChange(of: order) { _, _ in
+                settling?.cancel()
+                settled = false
+                settling = Task {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    if !Task.isCancelled { settled = true }
                 }
             }
             .animation(.snappy(duration: 0.25), value: approval.pending)
@@ -316,6 +335,18 @@ struct ApprovalSheet: View {
 }
 
 // MARK: 依頼
+
+/// 依頼の並びが落ち着いているか（変わった直後は false で、拒否・承認のボタンを止める）。
+private struct RequestsSettledKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var requestsSettled: Bool {
+        get { self[RequestsSettledKey.self] }
+        set { self[RequestsSettledKey.self] = newValue }
+    }
+}
 
 /// パソコンから届いた承認の依頼（1 件）。
 struct ApprovalRequestCard: View {
@@ -506,6 +537,7 @@ struct RequestActions: View {
     /// カードの中に置くとき（画面の下に固定しないとき）。
     var inline = false
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.requestsSettled) private var settled
 
     var body: some View {
         VStack(spacing: 12) {
@@ -526,7 +558,7 @@ struct RequestActions: View {
                     RatioHStack(ratio: 1.6, spacing: 10) { denyButton; approveButton }
                 }
             }
-            .disabled(busy)
+            .disabled(busy || !settled)
         }
         .padding(.horizontal, inline ? 0 : 20)
         .padding(.top, inline ? 0 : 12).padding(.bottom, inline ? 0 : 8)

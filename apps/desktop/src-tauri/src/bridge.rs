@@ -168,7 +168,12 @@ pub fn listen(path: &Path, handler: impl Fn(Envelope) -> Response + Send + Sync 
     let listener = Listener::bind(path)?;
     let handler: Arc<dyn Fn(Envelope) -> Response + Send + Sync> = Arc::new(handler);
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
+        for stream in listener.incoming() {
+            // 受け付けに失敗し続けるとき（開けるファイルの数の上限など）に、空回りしない。
+            let Ok(stream) = stream else {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            };
             let handler = Arc::clone(&handler);
             std::thread::spawn(move || {
                 let _ = serve_connection(stream, handler.as_ref());

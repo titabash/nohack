@@ -123,7 +123,7 @@ pub fn tidy_purpose(text: &str) -> String {
     let cleaned: String = text
         .chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .filter(|c| !c.is_control() && !matches!(*c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'))
+        .filter(|c| !c.is_control() && !invisible(*c))
         .collect();
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.chars().count() <= MAX_PURPOSE_CHARS {
@@ -132,6 +132,30 @@ pub fn tidy_purpose(text: &str) -> String {
     let mut cut: String = joined.chars().take(MAX_PURPOSE_CHARS - 1).collect();
     cut.push('…');
     cut
+}
+
+/// 見えない文字や、書字方向を変える文字。承認の画面に出す文字列から除く
+/// （見た目と中身が食い違う表示や、空に見える表示を作らせないため）。
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}' | '\u{FEFF}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// エージェントが名乗った名前の、最大の長さ（文字数）。
+pub const MAX_AGENT_NAME_CHARS: usize = 40;
+
+/// エージェントが名乗った名前を、承認の画面と記録に出せる形に整える。短い無難な文字（英数字と空白・`.`・`_`・`-`）だけにする。
+/// 名前は自己申告で、確かめる手段はない。窓口（MCP）を通さずに直接つないだ相手の名前も、アプリの側でここを通す。
+pub fn tidy_agent_name(name: &str) -> String {
+    let kept: String =
+        name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-')).take(MAX_AGENT_NAME_CHARS).collect();
+    if kept.trim().is_empty() { "unknown".into() } else { kept.trim().to_owned() }
 }
 
 /// 仲介プログラムがデスクトップアプリへ送る形。`caller` は Chrome が渡した呼び出し元。
@@ -186,8 +210,12 @@ pub enum ErrorCode {
     UnsupportedPage,
     /// 項目がない、またはこのページのものではない。区別しない。
     NotFound,
-    /// 利用者がデスクトップアプリで許可しなかった（時間切れ、確認待ちが重なった場合を含む）。
+    /// 利用者が許可しなかった（端末での承認では、時間切れも含む）。
     Denied,
+    /// 確認の画面を出したが、利用者が時間内に答えなかった。断られたわけではない。
+    NoAnswer,
+    /// 別の確認が出ている最中。少し待てば頼み直せる。
+    Busy,
     BadRequest,
     /// このサイトに、すでに同じ利用者のパスキーがある（excludeCredentials に当たった）。
     Excluded,
@@ -452,6 +480,11 @@ mod tests {
         assert_eq!(tidy.chars().count(), MAX_PURPOSE_CHARS);
         assert!(tidy.ends_with('…'));
         assert_eq!(tidy_purpose(""), "");
+        // 見えない文字だけの説明は、空として扱う。
+        assert_eq!(tidy_purpose("\u{3164}\u{2800}\u{00AD}\u{E0041}\u{061C}"), "");
+        assert_eq!(tidy_agent_name("Claude\n<b>Code</b> — \u{202e}x"), "ClaudebCodeb  x");
+        assert_eq!(tidy_agent_name(&"a".repeat(500)).len(), MAX_AGENT_NAME_CHARS);
+        assert_eq!(tidy_agent_name(" \n "), "unknown");
     }
     use std::io::Cursor;
 

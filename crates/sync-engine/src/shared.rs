@@ -33,6 +33,14 @@ fn storage_error(e: storage::StorageError) -> SyncError {
     SyncError::Vault(e.to_string())
 }
 
+/// 版の上限。保存先は符号付き 64 ビットで持つので、それを超える版は扱わない。
+const MAX_VERSION: u64 = i64::MAX as u64 - 1;
+
+/// 次の版。上限に達していたら失敗する（あふれて小さい版に戻ることはない）。
+fn next_version(current: u64) -> Result<u64, SyncError> {
+    current.checked_add(1).filter(|v| *v <= MAX_VERSION).ok_or_else(|| SyncError::Vault("item version is out of range".into()))
+}
+
 fn keys(ctx: &VaultContext) -> RecordKeys<'_> {
     RecordKeys {
         vault_id: &ctx.vault_id,
@@ -104,7 +112,8 @@ impl SharedVault {
     ) -> Result<(), SyncError> {
         self.index_secret()?;
         let current = self.live_row(id)?;
-        let row = records::seal(&keys(ctx), id, current.version + 1, ctx.key_epoch, input, rng).map_err(vault_error)?;
+        let version = next_version(current.version)?;
+        let row = records::seal(&keys(ctx), id, version, ctx.key_epoch, input, rng).map_err(vault_error)?;
         self.store.put_record(&row).map_err(storage_error)
     }
 
@@ -113,7 +122,7 @@ impl SharedVault {
         self.index_secret()?;
         let row = self.live_row(id)?;
         let tombstone =
-            RecordRow { version: row.version + 1, deleted: true, meta: Vec::new(), secret: Vec::new(), ..row };
+            RecordRow { version: next_version(row.version)?, deleted: true, meta: Vec::new(), secret: Vec::new(), ..row };
         self.store.put_record(&tombstone).map_err(storage_error)
     }
 
@@ -167,7 +176,8 @@ impl SharedVault {
     /// 相手の端末から、自分より新しい項目を取り込む。取り込んだ件数を返す。
     ///
     /// 取り込む前に、その項目がこの Vault の一覧用の鍵で開けることを確かめる。
-    /// 版が同じか古いものは取り込まない（巻き戻しを受け付けない）。
+    /// 版が同じか古いものは取り込まない（巻き戻しを受け付けない）。上限を超える版も取り込まない
+    /// （取り込むと、その項目を二度と更新できなくなる）。
     pub fn pull(&self, ctx: &VaultContext, network: &mut impl Network, peer: &DeviceId) -> Result<usize, SyncError> {
         let secret = self.index_secret()?;
         let heads = expect(peer, network.call(peer, Request::SyncList)?, |r| match r {
@@ -177,7 +187,7 @@ impl SharedVault {
         let mut wanted = Vec::new();
         for (id, version) in heads {
             let local = self.store.record(&id).map_err(storage_error)?.map_or(0, |r| r.version);
-            if version > local {
+            if version > local && version <= MAX_VERSION {
                 wanted.push(id);
             }
         }
@@ -193,6 +203,7 @@ impl SharedVault {
                 let local = self.store.record(&row.id).map_err(storage_error)?.map_or(0, |r| r.version);
                 let acceptable = chunk.contains(&row.id)
                     && row.version > local
+                    && row.version <= MAX_VERSION
                     && row.key_epoch == ctx.key_epoch
                     && (row.deleted || records::open_summary(&keys(ctx), &row, secret).is_ok());
                 if acceptable {
@@ -202,5 +213,65 @@ impl SharedVault {
             }
         }
         Ok(imported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WireRow;
+    use rand_core::OsRng;
+    use threshold::RistrettoPoint;
+
+    /// 相手の端末の代わり。決めた項目をそのまま返す。
+    struct Peer(Vec<WireRow>);
+
+    impl Network for Peer {
+        fn call(&mut self, _: &DeviceId, request: Request) -> Result<Response, SyncError> {
+            Ok(match request {
+                Request::SyncList => Response::SyncHeads(self.0.iter().map(|r| (r.id.clone(), r.version)).collect()),
+                Request::SyncGet { ids } => Response::SyncRows(self.0.iter().filter(|r| ids.contains(&r.id)).cloned().collect()),
+                _ => Response::Refused(crate::Refusal::BadRequest),
+            })
+        }
+    }
+
+    #[test]
+    fn a_version_beyond_the_limit_is_not_imported_and_never_overflows() {
+        let path = std::env::temp_dir().join(format!("nohack-shared-version-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let index_secret = Scalar::random(&mut OsRng);
+        let public = |s: &Scalar| RistrettoPoint::mul_base(s);
+        let ctx = VaultContext {
+            vault_id: "vault-1".into(),
+            key_epoch: 1,
+            threshold_public: public(&Scalar::random(&mut OsRng)),
+            index_public: public(&index_secret),
+            recovery_public: recovery_engine::RecoveryPublicKey(public(&Scalar::random(&mut OsRng))),
+            peers: Vec::new(),
+            guarded_peers: Vec::new(),
+        };
+        let mut vault = SharedVault::new(Store::open(&path).unwrap());
+        vault.unlock_with(Zeroizing::new(index_secret));
+        let mut input = ItemInput::default();
+        input.title = "github".into();
+        let id = vault.add(&ctx, &input, &mut OsRng).unwrap();
+
+        // 相手が、上限を超える版の「削除の印」を送ってくる。取り込めば、以後この項目は更新できなくなる。
+        let tombstone = |version| WireRow { id: id.clone(), version, key_epoch: 1, deleted: true, meta: Vec::new(), secret: Vec::new(), updated_at: 0 };
+        let peer = DeviceId([7; 32]);
+        for version in [u64::MAX, i64::MAX as u64] {
+            assert_eq!(vault.pull(&ctx, &mut Peer(vec![tombstone(version)]), &peer), Ok(0));
+        }
+        assert_eq!(vault.list(&ctx).unwrap().len(), 1);
+        vault.update(&ctx, &id, &input, &mut OsRng).unwrap();
+
+        // 上限ちょうどの版は取り込めるが、その先の版は作らない（あふれて 0 に戻らない）。
+        let row = vault.store.record(&id).unwrap().unwrap();
+        vault.store.put_record(&RecordRow { version: MAX_VERSION, ..row }).unwrap();
+        assert!(matches!(vault.update(&ctx, &id, &input, &mut OsRng), Err(SyncError::Vault(_))));
+        assert!(matches!(vault.delete(&id), Err(SyncError::Vault(_))));
+        assert_eq!(vault.store.record(&id).unwrap().unwrap().version, MAX_VERSION);
+        let _ = std::fs::remove_file(&path);
     }
 }

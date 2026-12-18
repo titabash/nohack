@@ -99,9 +99,9 @@ impl Host for StandIn {
     fn items(&self) -> Option<Vec<Item>> {
         Some(self.items.iter().map(|(i, _)| i.clone()).collect())
     }
-    fn approve(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> bool {
+    fn approve(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> agent_gateway::Answer {
         eprintln!("approval asked: agent={agent} purpose={purpose:?} origin={origin} item={} -> {}", item.title, if self.allow { "allow" } else { "deny" });
-        self.allow
+        if self.allow { agent_gateway::Answer::Allowed } else { agent_gateway::Answer::Denied }
     }
     fn password(&self, item: &Item) -> Option<String> {
         self.find(item).map(|s| s.password.clone())

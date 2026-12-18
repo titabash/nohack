@@ -27,7 +27,7 @@ enum Brand {
     // MARK: 文字
     static let text = rgb(0xE9EEF0)
     static let muted = rgb(0x8A979C)
-    static let faint = rgb(0x5F6D72)
+    static let faint = rgb(0x7D8A8F)
     /// ドメインの `https://` など、いちばん薄い文字。
     static let ghost = rgb(0x4F5D62)
 

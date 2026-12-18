@@ -236,7 +236,7 @@ class AutofillActivity : FragmentActivity() {
             else all.filter { it.title.lowercase().contains(q) || it.username.lowercase().contains(q) || it.url.lowercase().contains(q) }
         }
         val domain = target.domain
-        val matching = remember(shown, domain) { if (domain == null) emptyList() else shown.filter { matchesDomain(it.url, domain) } }
+        val matching = remember(shown, domain) { if (domain == null) emptyList() else shown.filter { matchesSite(it.url, domain, target.scheme) } }
         val others = remember(shown, matching) { shown - matching.toSet() }
 
         // 項目が少ないうちは、検索の欄を出さずに小さく保つ。
@@ -260,9 +260,11 @@ class AutofillActivity : FragmentActivity() {
         }
 
         doubtful?.let { item ->
+            // サイトは合っているが、暗号化されていないページ（http）のときは、そのことを伝える。
+            val plainHttp = domain != null && matchesSite(item.url, domain, null)
             Confirm(
-                title = stringResource(R.string.not_for_site_title),
-                text = stringResource(R.string.not_for_site_text, item.title, name),
+                title = stringResource(if (plainHttp) R.string.insecure_page_title else R.string.not_for_site_title),
+                text = stringResource(if (plainHttp) R.string.insecure_page_text else R.string.not_for_site_text, item.title, name),
                 action = stringResource(R.string.fill_anyway),
                 dismiss = { doubtful = null },
             ) { fill(item) }

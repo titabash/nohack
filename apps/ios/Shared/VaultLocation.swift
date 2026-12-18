@@ -36,10 +36,15 @@ enum VaultLocation {
         return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
 
-    /// 項目のホスト名が、入力を求められているサイトのホスト名と合うか（同じ、またはサブドメイン）。
+    /// 項目のホスト名が、入力を求められているサイトのホスト名と同じか（大文字・小文字と先頭の "www." は区別しない）。
+    /// サブドメインや親ドメインは、同じサイトとは見なさない（example.com の項目を evil.example.com に出さない）。
+    /// 合わない項目も選べるが、入れる前に確かめる（AutofillListView）。
     static func matches(itemHost: String, serviceHost: String) -> Bool {
-        let service = serviceHost.lowercased().hasPrefix("www.") ? String(serviceHost.lowercased().dropFirst(4)) : serviceHost.lowercased()
-        return itemHost == service || service.hasSuffix("." + itemHost) || itemHost.hasSuffix("." + service)
+        func bare(_ host: String) -> String {
+            let lower = host.lowercased()
+            return lower.hasPrefix("www.") ? String(lower.dropFirst(4)) : lower
+        }
+        return bare(itemHost) == bare(serviceHost)
     }
 }
 

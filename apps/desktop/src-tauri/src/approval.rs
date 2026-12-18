@@ -33,6 +33,18 @@ pub struct ApprovalView {
     pub purpose: String,
 }
 
+/// 確認の結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Allowed,
+    /// 利用者が断った（施錠による取り消しを含む）。
+    Denied,
+    /// 時間内に答えがなかった。
+    NoAnswer,
+    /// 別の確認が出ている最中で、この確認は出さなかった。
+    Busy,
+}
+
 struct Pending {
     view: ApprovalView,
     reply: Sender<bool>,
@@ -86,24 +98,44 @@ impl Approvals {
         timeout: Duration,
         notify: impl FnOnce(),
     ) -> bool {
+        self.request_outcome(kind, agent, purpose, origin, title, username, timeout, notify) == Outcome::Allowed
+    }
+
+    /// 確認を求め、どう終わったか（許可・拒否・時間切れ・別の確認中）まで返す。
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_outcome(
+        &self,
+        kind: &'static str,
+        agent: &str,
+        purpose: &str,
+        origin: &str,
+        title: &str,
+        username: &str,
+        timeout: Duration,
+        notify: impl FnOnce(),
+    ) -> Outcome {
         let (reply, answer) = mpsc::channel();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         {
             let mut pending = self.pending();
             if pending.is_some() {
-                return false;
+                return Outcome::Busy;
             }
             let view = ApprovalView { id, origin: origin.to_owned(), site: site_icon::site_name(origin), title: title.to_owned(), username: username.to_owned(), kind, agent: agent.to_owned(), purpose: purpose.to_owned() };
             *pending = Some(Pending { view, reply });
         }
         notify();
-        let allowed = answer.recv_timeout(timeout).unwrap_or(false);
+        let outcome = match answer.recv_timeout(timeout) {
+            Ok(true) => Outcome::Allowed,
+            Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => Outcome::Denied,
+            Err(mpsc::RecvTimeoutError::Timeout) => Outcome::NoAnswer,
+        };
         // 時間切れのときは、後から届く答えが別の確認に当たらないよう自分の分だけ片付ける。
         let mut pending = self.pending();
         if pending.as_ref().is_some_and(|p| p.view.id == id) {
             *pending = None;
         }
-        allowed
+        outcome
     }
 
     /// 利用者の答えを届ける。`id` が今の確認待ちと一致しなければ何もしない。
@@ -185,10 +217,13 @@ mod tests {
         let mut notified = false;
         assert!(!approvals.request("https://evil.example", "x", "y", LONG, || notified = true));
         assert!(!notified);
+        // 依頼元には、断られたのではなく、別の確認中だったと分かる。
+        assert_eq!(approvals.request_outcome("agent_fill", "a", "", "https://evil.example", "x", "y", LONG, || {}), Outcome::Busy);
         assert_eq!(approvals.view(), Some(view.clone()));
         // 答えがないまま時間切れ
         assert!(!handle.join().unwrap());
         assert_eq!(approvals.view(), None);
+        assert_eq!(approvals.request_outcome("agent_fill", "a", "", "https://a.example", "x", "y", Duration::from_millis(50), || {}), Outcome::NoAnswer);
         assert!(!approvals.answer(view.id, true));
     }
 

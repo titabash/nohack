@@ -10,6 +10,10 @@ pub struct Listener(UnixListener);
 
 impl Listener {
     pub fn bind(path: &Path) -> io::Result<Self> {
+        // 動いている別のアプリが待ち受けているなら、横取りしない（2 つ目の起動が、1 つ目の窓口を奪わないように）。
+        if UnixStream::connect(path).is_ok() {
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, "another instance is already listening"));
+        }
         // 前回の起動が残したソケットを片付ける。
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path)?;

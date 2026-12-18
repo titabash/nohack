@@ -96,6 +96,12 @@ impl Channel {
         }
     }
 
+    /// 別の依頼の作業が進んでいる最中か。
+    pub fn busy(&self) -> bool {
+        let state = self.state();
+        state.job.is_some() || state.waiting.is_some()
+    }
+
     /// 作業を頼んで、結果を待つ。別の作業が進んでいるとき、拡張が応じないときは None。
     pub fn run(&self, job: Job, timeout: Duration) -> Option<JobResult> {
         let deadline = Instant::now() + timeout;

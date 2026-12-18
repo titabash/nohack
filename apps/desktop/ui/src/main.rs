@@ -148,6 +148,9 @@ struct Status {
     backup: String,
     /// まだ Vault がなく、復元できるバックアップが見つかっているか。
     backup_found: bool,
+    /// 施錠中に AI エージェントがログインを頼んできて、解錠を待っている。エージェントが名乗った名前。
+    #[serde(default)]
+    unlock_wanted: Option<String>,
 }
 
 /// 複数端末の構成を組んでいる途中の状態。
@@ -210,6 +213,9 @@ struct Item {
     /// サイトから取ったアイコン（data: の URL）。
     #[serde(default)]
     icon: String,
+    /// 確認コード（2FA）を設定してあるか。
+    #[serde(default)]
+    has_totp: bool,
 }
 
 /// サービスのロゴ（24×24 の SVG の path と、暗い画面向けの色）。
@@ -252,6 +258,8 @@ struct Ctx {
     backup_found: RwSignal<bool>,
     /// クラウドのアカウントの接続状況。
     cloud: RwSignal<Option<CloudStatus>>,
+    /// 解錠を待っている AI エージェントの名前。
+    unlock_wanted: RwSignal<Option<String>>,
 }
 
 impl Ctx {
@@ -654,6 +662,13 @@ fn Locked() -> impl IntoView {
         <div class="panel center">
             <div class="badge">{icon("lock")}</div>
             <h1>{tr!("ロックされています", "Locked")}</h1>
+            {move || ctx.unlock_wanted.get().map(|agent| view! {
+                <div class="callout">{icon("bot")}<span>{tr!(
+                    "AI エージェント「{agent}」がログインを求めています。解除すると、許可するかどうかの確認に進みます。",
+                    "The AI agent \"{agent}\" is asking to sign in. Unlock to review the request.",
+                    agent = agent
+                )}</span></div>
+            })}
             <p class="hint">{tr!("{auth}で解除します。", "Unlock with {auth}.", auth = pad(platform().1).trim_start())}</p>
             <button node_ref=button class="primary big" disabled=move || ctx.busy.get() on:click=unlock>
                 {icon("touch")}
@@ -786,7 +801,14 @@ fn RecoveryStrength() -> impl IntoView {
             ctx.refresh_cloud();
         });
     };
+    // 解除は 2 回押して行う（復旧断片が作り直されるので、押し間違いで進めない）。
+    let confirm_disconnect = RwSignal::new(None::<String>);
     let disconnect = move |account: AccountStatus| {
+        if confirm_disconnect.get_untracked().as_deref() != Some(account.id.as_str()) {
+            confirm_disconnect.set(Some(account.id.clone()));
+            return;
+        }
+        confirm_disconnect.set(None);
         ctx.run("cloud_disconnect", AccountArgs { account: account.id }, move |info: RecoveryInfo| {
             ctx.show_recovery(info);
             ctx.refresh_cloud();
@@ -847,11 +869,18 @@ fn RecoveryStrength() -> impl IntoView {
                     })}
                     {connected.into_iter().map(|account| {
                         let name = account.name.clone();
+                        let asked = account.id.clone();
                         view! {
                             <div class="status-line">
                                 {icon("cloud")}
                                 <span>{name}</span>
-                                <button class="link" type="button" on:click=move |_| disconnect(account.clone())>{tr!("接続を解除", "Disconnect")}</button>
+                                <button class="link" type="button" on:click=move |_| disconnect(account.clone())>
+                                    {move || if confirm_disconnect.get().as_deref() == Some(asked.as_str()) {
+                                        tr!("もう一度押すと解除", "Click again to disconnect")
+                                    } else {
+                                        tr!("接続を解除", "Disconnect")
+                                    }}
+                                </button>
                             </div>
                         }
                     }).collect_view()}
@@ -861,6 +890,10 @@ fn RecoveryStrength() -> impl IntoView {
                             <button disabled=move || ctx.busy.get() on:click=move |_| connect(account.clone())>{label}</button>
                         }
                     }).collect_view())}
+                    <p class="hint">{tr!(
+                        "接続を足したり解除したりすると、復旧断片は作り直されます。控えてある断片は、使えなくなります。",
+                        "Connecting or disconnecting an account makes new recovery shares. Any shares you wrote down before stop working."
+                    )}</p>
                 </section>
             }
             .into_any()
@@ -1228,7 +1261,22 @@ fn List() -> impl IntoView {
             })
             .collect::<Vec<_>>()
     };
-    let lock = move |_| ctx.run("lock", NoArgs {}, move |_: ()| ctx.go(Screen::Locked));
+    // ロックは、ほかの処理（クラウドのサインイン待ちなど）の最中でも、すぐ効かせる。
+    let lock = move |_| {
+        spawn_local(async move {
+            let _ = invoke::<()>("lock", &NoArgs {}).await;
+            ctx.go(Screen::Locked);
+        })
+    };
+    let copy_code = move |id: String| {
+        ctx.run("copy_totp", IdArgs { id }, move |left: u64| {
+            ctx.notice.set(Some(tr!(
+                "確認コードをコピーしました（あと {n} 秒有効）。30 秒後に消去します。",
+                "Verification code copied (valid for {n}s more). It'll be cleared in 30 seconds.",
+                n = left
+            )))
+        })
+    };
     let add = move |_| ctx.go(Screen::Edit(None));
     let copy_password = move |id: String| {
         ctx.run("copy_password", IdArgs { id }, move |_: ()| {
@@ -1237,6 +1285,10 @@ fn List() -> impl IntoView {
     };
     // 検索して Enter で、先頭の項目のパスワードをコピーする。
     let on_enter = move |ev: leptos::ev::KeyboardEvent| {
+        // かな漢字変換を確定する Enter では、コピーしない。
+        if ev.is_composing() || ev.key_code() == 229 {
+            return;
+        }
         if ev.key() == "Enter" && !query.get_untracked().is_empty() {
             if let Some(first) = filtered().into_iter().next() {
                 copy_password(first.id);
@@ -1298,6 +1350,7 @@ fn List() -> impl IntoView {
                     rows.into_iter()
                         .map(|item| {
                             let (id, username, edit) = (item.id.clone(), item.username.clone(), item.clone());
+                            let code_id = item.has_totp.then(|| item.id.clone());
                             let copy_username = move |_| {
                                 #[derive(Serialize)]
                                 struct Args {
@@ -1327,6 +1380,11 @@ fn List() -> impl IntoView {
                                     >
                                         {icon("user")}
                                     </button>
+                                    {code_id.map(|code_id| view! {
+                                        <button class="ghost" title=tr!("確認コードをコピー", "Copy verification code") aria-label=tr!("確認コードをコピー", "Copy verification code") on:click=move |_| copy_code(code_id.clone())>
+                                            {icon("clock")}
+                                        </button>
+                                    })}
                                     <button class="ghost" title=tr!("パスワードをコピー", "Copy password") aria-label=tr!("パスワードをコピー", "Copy password") on:click=move |_| copy_password(id.clone())>
                                         {icon("key")}
                                     </button>
@@ -1382,13 +1440,32 @@ fn Edit(item: Option<Item>) -> impl IntoView {
     let show = RwSignal::new(false);
     let confirm_delete = RwSignal::new(false);
 
+    let has_totp = item.as_ref().is_some_and(|i| i.has_totp);
     // 既存の項目は、編集画面を開いたときにだけ秘密を読み込む。
-    if let Some(id) = id.clone() {
-        ctx.run("reveal_item", IdArgs { id }, move |(p, n): (String, String)| {
-            password.set(p);
-            notes.set(n);
-        });
-    }
+    // 読み込めるまでは保存させない（空のパスワードとメモで、上書きしてしまわないように）。
+    let loaded = RwSignal::new(id.is_none());
+    let load_failed = RwSignal::new(false);
+    let load_id = id.clone();
+    let load = move || {
+        let Some(id) = load_id.clone() else { return };
+        load_failed.set(false);
+        spawn_local(async move {
+            match invoke::<(String, String)>("reveal_item", &IdArgs { id }).await {
+                Ok((p, n)) => {
+                    password.set(p);
+                    notes.set(n);
+                    loaded.set(true);
+                }
+                Err(e) => {
+                    load_failed.set(true);
+                    ctx.fail(e);
+                }
+            }
+        })
+    };
+    load();
+    // 削除の確認を出した時刻（ミリ秒）。二度押しの誤操作で消さないために使う。
+    let armed_at = StoredValue::new(0f64);
 
     let generate = move |_| {
         #[derive(Serialize)]
@@ -1404,6 +1481,9 @@ fn Edit(item: Option<Item>) -> impl IntoView {
     let save_id = id.clone();
     let submit = move |ev: SubmitEvent| {
         ev.prevent_default();
+        if !loaded.get_untracked() {
+            return;
+        }
         #[derive(Serialize)]
         struct Form {
             title: String,
@@ -1435,8 +1515,23 @@ fn Edit(item: Option<Item>) -> impl IntoView {
     let delete_id = id.clone();
     let delete = move |_| {
         let Some(id) = delete_id.clone() else { return };
+        let now = js_sys::Date::now();
         if !confirm_delete.get_untracked() {
             confirm_delete.set(true);
+            armed_at.set_value(now);
+            // 押されないままなら、確認を引っ込める。
+            set_timeout(
+                move || {
+                    if js_sys::Date::now() - armed_at.get_value() >= 5000.0 {
+                        let _ = confirm_delete.try_set(false);
+                    }
+                },
+                Duration::from_secs(5),
+            );
+            return;
+        }
+        // ダブルクリックの 2 回目では消さない。
+        if now - armed_at.get_value() < 600.0 {
             return;
         }
         ctx.run("delete_item", IdArgs { id }, move |_: ()| ctx.go(Screen::List));
@@ -1449,6 +1544,19 @@ fn Edit(item: Option<Item>) -> impl IntoView {
             <Field label=tr!("題名", "Title") value=title focus=!is_existing />
             <Field label=tr!("ユーザー名", "Username") value=username />
             <Field label="URL" value=url placeholder="https://" />
+            {
+                let load = load.clone();
+                move || {
+                    let load = load.clone();
+                    load_failed.get().then(|| view! {
+                        <div class="callout error">
+                            {icon("alert")}
+                            <span>{tr!("パスワードとメモを読み込めませんでした。読み込めるまで保存できません。", "Couldn't load the password and notes. You can't save until they load.")}</span>
+                            <button type="button" on:click=move |_| load()>{tr!("もう一度", "Retry")}</button>
+                        </div>
+                    })
+                }
+            }
             <div class="field">
                 <label for="item-password">{tr!("パスワード", "Password")}</label>
                 <div class="input-group">
@@ -1457,6 +1565,9 @@ fn Edit(item: Option<Item>) -> impl IntoView {
                         type=move || if show.get() { "text" } else { "password" }
                         autocomplete="off"
                         spellcheck="false"
+                        autocapitalize="off"
+                        disabled=move || !loaded.get()
+                        placeholder=move || if loaded.get() { "" } else { tr!("読み込んでいます…", "Loading…") }
                         prop:value=move || password.get()
                         on:input:target=move |ev| password.set(ev.target().value())
                     />
@@ -1476,13 +1587,15 @@ fn Edit(item: Option<Item>) -> impl IntoView {
                 </div>
             </div>
             <label class="field">
-                <span>{tr!("確認コード（2FA）", "Verification code (2FA)")}</span>
+                <span>{tr!("2 段階認証のセットアップキー", "Two-factor setup key")}</span>
                 <input
                     type="password"
                     autocomplete="off"
                     spellcheck="false"
-                    placeholder=move || if is_existing {
-                        tr!("変えるときだけ入力", "Only to change it")
+                    placeholder=move || if has_totp {
+                        tr!("設定済み（変えるときだけ入力）", "Already set (type only to change it)")
+                    } else if is_existing {
+                        tr!("セットアップキー、または otpauth://（未設定）", "Setup key or otpauth:// (not set)")
                     } else {
                         tr!("セットアップキー、または otpauth://", "Setup key or otpauth://")
                     }
@@ -1494,6 +1607,7 @@ fn Edit(item: Option<Item>) -> impl IntoView {
                 <span>{tr!("メモ", "Notes")}</span>
                 <textarea
                     rows="3"
+                    disabled=move || !loaded.get()
                     prop:value=move || notes.get()
                     on:input:target=move |ev| notes.set(ev.target().value())
                 ></textarea>
@@ -1501,12 +1615,12 @@ fn Edit(item: Option<Item>) -> impl IntoView {
             <div class="actions">
                 <Show when=move || is_existing>
                     <button class="danger" class:armed=move || confirm_delete.get() type="button" on:click=delete.clone()>
-                        {move || if confirm_delete.get() { tr!("もう一度押して削除", "Click again to delete") } else { tr!("削除", "Delete") }}
+                        {move || if confirm_delete.get() { tr!("もう一度押すと削除", "Click again to delete") } else { tr!("削除", "Delete") }}
                     </button>
                 </Show>
                 <span class="grow"></span>
                 <button type="button" on:click=move |_| ctx.go(Screen::List)>{tr!("キャンセル", "Cancel")}</button>
-                <button class="primary" type="submit" disabled=move || ctx.busy.get()>{tr!("保存", "Save")}</button>
+                <button class="primary" type="submit" disabled=move || ctx.busy.get() || !loaded.get()>{tr!("保存", "Save")}</button>
             </div>
         </form>
     }
@@ -1592,8 +1706,16 @@ fn Approve(approval: Approval) -> impl IntoView {
             answer(false);
         }
     };
+    // 出た直後は「許可」を押せない。別の場所を押そうとした手が、ちょうど出てきた確認に当たるのを防ぐ。
+    let armed = RwSignal::new(false);
+    set_timeout(
+        move || {
+            let _ = armed.try_set(true);
+        },
+        Duration::from_millis(700),
+    );
     view! {
-        <div class="overlay" role="alertdialog" aria-labelledby="approve-title" on:keydown=on_key>
+        <div class="overlay" role="alertdialog" aria-modal="true" aria-labelledby="approve-title" on:keydown=on_key>
             <div class="dialog">
                 <div class="dialog-body">
                 <div class="dialog-head">
@@ -1655,7 +1777,7 @@ fn Approve(approval: Approval) -> impl IntoView {
                 <div class="countdown" aria-hidden="true"></div>
                 <div class="inline">
                     <button node_ref=deny on:click=move |_| answer(false)>{tr!("拒否", "Deny")}<kbd>"esc"</kbd></button>
-                    <button class="primary" on:click=move |_| answer(true)>{go}</button>
+                    <button class="primary" disabled=move || !armed.get() on:click=move |_| answer(true)>{go}</button>
                 </div>
             </div>
         </div>
@@ -1675,6 +1797,7 @@ fn App() -> impl IntoView {
         backup: RwSignal::new(String::new()),
         backup_found: RwSignal::new(false),
         cloud: RwSignal::new(None),
+        unlock_wanted: RwSignal::new(None),
     };
     provide_context(ctx);
 
@@ -1694,6 +1817,9 @@ fn App() -> impl IntoView {
                         ctx.backup.set(status.backup.clone());
                     }
                     ctx.backup_found.set(status.backup_found);
+                    if ctx.unlock_wanted.get_untracked() != status.unlock_wanted {
+                        ctx.unlock_wanted.set(status.unlock_wanted.clone());
+                    }
                     let home = || match (status.mode.as_str(), status.unlocked) {
                         ("none", _) => Screen::Setup,
                         ("pairing", _) => Screen::Pairing,
@@ -1705,7 +1831,7 @@ fn App() -> impl IntoView {
                         // 他の端末で鍵が作られたら、待っていた端末も先へ進む。
                         (Screen::Pairing, "shared") | (Screen::Pairing, "none") => ctx.go(home()),
                         (Screen::Setup, "pairing") => ctx.go(Screen::Pairing),
-                        (Screen::List | Screen::Edit(_), _) if !status.unlocked => ctx.go(Screen::Locked),
+                        (Screen::List | Screen::Edit(_) | Screen::Settings, _) if !status.unlocked => ctx.go(Screen::Locked),
                         // 無人で動かす端末は、起動の少しあとに一覧が開く。ロックの画面から先へ進める。
                         (Screen::Locked, "shared") if status.unlocked => ctx.go(Screen::List),
                         _ => {}
@@ -1732,6 +1858,34 @@ fn App() -> impl IntoView {
             );
         }
     });
+    // 失敗の知らせも、読める長さのあとで消す（操作の邪魔になり続けないように）。
+    Effect::new(move |_| {
+        if let Some(message) = ctx.error.get() {
+            let seconds = (6 + message.chars().count() / 10).min(20) as u64;
+            set_timeout(
+                move || {
+                    if ctx.error.get_untracked().as_deref() == Some(message.as_str()) {
+                        ctx.error.set(None);
+                    }
+                },
+                Duration::from_secs(seconds),
+            );
+        }
+    });
+    // 画面を操作している間は、自動ロックしない（入力の途中で閉じて、書きかけを失わないように）。
+    // アプリには、ときどき知らせるだけにする。
+    let last_touch = StoredValue::new(0f64);
+    let touch = move || {
+        let now = js_sys::Date::now();
+        if now - last_touch.get_value() >= 15_000.0 {
+            last_touch.set_value(now);
+            spawn_local(async {
+                let _ = invoke::<()>("touch", &NoArgs {}).await;
+            });
+        }
+    };
+    window_event_listener(leptos::ev::keydown, move |_| touch());
+    window_event_listener(leptos::ev::pointerdown, move |_| touch());
     // Esc で、ひとつ前の画面（または通知）に戻る。編集中の内容を失わないよう、編集画面では使わない。
     window_event_listener(leptos::ev::keydown, move |ev| {
         if ev.key() != "Escape" || ctx.approval.get_untracked().is_some() {

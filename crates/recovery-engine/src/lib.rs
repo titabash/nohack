@@ -145,33 +145,77 @@ impl RecoveryShare {
     }
 }
 
+/// 復元の途中で扱う断片の値。手放すときに消す。
+struct Points(Vec<(ParticipantId, Scalar)>);
+
+impl Drop for Points {
+    fn drop(&mut self) {
+        for (_, value) in &mut self.0 {
+            value.zeroize();
+        }
+    }
+}
+
 /// 断片から復旧秘密鍵を復元する。
 ///
 /// 復元した鍵が `expected` と一致しなければ失敗する。断片が足りない、別の Vault の断片が
 /// 混じった、書き写しを誤ったといった場合に、誤った鍵で先へ進まないための確認。
+///
+/// 余分な断片が混じっていてもよい。`threshold` 個の組み合わせを順に試し、`expected` に一致する
+/// 組があればそれを使う。復旧鍵を作り直したときに届かなかった置き場所には、同じ番号の古い断片が
+/// 残っていることがあるので、番号が同じで中身が違う断片は別々のものとして試す。
+/// 渡される断片は数個なので、組み合わせの数は小さい。
+///
+/// 失敗の区別: 番号の異なる断片が `threshold` 個に満たなければ `NotEnoughShares`、
+/// 足りているのにどの組み合わせも一致しなければ `WrongKey`。
 pub fn reconstruct(
     shares: &[RecoveryShare],
     threshold: usize,
     expected: &RecoveryPublicKey,
 ) -> Result<RecoverySecret, RecoveryError> {
-    let mut points: Vec<(ParticipantId, Scalar)> = Vec::new();
+    // 全く同じ断片を 2 回渡されても 1 個と数える。
+    let mut points = Points(Vec::new());
     for share in shares {
         let id = ParticipantId::new(u16::from(share.index)).ok_or(RecoveryError::MalformedShare)?;
-        if !points.iter().any(|(seen, _)| *seen == id) {
-            points.push((id, share.value));
+        if !points.0.iter().any(|(seen, value)| *seen == id && *value == share.value) {
+            points.0.push((id, share.value));
         }
     }
-    if points.len() < threshold {
-        return Err(RecoveryError::NotEnoughShares { needed: threshold, got: points.len() });
+    let all = &points.0;
+    let distinct = (0..all.len()).filter(|&i| !all[..i].iter().any(|(seen, _)| *seen == all[i].0)).count();
+    if distinct < threshold {
+        return Err(RecoveryError::NotEnoughShares { needed: threshold, got: distinct });
     }
-    let secret = interpolate_at_zero(&points[..threshold])?;
-    for (_, value) in &mut points {
-        value.zeroize();
+    let mut chosen = Points(Vec::with_capacity(threshold));
+    matching_subset(all, threshold, &mut chosen, expected).ok_or(RecoveryError::WrongKey)
+}
+
+/// `chosen` に `points` から足して `threshold` 個にした組のうち、`expected` に一致するものを探す。
+fn matching_subset(
+    points: &[(ParticipantId, Scalar)],
+    threshold: usize,
+    chosen: &mut Points,
+    expected: &RecoveryPublicKey,
+) -> Option<RecoverySecret> {
+    if chosen.0.len() == threshold {
+        let secret = Zeroizing::new(interpolate_at_zero(&chosen.0).ok()?);
+        return (RistrettoPoint::mul_base(&secret) == expected.0).then(|| RecoverySecret(*secret));
     }
-    if RistrettoPoint::mul_base(&secret) != expected.0 {
-        return Err(RecoveryError::WrongKey);
+    for (i, point) in points.iter().enumerate() {
+        // 同じ番号の断片どうしは組にできない。
+        if chosen.0.iter().any(|(id, _)| *id == point.0) {
+            continue;
+        }
+        chosen.0.push(*point);
+        let found = matching_subset(&points[i + 1..], threshold, chosen, expected);
+        if let Some((_, mut value)) = chosen.0.pop() {
+            value.zeroize();
+        }
+        if found.is_some() {
+            return found;
+        }
     }
-    Ok(RecoverySecret(secret))
+    None
 }
 
 #[cfg(test)]
@@ -213,6 +257,37 @@ mod tests {
         let b_shares = b.split(2, 3, &mut OsRng).unwrap();
         let mixed = [a_shares[0].clone(), b_shares[1].clone()];
         assert_eq!(reconstruct(&mixed, 2, &a_pub).err(), Some(RecoveryError::WrongKey));
+    }
+
+    #[test]
+    fn extra_and_stale_shares_do_not_get_in_the_way() {
+        let (old, old_pub) = RecoverySecret::generate(&mut OsRng);
+        let (new, new_pub) = RecoverySecret::generate(&mut OsRng);
+        let old_shares = old.split(2, 3, &mut OsRng).unwrap();
+        let new_shares = new.split(2, 3, &mut OsRng).unwrap();
+        let envelope = wrap_dek(&new_pub, LABEL, b"dek", &mut OsRng).unwrap();
+        let opens = |shares: &[RecoveryShare]| {
+            reconstruct(shares, 2, &new_pub).map(|secret| secret.unwrap_dek(&envelope, LABEL).unwrap().to_vec())
+        };
+        let pick = |from: &[RecoveryShare], i: usize| from[i].clone();
+
+        // 作り直したときに届かなかった置き場所に、同じ番号の古い断片が残っている。
+        // 先に見つかるのが古い方でも、正しい 2 個があれば復元できる。
+        assert_eq!(opens(&[pick(&old_shares, 0), pick(&new_shares, 0), pick(&new_shares, 1)]).unwrap(), b"dek");
+        assert_eq!(opens(&[pick(&old_shares, 1), pick(&old_shares, 2), pick(&new_shares, 1), pick(&new_shares, 2)]).unwrap(), b"dek");
+        // 番号の違う古い断片が先頭に並んでいても同じ
+        assert_eq!(opens(&[pick(&old_shares, 0), pick(&old_shares, 1), pick(&new_shares, 2), pick(&new_shares, 0)]).unwrap(), b"dek");
+        // 古い断片の側も、古い公開鍵に対しては今までどおり復元できる
+        assert!(reconstruct(&[pick(&new_shares, 0), pick(&old_shares, 0), pick(&old_shares, 2)], 2, &old_pub).is_ok());
+
+        // 正しい断片が 1 個しかなければ復元できない。番号の違う断片が 2 個あれば「合わない」、
+        // 同じ番号しかなければ「足りない」。
+        assert_eq!(opens(&[pick(&new_shares, 0), pick(&old_shares, 1)]).err(), Some(RecoveryError::WrongKey));
+        assert_eq!(
+            opens(&[pick(&new_shares, 0), pick(&old_shares, 0), pick(&new_shares, 0)]).err(),
+            Some(RecoveryError::NotEnoughShares { needed: 2, got: 1 })
+        );
+        assert_eq!(opens(&[]).err(), Some(RecoveryError::NotEnoughShares { needed: 2, got: 0 }));
     }
 
     #[test]

@@ -6,6 +6,8 @@ window.addEventListener("message", (event) => {
   const data = event.data;
   if (event.source !== window || !data || data.nohackPasskey !== "request" || typeof data.id !== "string") return;
   const reply = (response) => window.postMessage({ nohackPasskey: "response", id: data.id, response }, location.origin);
+  // 見えていないタブからの依頼は取り次がない（裏のタブが、確認の画面を何度も出させるのを防ぐ）。
+  if (document.visibilityState !== "visible") return reply({ type: "error", code: "unavailable" });
   try {
     chrome.runtime.sendMessage({ type: "passkey", request: data.request }, (response) => {
       reply(chrome.runtime.lastError || !response ? { type: "error", code: "unavailable" } : response);

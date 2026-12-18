@@ -21,7 +21,7 @@ internal fun showPreview(context: Context, name: String, model: AppModel, approv
     model.preview(model.screen)
     val soon = (System.currentTimeMillis() + 120_000).toULong()
     fun ask(id: String, kind: String, op: String, summary: Int, origin: String, agent: String = "", purpose: String = "") =
-        PendingApproval(id, kind, op, context.getString(summary), origin, agent, purpose, soon)
+        PendingApproval(id, kind, op, context.getString(summary), origin, agent, purpose, soon, "")
     val fill = ask("p1", "use", "fill", R.string.preview_fill_summary, "https://github.com")
     val agent = ask(
         "p2", "use", "agent_fill", R.string.preview_agent_summary, "https://github.com",

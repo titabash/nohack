@@ -125,7 +125,7 @@ data class Palette(
 
 private val Vault = Palette(
     bg = Color(0xFF07090A), surface = Color(0xFF0F1314), fill = Color(0xFF161B1D), surface3 = Color(0xFF1A2022),
-    text = Color(0xFFE9EEF0), muted = Color(0xFF8A979C), faint = Color(0xFF5F6D72), line = Color.White.copy(alpha = 0.07f),
+    text = Color(0xFFE9EEF0), muted = Color(0xFF8A979C), faint = Color(0xFF7D8A8F), line = Color.White.copy(alpha = 0.07f),
     accent = Color(0xFF38E2A5), brand = Color(0xFF2FE0A0), onBrand = Color(0xFF04140D),
     brandSoft = Color(0xFF38E2A5).copy(alpha = 0.12f), brandLine = Color(0xFF38E2A5).copy(alpha = 0.3f),
     danger = Color(0xFFFF6B5B), warn = Color(0xFFF1C26B),

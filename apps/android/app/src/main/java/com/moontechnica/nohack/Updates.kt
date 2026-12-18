@@ -6,7 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.Settings
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -20,8 +24,8 @@ import javax.net.ssl.HttpsURLConnection
  * アプリ内の更新。GitHub の Releases の最新版（プレリリースを除く）を確かめ、新しければ APK を取って入れる。
  *
  * - 確かめる先は api.github.com だけ。送るのはふつうの HTTP の要求だけで、Vault の中身や利用者の情報は送らない。
- * - APK は、同じリリースの SHA256SUMS.txt と照らしてから入れる。入れるときは Android が、いま入っているアプリと
- *   同じ鍵で署名されているかを確かめる（違えば入らない）。
+ * - APK は、同じリリースの SHA256SUMS.txt と必ず照らしてから入れる（SHA256SUMS.txt のないリリースは、更新として
+ *   扱わない）。入れるときは Android が、いま入っているアプリと同じ鍵で署名されているかを確かめる（違えば入らない）。
  * - 開発中のビルド（版が 0.0.0）では確かめない。
  */
 object AppUpdates {
@@ -31,7 +35,17 @@ object AppUpdates {
     private const val MAX_APK_BYTES = 200L * 1024 * 1024
     const val ACTION_INSTALLED = "com.moontechnica.nohack.UPDATE_STATUS"
 
-    data class Update(val version: String, val apkUrl: String, val apkName: String, val sumsUrl: String?)
+    /** 確かめるのに失敗したあと、次に確かめるまでの間（つながらないときに、開くたびに問い合わせない）。 */
+    private const val RETRY_AFTER_MS = 15L * 60 * 1000
+
+    data class Update(val version: String, val apkUrl: String, val apkName: String, val sumsUrl: String)
+
+    /** 入れるのに失敗した（Android が断った、など）。案内の札に出す。 */
+    var installFailed by mutableStateOf(false)
+
+    /** 最後に確かめるのに失敗した時刻（端末の起動からの経過時間）。 */
+    @Volatile
+    private var failedAt = 0L
 
     fun enabled(): Boolean = BuildConfig.VERSION_NAME != "0.0.0"
 
@@ -41,10 +55,18 @@ object AppUpdates {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val last = prefs.getLong("checked_at", 0)
         val now = System.currentTimeMillis()
-        if (now - last < CHECK_EVERY_MS) {
-            return prefs.getString("found", null)?.let { parse(JSONObject(it)) }?.takeIf { newer(it.version, BuildConfig.VERSION_NAME) }
+        fun remembered() = prefs.getString("found", null)?.let { runCatching { parse(JSONObject(it)) }.getOrNull() }?.takeIf { newer(it.version, BuildConfig.VERSION_NAME) }
+        if (now - last < CHECK_EVERY_MS) return remembered()
+        val elapsed = SystemClock.elapsedRealtime()
+        if (failedAt != 0L && elapsed - failedAt < RETRY_AFTER_MS) return remembered()
+        val checked = runCatching { check() }
+        if (checked.isFailure) {
+            // つながらないなど。確かめたことにはしない（前に見つけた更新は残し、少しあとでまた確かめる）。
+            failedAt = elapsed
+            return remembered()
         }
-        val found = runCatching { check() }.getOrNull()
+        failedAt = 0L
+        val found = checked.getOrNull()
         prefs.edit().putLong("checked_at", now).putString("found", found?.let { raw -> raw.second.toString() }).apply()
         return found?.first
     }
@@ -71,7 +93,8 @@ object AppUpdates {
             if (name == "SHA256SUMS.txt") sums = url
         }
         val (name, url) = apk ?: return null
-        return Update(version, url, name, sums)
+        // 照らし合わせる SHA256SUMS.txt がないリリースは、入れない。
+        return Update(version, url, name, sums ?: return null)
     }
 
     /** `a` が `b` より新しいか（1.2.3 と 1.2.3-beta.1 の形。プレリリースは同じ版の正式版より古い）。 */
@@ -102,14 +125,14 @@ object AppUpdates {
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
             dir.listFiles()?.forEach { it.delete() }
             val apk = File(dir, "update.apk")
+            installFailed = false
             download(update.apkUrl, apk)
-            update.sumsUrl?.let { sumsUrl ->
-                val expected = fetchText(sumsUrl).lineSequence()
-                    .map { it.trim().split(Regex("\\s+"), limit = 2) }
-                    .firstOrNull { it.size == 2 && it[1] == update.apkName }?.get(0)
-                    ?: error("checksum missing")
-                check(sha256(apk).equals(expected, ignoreCase = true)) { "checksum mismatch" }
-            }
+            // 照らし合わせは省かない。SHA256SUMS.txt に APK の行がなければ、入れない。
+            val expected = fetchText(update.sumsUrl).lineSequence()
+                .map { it.trim().split(Regex("\\s+"), limit = 2) }
+                .firstOrNull { it.size == 2 && it[1].removePrefix("*") == update.apkName }?.get(0)
+                ?: error("checksum missing")
+            check(sha256(apk).equals(expected, ignoreCase = true)) { "checksum mismatch" }
             val installer = context.packageManager.packageInstaller
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
                 setAppPackageName(context.packageName)
@@ -187,7 +210,7 @@ object AppUpdates {
     }
 }
 
-/** 入れる途中で、利用者の確認が要るときに、Android の確認画面を出す。 */
+/** 入れる途中で、利用者の確認が要るときに、Android の確認画面を出す。入れられなかったときは、案内の札に出す。 */
 class UpdateStatusReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != AppUpdates.ACTION_INSTALLED) return
@@ -196,9 +219,12 @@ class UpdateStatusReceiver : BroadcastReceiver() {
                 @Suppress("DEPRECATION")
                 val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
                 confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                runCatching { context.startActivity(confirm) }
+                runCatching { context.startActivity(confirm) }.onFailure { AppUpdates.installFailed = true }
             }
-            else -> {}
+            // 入った（このあとアプリは新しい版で起動し直す）。利用者が確認画面で取りやめたときも、失敗とはしない。
+            PackageInstaller.STATUS_SUCCESS, PackageInstaller.STATUS_FAILURE_ABORTED -> AppUpdates.installFailed = false
+            // 署名が違う・空きが足りないなど。黙って終わらせず、札に「入れられませんでした」と出す。
+            else -> AppUpdates.installFailed = true
         }
     }
 }

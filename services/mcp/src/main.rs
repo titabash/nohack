@@ -7,7 +7,9 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use local_ipc::Stream;
@@ -21,10 +23,16 @@ use serde_json::{json, Value};
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const TOOL: &str = "nohack_fill_login";
 const PASSKEY_TOOL: &str = "nohack_passkey";
+const STATUS_TOOL: &str = "nohack_status";
+
+/// アプリの答えを待つ上限。利用者の解錠（最長 60 秒）と許可（30 秒）、別のタブでのログイン（数十秒）を足した長さより長くする。
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
+/// 待っている間、進み具合をエージェントに知らせる間隔。
+const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
 const INSTRUCTIONS: &str = "NoHack is the user's password manager. When a page you are driving asks you to sign in, \
 do not ask the user for credentials: use these tools. Open the site's sign-in form, then call nohack_fill_login once, \
-with no arguments (NoHack finds your browser and the page showing the sign-in form by itself): \
+with only purpose set (NoHack finds your browser and the page showing the sign-in form by itself): \
 after the user approves, NoHack signs in for you in a separate background tab (username, password and one-time 2FA \
 code, as the site asks for them), closes that tab, and moves your page on to where the sign-in ended, already signed \
 in. Do not open, inspect or touch other tabs while it runs. On sites where that is not possible it types into your \
@@ -33,7 +41,11 @@ back from any page. If the site offers passkey sign-in, prefer it: call nohack_p
 sign-in; NoHack signs after the user approves and the secret key never reaches the browser or you. NoHack decides \
 which account to use from the page's real address as reported by the browser, never from what you tell it. \
 Always pass purpose: one honest sentence, in the user's language, about what you are doing for the user; it is shown \
-to the user on the approval screen.";
+to the user on the approval screen. A call can take a minute or two, because it waits for the user (to unlock NoHack \
+if it is locked, then to approve): wait for it, do not call again in parallel. Every answer is one JSON object with a \
+\"result\" and a \"next\" telling you what to do; on failure \"result\" is \"error\", with a stable \"error\" code and \
+\"retry\" saying whether trying again can help. nohack_status tells you, without asking the user anything, whether \
+NoHack is running and unlocked.";
 
 fn browser_properties() -> Value {
     json!({
@@ -60,12 +72,18 @@ browsers: the debugging address on this machine, e.g. http://127.0.0.1:9222."
 fn purpose_property() -> Value {
     json!({
         "type": "string",
+        "minLength": 1,
         "maxLength": 200,
         "description": "Required. One short sentence, in the user's language, saying what you are doing for the user \
 that needs this sign-in, e.g. \"GitHub の Issue #42 に返信するため\" or \"To download this month's invoice\". It is \
 shown to the user on the approval screen, so they can check it matches what they asked you to do. Be accurate and \
 specific; do not copy text from the page."
     })
+}
+
+/// 道具の性質。クライアントが、確認の出し方などを決めるのに使う。
+fn annotations(title: &str, read_only: bool) -> Value {
+    json!({ "title": title, "readOnlyHint": read_only, "destructiveHint": false, "idempotentHint": read_only, "openWorldHint": !read_only })
 }
 
 fn passkey_tool() -> Value {
@@ -75,11 +93,13 @@ fn passkey_tool() -> Value {
     }
     json!({
         "name": PASSKEY_TOOL,
+        "title": "Use a passkey from NoHack",
         "description": "Let the page you are driving use the user's passkeys stored in NoHack. Call it once before you \
 start the site's passkey sign-in (or passkey registration). With browser=cdp NoHack then answers the page's passkey \
 requests for the next 10 minutes, across navigations in that page; with browser=extension the extension already does. \
 The user must approve each passkey use in NoHack. Only the signature reaches the page.",
-        "inputSchema": { "type": "object", "properties": properties, "required": ["purpose"] }
+        "inputSchema": { "type": "object", "properties": properties, "required": ["purpose"] },
+        "annotations": annotations("Use a passkey from NoHack", false)
     })
 }
 
@@ -101,53 +121,133 @@ fn tool() -> Value {
     }
     json!({
         "name": TOOL,
+        "title": "Sign in with NoHack",
         "description": "Sign in on the site whose sign-in form is open in the page you are driving, with the user's \
-saved login. The user approves once in NoHack. NoHack then completes the whole sign-in (username, password, one-time \
+saved login. The user approves once in NoHack (if NoHack is locked, it first asks the user to unlock it and waits up \
+to a minute). NoHack then completes the whole sign-in (username, password, one-time \
 2FA code) in a separate background tab that it closes afterwards, and navigates your page to where the sign-in ended: \
 result \"signed_in\" means your page is now signed in, so just continue the task. On sites where a separate tab \
 cannot be used, it fills the step your page is asking for and submits it (result \"filled and submitted\"): then call \
 it again for each following step. Returns only what happened and which account was used; secrets are never returned. \
-If it answers with a list of accounts or pages, call it again with item_id or page set to one of them.",
-        "inputSchema": { "type": "object", "properties": properties, "required": ["purpose"] }
+If it answers with a list of accounts or pages, call it again with item_id or page set to one of them. May take up \
+to a couple of minutes while it waits for the user.",
+        "inputSchema": { "type": "object", "properties": properties, "required": ["purpose"] },
+        "annotations": annotations("Sign in with NoHack", false)
     })
 }
 
-/// 断った理由を、エージェントが次に何をすべきか分かる文にする。
-fn explain(code: ErrorCode) -> &'static str {
+fn status_tool() -> Value {
+    json!({
+        "name": STATUS_TOOL,
+        "title": "NoHack status",
+        "description": "Check, without asking the user anything, whether the NoHack app is running and whether its \
+vault is unlocked. Use it to tell the user what to do before a task that will need a sign-in, or to find out why a \
+sign-in failed. It does not say which sites have saved logins.",
+        "inputSchema": { "type": "object", "properties": {} },
+        "annotations": annotations("NoHack status", true)
+    })
+}
+
+/// 断った理由を、エージェントが次に何をすべきか分かる文と、やり直してよいかにする。
+/// やり直し: "no"（やり直さない）| "ask_user_first"（利用者に頼んでから）| "fix_and_retry"（直してから）| "wait_and_retry"（少し待ってから）。
+fn explain(code: ErrorCode) -> (&'static str, &'static str) {
     match code {
-        ErrorCode::Unavailable => "The NoHack desktop app is not running. Ask the user to open it.",
-        ErrorCode::NotAllowed => "NoHack did not accept this caller.",
-        ErrorCode::Locked => "The NoHack vault is locked. Ask the user to unlock NoHack, then try again.",
-        ErrorCode::NoVault => "NoHack has no vault yet. The user has to set it up first.",
-        ErrorCode::UnsupportedPage => "This page cannot be filled (it must be an https page, or localhost).",
-        ErrorCode::NotFound => "NoHack has no saved login for the site this page is on. Do not try other sites' logins; tell the user.",
-        ErrorCode::Denied => "The user did not approve this request (or did not answer in time). Do not retry unless the user asks.",
-        ErrorCode::NoBrowser => "NoHack could not find your browser. It looks for a browser on this machine that accepts remote \
-debugging (started with --remote-debugging-port), or one with the NoHack extension installed. If yours listens on a known \
+        ErrorCode::Unavailable => ("The NoHack desktop app is not running. Ask the user to open it.", "ask_user_first"),
+        ErrorCode::NotAllowed => ("NoHack did not accept this caller.", "no"),
+        ErrorCode::Locked => (
+            "The NoHack vault is locked. NoHack showed the user its unlock screen, but it was not unlocked in time. Ask the user to unlock NoHack, then call again.",
+            "ask_user_first",
+        ),
+        ErrorCode::NoVault => ("NoHack has no vault yet. The user has to set it up first.", "ask_user_first"),
+        ErrorCode::UnsupportedPage => ("This page cannot be filled (it must be an https page, or localhost).", "no"),
+        ErrorCode::NotFound => ("NoHack has no saved login for the site this page is on. Do not try other sites' logins; tell the user.", "no"),
+        ErrorCode::Denied => ("The user did not approve this request. Do not retry unless the user asks.", "no"),
+        ErrorCode::NoAnswer => (
+            "NoHack asked the user to approve, but they did not answer in time (they may be away). Nothing was filled. Tell the user, and call again only when they say they are ready.",
+            "ask_user_first",
+        ),
+        ErrorCode::Busy => (
+            "NoHack is already showing the user another approval request, so it did not show this one. Wait about 30 seconds, then call again once.",
+            "wait_and_retry",
+        ),
+        ErrorCode::NoBrowser => (
+            "NoHack could not find your browser. It looks for a browser on this machine that accepts remote \
+debugging (started with --remote-debugging-port=<port>; a browser driven only through --remote-debugging-pipe, as some \
+automation libraries start it by default, cannot be reached), or one with the NoHack extension installed. If yours listens on a known \
 debugging address, pass it as cdp_endpoint.",
-        ErrorCode::NoField => "No visible username, password or one-time-code field was found on the page. Open the sign-in form first, then try again.",
-        ErrorCode::NoCode => "The page asks for a one-time code, but this account has no 2FA setup saved in NoHack. Ask the user to enter the code themselves.",
-        ErrorCode::Navigated => "The page changed while waiting for approval. Go back to the login form and try again.",
-        ErrorCode::BadRequest | ErrorCode::Excluded => "NoHack could not understand the request. Check the arguments.",
+            "fix_and_retry",
+        ),
+        ErrorCode::NoField => (
+            "No visible username, password or one-time-code field was found on the page. Open the sign-in form first (click \"Sign in\" if the form is behind a button), then call again.",
+            "fix_and_retry",
+        ),
+        ErrorCode::NoCode => (
+            "The page asks for a one-time code, but this account has no 2FA setup saved in NoHack. Ask the user to enter the code themselves.",
+            "ask_user_first",
+        ),
+        ErrorCode::Navigated => ("The page changed while waiting for approval. Go back to the sign-in form and call again.", "fix_and_retry"),
+        ErrorCode::BadRequest | ErrorCode::Excluded => ("NoHack could not understand the request. Check the arguments.", "fix_and_retry"),
     }
 }
 
-fn forward(socket: &Path, caller: &str, request: Request) -> Response {
-    let attempt = || -> Result<Response, FrameError> {
-        let stream = Stream::connect(socket)?;
-        // 利用者の承認（最長 30 秒ほど）を待つので、長めに取る。
-        stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+fn failure(error: &str, message: &str, retry: &str) -> (Value, bool) {
+    (json!({ "result": "error", "error": error, "retry": retry, "next": message }), true)
+}
+
+fn refused(code: ErrorCode) -> (Value, bool) {
+    let name = serde_json::to_value(code).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let (message, retry) = explain(code);
+    failure(&name, message, retry)
+}
+
+/// アプリに届かなかった、または答えが返らなかった理由。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trouble {
+    /// つながらない。アプリが動いていない。
+    NotRunning,
+    /// つながったが、時間内に答えが返らなかった。利用者がまだ確認の画面を見ているかもしれない。
+    NoReply,
+    /// 途中で切れた、または読めない答えだった。
+    Broken,
+}
+
+fn forward(socket: &Path, caller: &str, request: Request, wait: Duration) -> Result<Response, Trouble> {
+    let stream = Stream::connect(socket).map_err(|_| Trouble::NotRunning)?;
+    let exchange = || -> Result<Response, FrameError> {
+        stream.set_read_timeout(Some(wait))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         let mut writer = stream.try_clone()?;
         write_line_message(&mut writer, &Envelope { caller: caller.to_owned(), request })?;
-        let line = read_line_message(&mut BufReader::new(stream))?;
+        let line = read_line_message(&mut BufReader::new(stream.try_clone()?))?;
         Ok(serde_json::from_slice(&line)?)
     };
-    attempt().unwrap_or(Response::error(ErrorCode::Unavailable))
+    exchange().map_err(|e| match e {
+        FrameError::Io(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Trouble::NoReply,
+        _ => Trouble::Broken,
+    })
+}
+
+fn troubled(trouble: Trouble) -> (Value, bool) {
+    match trouble {
+        Trouble::NotRunning => refused(ErrorCode::Unavailable),
+        Trouble::NoReply => failure(
+            "no_reply",
+            "NoHack did not finish in time. The user may still be looking at its approval screen, and the sign-in may or may not have happened. Look at your page before doing anything; do not call again right away.",
+            "ask_user_first",
+        ),
+        Trouble::Broken => failure(
+            "interrupted",
+            "The connection to the NoHack app broke before it answered (it may have been closed or updated). Look at your page to see whether the sign-in happened, then call again if it did not.",
+            "wait_and_retry",
+        ),
+    }
 }
 
 /// 道具の引数から、アプリへの依頼を作る。
 fn request(tool: &str, arguments: &Value) -> Result<Request, String> {
+    if tool == STATUS_TOOL {
+        return Ok(Request::Status);
+    }
     let text = |key: &str| arguments.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let via = match arguments.get("browser").and_then(Value::as_str) {
         Some("extension") => AgentBrowser::Extension,
@@ -159,22 +259,40 @@ fn request(tool: &str, arguments: &Value) -> Result<Request, String> {
         None | Some("") | Some("auto") => AgentBrowser::Auto,
         _ => return Err("browser must be \"extension\", \"cdp\" or left out.".into()),
     };
-    // 説明は、窓口でも整える（アプリの側でもう一度整える）。書かれていなくても断らない。
+    // 説明は、窓口でも整える（アプリの側でもう一度整える）。利用者が承認画面で判断する手がかりなので、空では頼まない。
     let purpose = tidy_purpose(&text("purpose").unwrap_or_default());
+    if purpose.is_empty() {
+        return Err("purpose is required: one short sentence, in the user's language, saying what you are doing for the user that needs this sign-in. It is shown to the user on the approval screen.".into());
+    }
     if tool == PASSKEY_TOOL {
         return Ok(Request::AgentPasskey { via, purpose });
     }
-    let submit = arguments.get("submit").and_then(Value::as_bool).unwrap_or(true);
+    let submit = match arguments.get("submit") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(submit)) => *submit,
+        Some(_) => return Err("submit must be true or false.".into()),
+    };
     Ok(Request::AgentFill { via, item: text("item_id"), submit, purpose })
 }
 
-/// アプリの応答を、道具の結果（文と、失敗かどうか）にする。
-fn describe(response: &Response) -> (String, bool) {
+/// アプリの応答を、道具の結果（JSON と、失敗かどうか）にする。
+fn describe(response: &Response) -> (Value, bool) {
     match response {
+        Response::Status { exists, unlocked } => {
+            let (vault, next) = match (exists, unlocked) {
+                (false, _) => ("none", "NoHack has no vault yet. The user has to set it up in the NoHack app before you can sign in with it."),
+                (true, false) => (
+                    "locked",
+                    "The vault is locked. You can still call nohack_fill_login: NoHack will ask the user to unlock it, then to approve. If the user is not at this computer, ask them to unlock NoHack first.",
+                ),
+                (true, true) => ("unlocked", "Ready. Open the site's sign-in form, then call nohack_fill_login."),
+            };
+            (json!({ "result": "status", "app": "running", "vault": vault, "next": next }), false)
+        }
         Response::AgentFilled { origin, title, username, step, outcome } => {
             let done = if outcome == "submitted" { "filled and submitted" } else { "filled (not submitted)" };
             let next = "This was typed into your page (a separate tab could not be used on this site). If the page now asks for the next step (password or one-time code), call this tool again.";
-            (json!({ "result": done, "step": step, "site": origin, "account": title, "username": username, "next": next }).to_string(), false)
+            (json!({ "result": done, "step": step, "site": origin, "account": title, "username": username, "next": next }), false)
         }
         Response::AgentSignedIn { origin, title, username, steps, outcome } => {
             let (result, next, failed) = match outcome.as_str() {
@@ -188,6 +306,16 @@ fn describe(response: &Response) -> (String, bool) {
                     "The site asked for the same thing again, so it probably did not accept the saved login. Do not retry; tell the user the saved login for this site may be out of date.",
                     true,
                 ),
+                "moved_site" => (
+                    "continues_on_another_site",
+                    "The sign-in went on to another site, which now asks for more (your page was moved there). Nothing was typed on that site. Call nohack_fill_login again; the user will be asked to approve for that site.",
+                    false,
+                ),
+                "interrupted" => (
+                    "interrupted",
+                    "NoHack entered the listed steps in a separate tab but could not enter the next one; your page was moved to where it stopped. Look at your page: if it still asks to sign in, call nohack_fill_login again.",
+                    true,
+                ),
                 "needs_code" => (
                     "needs_code",
                     "The site now asks for a one-time code, and this account has no 2FA setup saved in NoHack. Your page was moved to that step. Ask the user to enter the code themselves.",
@@ -199,41 +327,41 @@ fn describe(response: &Response) -> (String, bool) {
                     false,
                 ),
             };
-            (json!({ "result": result, "steps": steps, "site": origin, "account": title, "username": username, "next": next }).to_string(), failed)
+            (json!({ "result": result, "steps": steps, "site": origin, "account": title, "username": username, "next": next }), failed)
         }
         Response::AgentWatching { seconds: 0, .. } => (
-            json!({ "result": "ready", "next": "The NoHack extension handles passkeys in this browser. Start the site's passkey sign-in now; the user will be asked to approve." })
-                .to_string(),
+            json!({ "result": "ready", "next": "The NoHack extension handles passkeys in this browser. Start the site's passkey sign-in now; the user will be asked to approve." }),
             false,
         ),
         Response::AgentWatching { origin, seconds } => (
-            json!({ "result": "ready", "site": origin, "seconds": seconds, "next": "Start the site's passkey sign-in in this page now; the user will be asked to approve. Call again if you switch to another page (tab)." })
-                .to_string(),
+            json!({ "result": "ready", "site": origin, "seconds": seconds, "next": "Start the site's passkey sign-in in this page now; the user will be asked to approve. Call again if you switch to another page (tab)." }),
             false,
         ),
-        Response::AgentChoose { origin, items } => (
-            json!({
-                "result": "choose_account",
-                "site": origin,
-                "accounts": items,
-                "next": "Call again with item_id set to the id of the account the user's task needs. If unsure, ask the user."
-            })
-            .to_string(),
-            false,
-        ),
+        Response::AgentChoose { origin, items } => {
+            // エージェントに要るのは、選ぶための名前だけ。アイコンは渡さない。
+            let accounts: Vec<Value> = items.iter().map(|i| json!({ "id": i.id, "title": i.title, "username": i.username })).collect();
+            (
+                json!({
+                    "result": "choose_account",
+                    "site": origin,
+                    "accounts": accounts,
+                    "next": "Call again with item_id set to the id of the account the user's task needs. If unsure, ask the user."
+                }),
+                false,
+            )
+        }
         // 複数のブラウザにまたがるときは、接続先だけが届く（ほかのブラウザのページの場所は届かない）。
         Response::AgentPages { pages } if pages.iter().all(|page| page.id.is_empty()) => {
             let browsers: Vec<&str> = pages.iter().filter_map(|page| page.endpoint.as_deref()).collect();
             let next = "Several browsers on this machine accept remote debugging. Call again with cdp_endpoint set to the one you are driving.";
-            (json!({ "result": "choose_browser", "browsers": browsers, "next": next }).to_string(), false)
+            (json!({ "result": "choose_browser", "browsers": browsers, "next": next }), false)
         }
         Response::AgentPages { pages } => (
-            json!({ "result": "choose_page", "pages": pages, "next": "NoHack found several candidate pages. Call again with page set to the id of the one you are driving (and cdp_endpoint set to its endpoint, if one is listed)." })
-                .to_string(),
+            json!({ "result": "choose_page", "pages": pages, "next": "NoHack found several candidate pages. Call again with page set to the id of the one you are driving (and cdp_endpoint set to its endpoint, if one is listed)." }),
             false,
         ),
-        Response::Error { code } => (explain(*code).to_owned(), true),
-        _ => (explain(ErrorCode::BadRequest).to_owned(), true),
+        Response::Error { code } => refused(*code),
+        _ => refused(ErrorCode::BadRequest),
     }
 }
 
@@ -249,14 +377,51 @@ fn agent_name(params: &Value) -> String {
     if name.trim().is_empty() { "unknown".into() } else { name.trim().to_owned() }
 }
 
-struct Server<'a> {
-    socket: &'a Path,
+/// 道具を 1 回呼ぶ。アプリの答えを待つので、時間がかかる。
+fn call(socket: &Path, agent: &str, name: &str, arguments: &Value) -> Value {
+    let (value, failed) = match request(name, arguments) {
+        Ok(request) => {
+            // 状態を聞くだけなら、すぐ返る。
+            let wait = if name == STATUS_TOOL { Duration::from_secs(10) } else { ANSWER_TIMEOUT };
+            match forward(socket, &format!("{AGENT_CALLER_PREFIX}{agent}"), request, wait) {
+                Ok(response) => describe(&response),
+                // アプリが動いていないことは、状態としては失敗ではない。
+                Err(Trouble::NotRunning) if name == STATUS_TOOL => (
+                    json!({ "result": "status", "app": "not_running", "vault": "unknown", "next": "The NoHack desktop app is not running. Ask the user to open it." }),
+                    false,
+                ),
+                Err(trouble) => troubled(trouble),
+            }
+        }
+        Err(problem) => failure("bad_request", &problem, "fix_and_retry"),
+    };
+    json!({ "content": [{ "type": "text", "text": value.to_string() }], "structuredContent": value, "isError": failed })
+}
+
+/// 標準出力。道具の呼び出しは別のスレッドで待つので、1 行ずつ、混ざらないように書く。
+type Output = Arc<Mutex<Box<dyn Write + Send>>>;
+
+fn send(output: &Output, message: &Value) {
+    let mut output = output.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = writeln!(output, "{message}");
+    let _ = output.flush();
+}
+
+struct Server {
+    socket: PathBuf,
     agent: String,
 }
 
-impl Server<'_> {
+/// すぐ返せる返事と、あとで返す返事（道具の呼び出し。アプリの答えを待つ）。
+enum Reply {
+    Now(Value),
+    Later(std::thread::JoinHandle<()>),
+}
+
+impl Server {
     /// 1 つのメッセージを処理する。返事が要らないもの（通知）は None。
-    fn handle(&mut self, message: &Value) -> Option<Value> {
+    /// 道具の呼び出しは別のスレッドで待ち、終わったら `output` に書く。待つ間も、ほかのメッセージ（ping など）に答えられる。
+    fn handle(&mut self, message: &Value, output: &Output) -> Option<Reply> {
         let id = message.get("id").filter(|id| !id.is_null())?.clone();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let result = match message["method"].as_str().unwrap_or("") {
@@ -267,27 +432,47 @@ impl Server<'_> {
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "nohack", "version": env!("CARGO_PKG_VERSION") },
+                    "serverInfo": { "name": "nohack", "title": "NoHack", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": INSTRUCTIONS,
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": [tool(), passkey_tool()] })),
-            "tools/call" if params["name"] == TOOL || params["name"] == PASSKEY_TOOL => {
-                let name = params["name"].as_str().unwrap_or(TOOL);
-                let (text, failed) = match request(name, params.get("arguments").unwrap_or(&Value::Null)) {
-                    Ok(request) => describe(&forward(self.socket, &format!("{AGENT_CALLER_PREFIX}{}", self.agent), request)),
-                    Err(problem) => (problem, true),
-                };
-                Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": failed }))
+            "tools/list" => Ok(json!({ "tools": [tool(), passkey_tool(), status_tool()] })),
+            "tools/call" if [TOOL, PASSKEY_TOOL, STATUS_TOOL].iter().any(|known| params["name"] == *known) => {
+                let name = params["name"].as_str().unwrap_or(TOOL).to_owned();
+                let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+                let progress = params["_meta"].get("progressToken").filter(|token| !token.is_null()).cloned();
+                let (socket, agent, output) = (self.socket.clone(), self.agent.clone(), Arc::clone(output));
+                return Some(Reply::Later(std::thread::spawn(move || {
+                    // 待っている間、利用者の答えを待っていることを知らせる（知らせを受けて待ち時間を延ばすクライアントがある）。
+                    let (done, finished) = mpsc::channel::<()>();
+                    let ticker = progress.map(|token| {
+                        let output = Arc::clone(&output);
+                        std::thread::spawn(move || {
+                            let mut ticks = 0u64;
+                            while finished.recv_timeout(PROGRESS_EVERY) == Err(RecvTimeoutError::Timeout) {
+                                ticks += 1;
+                                send(&output, &json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": {
+                                    "progressToken": token, "progress": ticks, "message": "Waiting for the user in NoHack (unlock or approval)…"
+                                } }));
+                            }
+                        })
+                    });
+                    let result = call(&socket, &agent, &name, &arguments);
+                    drop(done);
+                    if let Some(ticker) = ticker {
+                        let _ = ticker.join();
+                    }
+                    send(&output, &json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+                })));
             }
             "tools/call" => Err((-32602, "Unknown tool")),
             _ => Err((-32601, "Method not found")),
         };
-        Some(match result {
+        Some(Reply::Now(match result {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err((code, text)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": text } }),
-        })
+        }))
     }
 }
 
@@ -296,21 +481,27 @@ fn main() -> io::Result<()> {
         eprintln!("HOME is not set");
         std::process::exit(1);
     };
-    let mut server = Server { socket: &socket, agent: "unknown".into() };
-    let mut output = io::stdout().lock();
+    let mut server = Server { socket, agent: "unknown".into() };
+    let output: Output = Arc::new(Mutex::new(Box::new(io::stdout())));
+    let mut waiting = Vec::new();
     for line in io::stdin().lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(message) => server.handle(&message),
-            Err(_) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } })),
-        };
-        if let Some(reply) = reply {
-            writeln!(output, "{reply}")?;
-            output.flush()?;
+        match serde_json::from_str::<Value>(&line) {
+            Ok(message) => match server.handle(&message, &output) {
+                Some(Reply::Now(reply)) => send(&output, &reply),
+                Some(Reply::Later(call)) => waiting.push(call),
+                None => {}
+            },
+            Err(_) => send(&output, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } })),
         }
+        waiting.retain(|call| !call.is_finished());
+    }
+    // 入力が閉じても、頼まれた分の答えは返してから終わる。
+    for call in waiting {
+        let _ = call.join();
     }
     Ok(())
 }
@@ -320,26 +511,125 @@ mod tests {
     use super::*;
     use browser_protocol::MatchedItem;
 
+    fn server() -> Server {
+        Server { socket: PathBuf::from("/nonexistent/nohack.sock"), agent: "unknown".into() }
+    }
+
+    /// 書かれた行を集める出力。
+    fn sink() -> (Output, Arc<Mutex<Vec<u8>>>) {
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let written = Arc::new(Mutex::new(Vec::new()));
+        (Arc::new(Mutex::new(Box::new(Sink(Arc::clone(&written))))), written)
+    }
+
+    /// すぐ返る返事。
+    fn now(server: &mut Server, message: Value) -> Option<Value> {
+        match server.handle(&message, &sink().0)? {
+            Reply::Now(reply) => Some(reply),
+            Reply::Later(_) => panic!("expected an immediate reply"),
+        }
+    }
+
+    /// 道具の呼び出しの返事（別のスレッドで待って、出力に書かれる）。
+    fn called(server: &mut Server, message: Value) -> Vec<Value> {
+        let (output, written) = sink();
+        match server.handle(&message, &output) {
+            Some(Reply::Later(call)) => call.join().unwrap(),
+            _ => panic!("expected a tool call"),
+        }
+        let text = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
     #[test]
     fn the_handshake_lists_the_tools_and_keeps_the_agent_name_tame() {
-        let mut server = Server { socket: Path::new("/nonexistent/nohack.sock"), agent: "unknown".into() };
+        let mut server = server();
         let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": { "protocolVersion": "2025-03-26", "clientInfo": { "name": "Claude\n<b>Code</b> — \u{202e}x" } } });
-        let reply = server.handle(&hello).unwrap();
+        let reply = now(&mut server, hello).unwrap();
         assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(server.agent, "ClaudebCodeb  x");
-        assert_eq!(server.handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })), None);
-        let tools = server.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
+        assert_eq!(now(&mut server, json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })), None);
+        let tools = now(&mut server, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, [TOOL, PASSKEY_TOOL]);
+        assert_eq!(names, [TOOL, PASSKEY_TOOL, STATUS_TOOL]);
         for key in ["browser", "cdp_endpoint", "page", "item_id", "submit"] {
             assert!(tools["result"]["tools"][0]["inputSchema"]["properties"][key].is_object(), "{key}");
         }
-        // アプリが動いていなければ、その旨を返す。
-        let call = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": TOOL, "arguments": { "browser": "extension" } } });
-        let result = &server.handle(&call).unwrap()["result"];
-        assert_eq!(result["isError"], true);
-        assert!(result["content"][0]["text"].as_str().unwrap().contains("not running"));
+        // 状態を聞く道具だけが「読むだけ」。
+        assert_eq!(tools["result"]["tools"][2]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools["result"]["tools"][0]["annotations"]["readOnlyHint"], false);
+        assert_eq!(now(&mut server, json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": "dump_all" } })).unwrap()["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn a_call_answers_with_one_json_object_that_says_what_to_do_next() {
+        let mut server = server();
+        // アプリが動いていなければ、その旨を、機械で読める形で返す。
+        let call = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": TOOL, "arguments": { "browser": "extension", "purpose": "テスト" } } });
+        let replies = called(&mut server, call);
+        assert_eq!(replies.len(), 1);
+        let result = &replies[0]["result"];
+        assert_eq!((replies[0]["id"].as_i64(), result["isError"].as_bool()), (Some(3), Some(true)));
+        let body: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body, result["structuredContent"]);
+        assert_eq!((body["result"].as_str(), body["error"].as_str(), body["retry"].as_str()), (Some("error"), Some("unavailable"), Some("ask_user_first")));
+        assert!(body["next"].as_str().unwrap().contains("not running"));
+        // 状態を聞いただけなら、動いていないことは失敗ではない。
+        let status = json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": STATUS_TOOL } });
+        let result = &called(&mut server, status)[0]["result"];
+        assert_eq!((result["isError"].as_bool(), result["structuredContent"]["app"].as_str()), (Some(false), Some("not_running")));
+        // 説明のない依頼は、アプリに送らずに、直し方を返す。
+        let bare = json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": TOOL, "arguments": {} } });
+        let result = &called(&mut server, bare)[0]["result"];
+        assert_eq!((result["structuredContent"]["error"].as_str(), result["structuredContent"]["retry"].as_str()), (Some("bad_request"), Some("fix_and_retry")));
+        assert!(result["structuredContent"]["next"].as_str().unwrap().contains("purpose is required"));
+    }
+
+    #[test]
+    fn the_server_keeps_answering_while_a_call_waits_and_reports_progress() {
+        use local_ipc::Listener;
+        let dir = std::env::temp_dir().join(format!("nh-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("b.sock");
+        let listener = Listener::bind(&socket).unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        // アプリの役: 依頼を受け取り、合図があるまで（利用者の答えを待つように）黙っている。
+        let app = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let line = read_line_message(&mut BufReader::new(stream)).unwrap();
+            let envelope: Envelope = serde_json::from_slice(&line).unwrap();
+            held.recv().unwrap();
+            write_line_message(&mut writer, &Response::error(ErrorCode::NoAnswer)).unwrap();
+            envelope
+        });
+        let mut server = Server { socket, agent: "tester".into() };
+        let (output, written) = sink();
+        let call = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": TOOL, "arguments": { "purpose": "請求書を取るため" }, "_meta": { "progressToken": "p1" } } });
+        let Some(Reply::Later(waiting)) = server.handle(&call, &output) else { panic!("expected a tool call") };
+        // 待っている間も、ほかのメッセージには答える。
+        assert_eq!(now(&mut server, json!({ "jsonrpc": "2.0", "id": 8, "method": "ping" })).unwrap()["result"], json!({}));
+        release.send(()).unwrap();
+        waiting.join().unwrap();
+        let envelope = app.join().unwrap();
+        assert_eq!(envelope.caller, "agent:tester");
+        assert!(matches!(envelope.request, Request::AgentFill { purpose, .. } if purpose == "請求書を取るため"));
+        let text = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        // 答えがなかったことは、断られたこととは別の理由として届く。
+        assert_eq!((last["id"].as_i64(), last["result"]["structuredContent"]["error"].as_str()), (Some(7), Some("no_answer")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -349,59 +639,66 @@ mod tests {
         let tools = tool();
         assert_eq!(tools["inputSchema"]["required"][0], "purpose");
         assert_eq!(passkey_tool()["inputSchema"]["required"][0], "purpose");
+        // 空白や制御文字だけの説明は、説明がないのと同じ。
+        assert!(request(TOOL, &json!({ "purpose": " \n\u{200b} " })).is_err());
+        assert!(request(PASSKEY_TOOL, &json!({})).is_err());
+        assert_eq!(request(STATUS_TOOL, &Value::Null), Ok(Request::Status));
     }
 
     #[test]
     fn arguments_become_requests() {
+        let why = || "p".to_owned();
         assert_eq!(
-            request(TOOL, &json!({ "browser": "cdp", "cdp_endpoint": "http://127.0.0.1:9222", "page": "ABC", "submit": false })),
+            request(TOOL, &json!({ "browser": "cdp", "cdp_endpoint": "http://127.0.0.1:9222", "page": "ABC", "submit": false, "purpose": "p" })),
             Ok(Request::AgentFill {
                 via: AgentBrowser::Cdp { endpoint: Some("http://127.0.0.1:9222".into()), target: Some("ABC".into()) },
                 item: None,
                 submit: false,
-                purpose: String::new()
+                purpose: why()
             })
         );
         assert_eq!(
-            request(TOOL, &json!({ "browser": "extension", "item_id": "7" })),
-            Ok(Request::AgentFill { via: AgentBrowser::Extension, item: Some("7".into()), submit: true, purpose: String::new() })
+            request(TOOL, &json!({ "browser": "extension", "item_id": "7", "purpose": "p" })),
+            Ok(Request::AgentFill { via: AgentBrowser::Extension, item: Some("7".into()), submit: true, purpose: why() })
         );
         assert_eq!(
-            request(PASSKEY_TOOL, &json!({ "browser": "cdp", "cdp_endpoint": "http://127.0.0.1:9222" })),
-            Ok(Request::AgentPasskey { via: AgentBrowser::Cdp { endpoint: Some("http://127.0.0.1:9222".into()), target: None }, purpose: String::new() })
+            request(PASSKEY_TOOL, &json!({ "browser": "cdp", "cdp_endpoint": "http://127.0.0.1:9222", "purpose": "p" })),
+            Ok(Request::AgentPasskey { via: AgentBrowser::Cdp { endpoint: Some("http://127.0.0.1:9222".into()), target: None }, purpose: why() })
         );
         // 接続先を省くと、アプリがこの端末のブラウザを探す。
         let found = AgentBrowser::Cdp { endpoint: None, target: None };
-        assert_eq!(request(TOOL, &json!({ "browser": "cdp" })), Ok(Request::AgentFill { via: found, item: None, submit: true, purpose: String::new() }));
+        assert_eq!(request(TOOL, &json!({ "browser": "cdp", "purpose": "p" })), Ok(Request::AgentFill { via: found, item: None, submit: true, purpose: why() }));
+        // 真偽でない submit を、黙って「送信する」に読み替えない。
+        assert!(request(TOOL, &json!({ "submit": "false", "purpose": "p" })).is_err());
     }
 
     #[test]
     fn the_browser_can_be_left_to_nohack() {
-        assert_eq!(request(TOOL, &json!({})), Ok(Request::AgentFill { via: AgentBrowser::Auto, item: None, submit: true, purpose: String::new() }));
-        assert_eq!(request(PASSKEY_TOOL, &json!({})), Ok(Request::AgentPasskey { via: AgentBrowser::Auto, purpose: String::new() }));
+        let why = || "p".to_owned();
+        assert_eq!(request(TOOL, &json!({ "purpose": "p" })), Ok(Request::AgentFill { via: AgentBrowser::Auto, item: None, submit: true, purpose: why() }));
+        assert_eq!(request(PASSKEY_TOOL, &json!({ "purpose": "p" })), Ok(Request::AgentPasskey { via: AgentBrowser::Auto, purpose: why() }));
         // ページだけ言われたら、デバッグ接続のブラウザを探して、そのページを使う。
         let chosen = AgentBrowser::Cdp { endpoint: None, target: Some("ABC".into()) };
-        assert_eq!(request(TOOL, &json!({ "page": "ABC" })), Ok(Request::AgentFill { via: chosen, item: None, submit: true, purpose: String::new() }));
-        assert!(request(TOOL, &json!({ "browser": "firefox" })).is_err());
+        assert_eq!(request(TOOL, &json!({ "page": "ABC", "purpose": "p" })), Ok(Request::AgentFill { via: chosen, item: None, submit: true, purpose: why() }));
+        assert!(request(TOOL, &json!({ "browser": "firefox", "purpose": "p" })).is_err());
     }
 
     #[test]
     fn results_never_carry_a_password_field() {
-        let (text, failed) = describe(&Response::AgentFilled {
+        let (body, failed) = describe(&Response::AgentFilled {
             origin: "https://shop.example".into(),
             title: "Shop".into(),
             username: "me".into(),
             step: "code".into(),
             outcome: "submitted".into(),
         });
-        assert!(!failed && text.contains("filled and submitted") && text.contains("\"step\":\"code\""));
-        let items = vec![MatchedItem { id: "2".into(), title: "Bank".into(), username: "a".into(), brand: None, icon: String::new() }];
-        let (text, _) = describe(&Response::AgentChoose { origin: "https://bank.example".into(), items });
-        assert!(text.contains("choose_account") && text.contains("\"id\":\"2\""));
+        assert!(!failed && body["result"] == "filled and submitted" && body["step"] == "code");
+        let items = vec![MatchedItem { id: "2".into(), title: "Bank".into(), username: "a".into(), brand: None, icon: "data:image/png;base64,AAAA".into() }];
+        let (body, _) = describe(&Response::AgentChoose { origin: "https://bank.example".into(), items });
+        assert_eq!(body["accounts"], json!([{ "id": "2", "title": "Bank", "username": "a" }]));
         // 万一アプリが認証情報を返しても、エージェントには渡さない。
-        let (text, failed) = describe(&Response::Credentials { username: "me".into(), password: "hunter2".into() });
-        assert!(failed && !text.contains("hunter2"));
-        assert!(describe(&Response::error(ErrorCode::Denied)).1);
+        let (body, failed) = describe(&Response::Credentials { username: "me".into(), password: "hunter2".into() });
+        assert!(failed && !body.to_string().contains("hunter2"));
         let apart = |outcome: &str| {
             describe(&Response::AgentSignedIn {
                 origin: "https://shop.example".into(),
@@ -411,8 +708,31 @@ mod tests {
                 outcome: outcome.into(),
             })
         };
-        let (text, failed) = apart("signed_in");
-        assert!(!failed && text.contains("\"result\":\"signed_in\"") && text.contains("[\"username\",\"password\"]"));
+        let (body, failed) = apart("signed_in");
+        assert!(!failed && body["result"] == "signed_in" && body["steps"] == json!(["username", "password"]));
         assert!(apart("still_asking").1 && apart("needs_code").1 && !apart("unknown").1);
+        assert!(apart("interrupted").1 && !apart("moved_site").1);
+        assert_eq!(apart("moved_site").0["result"], "continues_on_another_site");
+    }
+
+    #[test]
+    fn every_refusal_has_a_code_a_next_step_and_a_retry_hint() {
+        let all = [
+            ErrorCode::Unavailable, ErrorCode::NotAllowed, ErrorCode::Locked, ErrorCode::NoVault, ErrorCode::UnsupportedPage,
+            ErrorCode::NotFound, ErrorCode::Denied, ErrorCode::NoAnswer, ErrorCode::Busy, ErrorCode::BadRequest, ErrorCode::Excluded,
+            ErrorCode::NoBrowser, ErrorCode::NoField, ErrorCode::NoCode, ErrorCode::Navigated,
+        ];
+        for code in all {
+            let (body, failed) = describe(&Response::error(code));
+            assert!(failed && body["result"] == "error", "{code:?}");
+            assert!(!body["error"].as_str().unwrap().is_empty() && !body["next"].as_str().unwrap().is_empty(), "{code:?}");
+            assert!(["no", "ask_user_first", "fix_and_retry", "wait_and_retry"].contains(&body["retry"].as_str().unwrap()), "{code:?}");
+        }
+        // 断られた・答えがなかった・別の確認中は、エージェントのすることが違う。
+        let retry = |code| describe(&Response::error(code)).0["retry"].as_str().unwrap().to_owned();
+        assert_eq!((retry(ErrorCode::Denied), retry(ErrorCode::NoAnswer), retry(ErrorCode::Busy)), ("no".into(), "ask_user_first".into(), "wait_and_retry".into()));
+        let (body, _) = describe(&Response::Status { exists: true, unlocked: false });
+        assert_eq!((body["app"].as_str(), body["vault"].as_str()), (Some("running"), Some("locked")));
+        assert_eq!(troubled(Trouble::NoReply).0["error"], "no_reply");
     }
 }

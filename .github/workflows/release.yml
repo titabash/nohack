@@ -148,6 +148,12 @@ jobs:
         run: python3 scripts/set-version.py "${{ needs.meta.outputs.version }}"
 
       - if: steps.skip.outputs.skip != 'true'
+        name: 画面（Leptos）
+        shell: bash
+        working-directory: apps/desktop/ui
+        run: trunk build --release
+
+      - if: steps.skip.outputs.skip != 'true'
         name: 同梱するプログラム（AI の窓口・拡張の中継）
         shell: bash
         run: scripts/build-sidecars.sh "${{ matrix.target }}"
@@ -220,12 +226,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
+      # Android SDK は ubuntu-latest に最初から入っているものを使う（利用条件の同意は不要）。
       - name: NDK と Rust
         shell: bash
         run: |
-          sdkmanager --install "ndk;27.2.12479018" > /dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           rustup update stable --no-self-update && rustup default stable
           rustup target add aarch64-linux-android
       - uses: actions/cache@v4

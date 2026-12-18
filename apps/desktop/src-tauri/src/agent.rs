@@ -7,7 +7,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_gateway::{Host, Item, Record, VaultState};
+use agent_gateway::{Answer, Host, Item, Record, VaultState};
 use browser_protocol::{Request, Response};
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -16,6 +16,9 @@ use crate::{link, passkey_request, show_main, AppState, DeviceVault, APPROVAL_TI
 
 /// 記録の置き場（データ置き場の中）。1 行に 1 件。認証情報は入らない。
 const LOG_NAME: &str = "agent-log.jsonl";
+
+/// 施錠中に依頼が来たとき、利用者が解錠するのを待つ時間。
+const UNLOCK_WAIT: Duration = Duration::from_secs(60);
 
 /// 利用者が端末で認めて開いた秘密を、そのログインの続きのために預かる時間。窓口の許可の長さと同じ。
 const HOLD: Duration = Duration::from_secs(180);
@@ -96,7 +99,30 @@ impl<R: Runtime> Host for AppHost<R> {
         })
     }
 
-    fn approve(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> bool {
+    fn invite_unlock(&self, agent: &str) -> bool {
+        let state = self.app.state::<AppState>();
+        {
+            // 解錠の案内は、同時に 1 件だけ。
+            let mut wanted = state.unlock_wanted.lock().unwrap_or_else(|e| e.into_inner());
+            if wanted.is_some() {
+                return false;
+            }
+            *wanted = Some(agent.to_owned());
+        }
+        // 解錠の画面を前に出すだけ。本人確認を始めるのは、利用者がボタンを押したとき。
+        show_main(&self.app);
+        let until = Instant::now() + UNLOCK_WAIT;
+        let mut unlocked = false;
+        while !unlocked && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(250));
+            unlocked = self.state() == VaultState::Unlocked;
+        }
+        *state.unlock_wanted.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        unlocked
+    }
+
+    fn approve(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> Answer {
+        let answer = |allowed: bool| if allowed { Answer::Allowed } else { Answer::Denied };
         if let Some(shared) = self.confirming() {
             // 端末に、どの AI がどのサイトで使うかを伝えて頼む。端末の利用者が本人確認を通したときだけ開く。
             let purpose = sync_engine::Purpose { kind: "agent_fill".into(), agent: agent.into(), origin: origin.into(), note: purpose.into() };
@@ -104,17 +130,21 @@ impl<R: Runtime> Host for AppHost<R> {
             let approved = opened.is_some();
             *self.held.lock().unwrap_or_else(|e| e.into_inner()) =
                 opened.map(|opened| Held { item_id: item.id.clone(), opened, at: Instant::now() });
-            return approved;
+            return answer(approved);
         }
         let state = self.app.state::<AppState>();
         match state.device_guard() {
             // 端末が登録されていれば、画面の確認では許可しない。端末の署名だけが許可になる。
-            Some(link) => link.approve(link::agent_operation("agent_fill", agent, purpose, origin, Some(&item.id), &item.title, &item.username)),
+            Some(link) => answer(link.approve(link::agent_operation("agent_fill", agent, purpose, origin, Some(&item.id), &item.title, &item.username))),
             None => {
                 let app = self.app.clone();
-                state.approvals.request_from("agent_fill", agent, purpose, origin, &item.title, &item.username, APPROVAL_TIMEOUT, move || {
-                    show_main(&app)
-                })
+                let notify = move || show_main(&app);
+                match state.approvals.request_outcome("agent_fill", agent, purpose, origin, &item.title, &item.username, APPROVAL_TIMEOUT, notify) {
+                    crate::approval::Outcome::Allowed => Answer::Allowed,
+                    crate::approval::Outcome::Denied => Answer::Denied,
+                    crate::approval::Outcome::NoAnswer => Answer::NoAnswer,
+                    crate::approval::Outcome::Busy => Answer::Busy,
+                }
             }
         }
     }
@@ -163,7 +193,14 @@ impl<R: Runtime> Host for AppHost<R> {
         let Ok(mut value) = serde_json::to_value(record) else { return };
         value["at"] = now().into();
         // 記録に失敗しても、入力そのものは止めない。
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(LOG_NAME)) {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        if let Ok(mut file) = options.open(dir.join(LOG_NAME)) {
             let _ = writeln!(file, "{value}");
         }
     }

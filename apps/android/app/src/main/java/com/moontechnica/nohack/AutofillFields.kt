@@ -7,13 +7,15 @@ import android.view.autofill.AutofillId
 
 /**
  * 画面の構造から読み取った、ログインの入力欄。
- * `domain` はブラウザが申告したページのドメイン。信用できるブラウザのものだけを入れる。
+ * `domain` と `scheme` は、入力欄のあるページ（枠）についてブラウザが申告したもの。信用できるブラウザのものだけを入れる。
+ * `scheme` は "https" / "http"。ブラウザが申告しなければ null。
  */
 class LoginFields(
     val username: AutofillId?,
     val password: AutofillId?,
     val packageName: String,
     val domain: String?,
+    val scheme: String? = null,
 ) {
     val ids: List<AutofillId> get() = listOfNotNull(username, password)
 }
@@ -29,34 +31,45 @@ private val BROWSERS = setOf(
     "com.vivaldi.browser", "com.duckduckgo.mobile.android", "com.kiwibrowser.browser",
 )
 
+/** 見つけた入力欄と、その欄があるページ（枠）。 */
+private class Found(val id: AutofillId, val kind: Kind, val domain: String?, val scheme: String?)
+
 fun findLoginFields(structure: AssistStructure): LoginFields? {
     val pkg = structure.activityComponent.packageName
-    var domain: String? = null
-    var username: AutofillId? = null
-    var password: AutofillId? = null
-    /** パスワード欄の手前にあった、最後の文字入力欄。ユーザー名の欄と見なす。 */
-    var lastText: AutofillId? = null
+    val found = mutableListOf<Found>()
 
-    fun visit(node: AssistStructure.ViewNode) {
-        node.webDomain?.takeIf { it.isNotBlank() }?.let { if (domain == null) domain = it }
+    // ページのドメインは、入力欄にいちばん近い親のものを使う。ページに埋め込まれた別サイトの枠（iframe）の欄を、
+    // 外側のページの欄として扱わないため。
+    fun visit(node: AssistStructure.ViewNode, parentDomain: String?, parentScheme: String?) {
+        val own = node.webDomain?.takeIf { it.isNotBlank() }?.lowercase()
+        val domain = own ?: parentDomain
+        // ドメインを申告した枠は、プロトコルもその枠のものにする（親のものを引き継がない）。
+        val scheme = if (own != null) node.webScheme?.takeIf { it.isNotBlank() }?.lowercase() else parentScheme
         val id = node.autofillId
         if (id != null && node.autofillType == View.AUTOFILL_TYPE_TEXT && node.visibility == View.VISIBLE) {
-            when (kindOf(node)) {
-                Kind.Password -> if (password == null) {
-                    password = id
-                    if (username == null) username = lastText
-                }
-                Kind.Username -> if (username == null || password == null) username = id
-                Kind.Text -> if (password == null) lastText = id
-                Kind.Other -> {}
-            }
+            val kind = kindOf(node)
+            if (kind != Kind.Other) found += Found(id, kind, domain, scheme)
         }
-        for (i in 0 until node.childCount) visit(node.getChildAt(i))
+        for (i in 0 until node.childCount) visit(node.getChildAt(i), domain, scheme)
     }
-    for (i in 0 until structure.windowNodeCount) visit(structure.getWindowNodeAt(i).rootViewNode)
+    for (i in 0 until structure.windowNodeCount) visit(structure.getWindowNodeAt(i).rootViewNode, null, null)
 
-    if (username == null && password == null) return null
-    return LoginFields(username, password, pkg, domain?.takeIf { pkg in BROWSERS }?.lowercase())
+    val at = found.indexOfFirst { it.kind == Kind.Password }
+    val password = found.getOrNull(at)
+    // ユーザー名の欄は、パスワードの欄と同じページ（枠）にあるものだけ。別のサイトの枠の欄には入れない。
+    fun sameFrame(f: Found) = password == null || (f.domain == password.domain && f.scheme == password.scheme)
+    val username = if (password != null) {
+        val before = found.subList(0, at).filter(::sameFrame)
+        // パスワード欄の手前の、ユーザー名らしい欄。なければ手前の最後の文字入力欄、それもなければ後ろのユーザー名らしい欄。
+        before.lastOrNull { it.kind == Kind.Username } ?: before.lastOrNull { it.kind == Kind.Text }
+            ?: found.drop(at + 1).firstOrNull { it.kind == Kind.Username && sameFrame(it) }
+    } else {
+        found.lastOrNull { it.kind == Kind.Username }
+    }
+    // 入力先のページは、パスワードの欄があるページ。
+    val form = password ?: username ?: return null
+    val trusted = pkg in BROWSERS
+    return LoginFields(username?.id, password?.id, pkg, form.domain.takeIf { trusted }, form.scheme.takeIf { trusted })
 }
 
 private enum class Kind { Username, Password, Text, Other }
@@ -105,12 +118,22 @@ private fun looksLikeUsername(text: String?): Boolean {
     return listOf("user", "email", "e-mail", "login", "account", "ユーザー", "メール", "アカウント", "ログイン").any { t.contains(it) }
 }
 
-/** 保存してある URL が、開いているページのドメインと同じサイトのものか。 */
-fun matchesDomain(itemUrl: String, domain: String): Boolean {
+/**
+ * 保存してある URL が、開いているページのものか。
+ *
+ * ホスト名が同じときだけ「このサイトの項目」にする（大文字・小文字と先頭の "www." は区別しない）。
+ * サブドメインや親ドメインは、同じサイトとは見なさない（example.com の項目を evil.example.com に出さない）。
+ * 暗号化されていないページ（http）は、項目の URL が http のときだけ一致とする。
+ * 一致しない項目も選べるが、入れる前に確かめる（AutofillActivity）。
+ */
+fun matchesSite(itemUrl: String, domain: String, scheme: String?): Boolean {
     val host = hostOf(itemUrl) ?: return false
-    val page = domain.lowercase().removePrefix("www.")
-    return host == page || host.endsWith(".$page") || page.endsWith(".$host")
+    if (host != domain.lowercase().removePrefix("www.")) return false
+    return !insecure(scheme) || itemUrl.trim().lowercase().startsWith("http://")
 }
+
+/** 暗号化されていないページか。ブラウザがプロトコルを申告しないときは、分からないので false。 */
+fun insecure(scheme: String?): Boolean = scheme != null && scheme != "https"
 
 private fun hostOf(url: String): String? {
     val t = url.trim().lowercase()

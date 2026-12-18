@@ -40,7 +40,7 @@
       const timer = setTimeout(() => {
         pending.delete(id);
         resolve({ type: "error", code: "unavailable" });
-      }, 50000);
+      }, 140000);
       pending.set(id, (response) => {
         clearTimeout(timer);
         resolve(response);

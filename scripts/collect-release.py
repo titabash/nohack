@@ -79,26 +79,26 @@ def manifest(version: str, base: Path, repo: str, tag: str) -> None:
     platforms = {}
     win = base / f"NoHack-{version}-windows-x64-setup.exe"
     if win.exists():
-        platforms["windows-x86_64"] = {"signature": (base / (win.name + ".sig")).read_text().strip(), "url": f"{url}/{win.name}"}
+        platforms["windows-x86_64"] = {"signature": (base / (win.name + ".sig")).read_text(encoding="utf-8").strip(), "url": f"{url}/{win.name}"}
     mac = base / f"NoHack-{version}-macos-universal.app.tar.gz"
     if mac.exists():
-        entry = {"signature": (base / (mac.name + ".sig")).read_text().strip(), "url": f"{url}/{mac.name}"}
+        entry = {"signature": (base / (mac.name + ".sig")).read_text(encoding="utf-8").strip(), "url": f"{url}/{mac.name}"}
         platforms["darwin-aarch64"] = entry
         platforms["darwin-x86_64"] = entry
-    notes = (ROOT / "scripts/release-notes.md").read_text().strip() if (ROOT / "scripts/release-notes.md").exists() else ""
+    notes = (ROOT / "scripts/release-notes.md").read_text(encoding="utf-8").strip() if (ROOT / "scripts/release-notes.md").exists() else ""
     latest = {
         "version": version,
         "notes": notes,
         "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "platforms": platforms,
     }
-    (base / "latest.json").write_text(json.dumps(latest, ensure_ascii=False, indent=2) + "\n")
+    (base / "latest.json").write_text(json.dumps(latest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"latest.json: {sorted(platforms)}")
     lines = []
     for path in sorted(base.iterdir()):
         if path.is_file() and path.name != "SHA256SUMS.txt":
             lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")
-    (base / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n")
+    (base / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main() -> None:

@@ -27,8 +27,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use browser_protocol::{tidy_purpose, 
-    web_origin, AgentBrowser, Envelope, ErrorCode, MatchedItem, Request, Response, AGENT_CALLER_PREFIX,
+use browser_protocol::{
+    tidy_agent_name, tidy_purpose, web_origin, AgentBrowser, Envelope, ErrorCode, MatchedItem, Request, Response, AGENT_CALLER_PREFIX,
 };
 use serde::Serialize;
 
@@ -111,14 +111,31 @@ pub struct Record {
     pub outcome: String,
 }
 
+/// 利用者に許可を求めた結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Allowed,
+    /// 利用者が断った。
+    Denied,
+    /// 確認を出したが、時間内に答えがなかった。
+    NoAnswer,
+    /// 別の確認が出ている最中で、この確認は出さなかった。
+    Busy,
+}
+
 /// 窓口が、アプリに求めるもの。
 pub trait Host: Send + Sync {
     fn state(&self) -> VaultState;
+    /// 施錠中のとき、利用者に解錠を頼んで、しばらく待つ。解錠されたら真。
+    /// 窓口から解錠はできない。解錠するのは、端末の本人確認を通した利用者だけ。
+    fn invite_unlock(&self, _agent: &str) -> bool {
+        false
+    }
     /// 一覧（パスワードは含まない）。開けなければ None。
     fn items(&self) -> Option<Vec<Item>>;
     /// このエージェントが、このサイトにこの項目でログインしてよいか、利用者に聞く。答えが出るまで待つ。
     /// `purpose` は、エージェントが申告した作業の説明（整えたもの。空のこともある）。
-    fn approve(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> bool;
+    fn approve(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> Answer;
     /// 許可のあとに、パスワードを取り出す。項目が変わっていたら None。
     fn password(&self, item: &Item) -> Option<String>;
     /// 許可のあとに、いまの確認コードを作る。設定がなければ None。
@@ -167,6 +184,10 @@ impl Page for ExtensionPage<'_> {
     fn locate(&mut self) -> Result<(String, Step), ErrorCode> {
         if !self.channel.await_connection(CONNECT) {
             return Err(ErrorCode::NoBrowser);
+        }
+        // 別の依頼の作業が進んでいる。ブラウザが見つからないのとは違う。
+        if self.channel.busy() {
+            return Err(ErrorCode::Busy);
         }
         let JobResult { origin, tab, outcome } = self.channel.run(Job::Locate, LOCATE_TIMEOUT).ok_or(ErrorCode::NoBrowser)?;
         let origin = origin.ok_or(ErrorCode::UnsupportedPage)?;
@@ -227,6 +248,10 @@ enum End {
     NeedsCode,
     /// 送信はしたが、そのあとのページを読めなかった。
     Unknown,
+    /// ログインの続きが、別のサイトに移って、そこで次のものを求めている。そこには入力していない。
+    MovedSite,
+    /// 途中まで進めたが、次の段階を入力できなかった。
+    Interrupted,
 }
 
 impl End {
@@ -236,6 +261,8 @@ impl End {
             End::StillAsking => "still_asking",
             End::NeedsCode => "needs_code",
             End::Unknown => "unknown",
+            End::MovedSite => "moved_site",
+            End::Interrupted => "interrupted",
         }
     }
 }
@@ -259,7 +286,12 @@ fn sign_in_apart(host: &dyn Host, page: &mut dyn Page, origin: &str, item: &Item
     let end = loop {
         // 別のサイトへ進んだ。そこには入力しない。
         if at.as_deref() != Some(origin) {
-            break if at.is_some() { End::SignedIn } else { End::Unknown };
+            break match (&at, asks) {
+                // 行き先のサイトが、まだ何かを求めている（ユーザー名とパスワードでサイトが分かれている作りなど）。
+                (Some(_), Some(_)) => End::MovedSite,
+                (Some(_), None) => End::SignedIn,
+                (None, _) => End::Unknown,
+            };
         }
         let Some(step) = asks else { break End::SignedIn };
         if filled.contains(&step) {
@@ -269,22 +301,20 @@ fn sign_in_apart(host: &dyn Host, page: &mut dyn Page, origin: &str, item: &Item
             Step::Username => None,
             Step::Password => match host.password(item) {
                 Some(password) => Some(password),
-                None => {
-                    page.finish(!filled.is_empty());
-                    return Err(ErrorCode::NotFound);
+                None if filled.is_empty() => {
+                    page.finish(false);
+                    return Err(gone(host));
                 }
+                None => break End::Interrupted,
             },
             Step::Code => match host.code(item) {
                 Some(code) => Some(code),
                 None => break End::NeedsCode,
             },
         };
-        if let Err(code) = page.fill(origin, step, &item.username, secret.as_deref(), true) {
-            if filled.is_empty() {
-                break End::Unknown;
-            }
-            page.finish(true);
-            return Err(code);
+        // 入力できなかった、または、入力したが送信できなかった（送信の手段が見つからない）。
+        if page.fill(origin, step, &item.username, secret.as_deref(), true).ok().as_deref() != Some("submitted") {
+            break if filled.is_empty() { End::Unknown } else { End::Interrupted };
         }
         filled.push(step);
         (at, asks) = page.settle();
@@ -300,6 +330,11 @@ fn sign_in_apart(host: &dyn Host, page: &mut dyn Page, origin: &str, item: &Item
         Some(step) if end == End::SignedIn && back.as_deref() == Some(origin) && filled.contains(&step) => Ok(Apart::InPlace(step)),
         _ => Ok(Apart::Done(filled, end)),
     }
+}
+
+/// 許可のあとで、パスワードを取り出せなかった理由。待つ間に施錠されたか、項目が変わった・消えた。
+fn gone(host: &dyn Host) -> ErrorCode {
+    if host.state() == VaultState::Locked { ErrorCode::Locked } else { ErrorCode::NotFound }
 }
 
 /// 入力の結果の名前を、応答に直す。
@@ -357,7 +392,9 @@ impl Gateway {
     /// エージェントに関わる要求なら処理して応答を返す。それ以外は None。
     pub fn handle(&self, host: &Arc<dyn Host>, envelope: &Envelope) -> Option<Response> {
         let from_extension = self.extensions.contains(&envelope.caller);
-        let agent = envelope.caller.strip_prefix(AGENT_CALLER_PREFIX);
+        // 名前は自己申告。窓口（MCP）を通さずにつないだ相手のものも、画面と記録に出せる形にする。
+        let agent = envelope.caller.strip_prefix(AGENT_CALLER_PREFIX).map(tidy_agent_name);
+        let agent = agent.as_deref();
         Some(match &envelope.request {
             Request::AgentWait if from_extension => match self.channel.wait(WAIT) {
                 Some((job, Job::Locate)) => Response::AgentJob {
@@ -419,6 +456,11 @@ impl Gateway {
                 None => Response::error(ErrorCode::NotAllowed),
             },
             Request::AgentWait | Request::AgentResult { .. } => Response::error(ErrorCode::NotAllowed),
+            // エージェントが、利用者に何も聞かずに確かめられるのは、アプリが動いているかと、開いているかだけ。
+            Request::Status if agent.is_some() => {
+                let state = host.state();
+                Response::Status { exists: state != VaultState::NoVault, unlocked: state == VaultState::Unlocked }
+            }
             _ => return None,
         })
     }
@@ -467,6 +509,16 @@ impl Gateway {
         }
     }
 
+    /// Vault が開いていることを確かめる。施錠中なら、利用者に解錠を頼んで待つ。
+    fn unlocked(&self, host: &dyn Host, agent: &str) -> Result<(), ErrorCode> {
+        match host.state() {
+            VaultState::Unlocked => Ok(()),
+            VaultState::NoVault => Err(ErrorCode::NoVault),
+            VaultState::Locked if host.invite_unlock(agent) && host.state() == VaultState::Unlocked => Ok(()),
+            VaultState::Locked => Err(ErrorCode::Locked),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fill_inner(
         &self,
@@ -478,10 +530,8 @@ impl Gateway {
         submit: bool,
         record: &mut Record,
     ) -> Result<Response, ErrorCode> {
-        match host.state() {
-            VaultState::NoVault => return Err(ErrorCode::NoVault),
-            VaultState::Locked => return Err(ErrorCode::Locked),
-            VaultState::Unlocked => {}
+        if host.state() == VaultState::NoVault {
+            return Err(ErrorCode::NoVault);
         }
         let (mut page, via, origin, mut step) = match self.find_login(via) {
             Ok(found) => found,
@@ -495,6 +545,9 @@ impl Gateway {
         }
         record.origin = Some(origin.clone());
         record.step = Some(step.name());
+        // 施錠中なら、ログイン画面が開いていると分かってから、利用者に解錠を頼んで待つ
+        // （欄のないページのために、利用者を呼び出さない）。
+        self.unlocked(host, agent)?;
         let mut matching: Vec<Item> = host
             .items()
             .ok_or(ErrorCode::Unavailable)?
@@ -523,15 +576,23 @@ impl Gateway {
             return Err(ErrorCode::NoCode);
         }
         if granted.is_none() {
-            if !host.approve(agent, purpose, &origin, &item) {
-                return Err(ErrorCode::Denied);
+            match host.approve(agent, purpose, &origin, &item) {
+                Answer::Allowed => {}
+                Answer::Denied => return Err(ErrorCode::Denied),
+                Answer::NoAnswer => return Err(ErrorCode::NoAnswer),
+                Answer::Busy => return Err(ErrorCode::Busy),
             }
             let grant = Grant { agent: agent.to_owned(), via, origin: origin.clone(), item: item.id.clone(), until: Instant::now() + GRANT, used: Vec::new() };
             *self.grant.lock().unwrap_or_else(|e| e.into_inner()) = Some(grant);
         }
         // 許可をもらったばかりで、送信まで任されているなら、エージェントが見ていない別のタブで最後まで進める。
         if submit && granted.is_none() {
-            match sign_in_apart(host, page.as_mut(), &origin, &item, step)? {
+            let apart = sign_in_apart(host, page.as_mut(), &origin, &item, step);
+            if apart.is_err() {
+                // 途中で止まった許可を、残さない（続きを頼まれたら、もう一度利用者に聞く）。
+                *self.grant.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            match apart? {
                 Apart::Done(filled, end) => {
                     // このログインは終わり。続きを頼まれたら、もう一度利用者に聞く。
                     *self.grant.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -547,7 +608,7 @@ impl Gateway {
         }
         let secret = match step {
             Step::Username => None,
-            Step::Password => Some(host.password(&item).ok_or(ErrorCode::NotFound)?),
+            Step::Password => Some(host.password(&item).ok_or_else(|| gone(host))?),
             Step::Code => Some(host.code(&item).ok_or(ErrorCode::NoCode)?),
         };
         let outcome = page.fill(&origin, step, &item.username, secret.as_deref(), submit)?;
@@ -574,7 +635,7 @@ impl Gateway {
         let watching: Result<(String, u64), ErrorCode> = match direct {
             None if extension => Ok((String::new(), 0)),
             None => Err(ErrorCode::NoBrowser),
-            Some(_) if host.state() != VaultState::Unlocked => {
+            Some(_) if self.unlocked(host.as_ref(), agent).is_err() => {
                 Err(if host.state() == VaultState::Locked { ErrorCode::Locked } else { ErrorCode::NoVault })
             }
             Some((endpoint, target)) => {
@@ -630,20 +691,29 @@ mod tests {
     const EXTENSION: &str = "chrome-extension://abc/";
 
     struct FakeHost {
-        state: VaultState,
+        state: Mutex<VaultState>,
+        /// 解錠を頼まれたら、開けるか。
+        unlocks: bool,
         allow: bool,
         asked: Mutex<Vec<String>>,
         records: Mutex<Vec<Record>>,
     }
 
     fn fake(allow: bool) -> (Arc<FakeHost>, Arc<dyn Host>) {
-        let host = Arc::new(FakeHost { state: VaultState::Unlocked, allow, asked: Mutex::default(), records: Mutex::default() });
+        let host = Arc::new(FakeHost { state: Mutex::new(VaultState::Unlocked), unlocks: false, allow, asked: Mutex::default(), records: Mutex::default() });
         (Arc::clone(&host), host)
     }
 
     impl Host for FakeHost {
         fn state(&self) -> VaultState {
-            self.state
+            *self.state.lock().unwrap()
+        }
+        fn invite_unlock(&self, agent: &str) -> bool {
+            self.asked.lock().unwrap().push(format!("unlock for {agent}"));
+            if self.unlocks {
+                *self.state.lock().unwrap() = VaultState::Unlocked;
+            }
+            self.unlocks
         }
         fn items(&self) -> Option<Vec<Item>> {
             let item = |id: &str, title: &str, url: &str| Item {
@@ -659,9 +729,9 @@ mod tests {
                 item("3", "Bank2", "https://bank.example/other"),
             ])
         }
-        fn approve(&self, agent: &str, _purpose: &str, origin: &str, item: &Item) -> bool {
+        fn approve(&self, agent: &str, _purpose: &str, origin: &str, item: &Item) -> Answer {
             self.asked.lock().unwrap().push(format!("{agent} {origin} {}", item.title));
-            self.allow
+            if self.allow { Answer::Allowed } else { Answer::Denied }
         }
         fn password(&self, item: &Item) -> Option<String> {
             Some(format!("secret-{}", item.id))
@@ -1011,6 +1081,8 @@ mod tests {
         assert_eq!(gateway.handle(&host, &envelope(EXTENSION, Request::AgentPasskey { via: AgentBrowser::Extension, purpose: String::new() })), not_allowed);
         // 関係のない要求には触れない。
         assert_eq!(gateway.handle(&host, &envelope(EXTENSION, Request::Status)), None);
+        // エージェントは、利用者に何も聞かずに、開いているかどうかだけを確かめられる。
+        assert_eq!(gateway.handle(&host, &envelope("agent:test", Request::Status)), Some(Response::Status { exists: true, unlocked: true }));
     }
 
     #[test]
@@ -1020,10 +1092,49 @@ mod tests {
         assert_eq!(gateway.handle(&host, &fill_request(None)), Some(Response::error(ErrorCode::NoBrowser)));
         let passkey = envelope("agent:test", Request::AgentPasskey { via: AgentBrowser::Extension, purpose: String::new() });
         assert_eq!(gateway.handle(&host, &passkey), Some(Response::error(ErrorCode::NoBrowser)));
-        let locked: Arc<dyn Host> = Arc::new(FakeHost { state: VaultState::Locked, allow: true, asked: Mutex::default(), records: Mutex::default() });
-        assert_eq!(gateway.handle(&locked, &fill_request(None)), Some(Response::error(ErrorCode::Locked)));
+        let none: Arc<dyn Host> =
+            Arc::new(FakeHost { state: Mutex::new(VaultState::NoVault), unlocks: false, allow: true, asked: Mutex::default(), records: Mutex::default() });
+        assert_eq!(gateway.handle(&none, &fill_request(None)), Some(Response::error(ErrorCode::NoVault)));
         // この端末の外のデバッグ接続では、パスキーも受け付けない。
         let far = AgentBrowser::Cdp { endpoint: Some("http://192.168.1.5:9222".into()), target: None };
         assert_eq!(gateway.handle(&host, &envelope("agent:test", Request::AgentPasskey { via: far, purpose: String::new() })), Some(Response::error(ErrorCode::BadRequest)));
+    }
+
+    fn locked(unlocks: bool) -> (Arc<FakeHost>, Arc<dyn Host>) {
+        let host =
+            Arc::new(FakeHost { state: Mutex::new(VaultState::Locked), unlocks, allow: true, asked: Mutex::default(), records: Mutex::default() });
+        (Arc::clone(&host), host)
+    }
+
+    #[test]
+    fn a_locked_vault_asks_the_user_to_unlock_and_then_goes_on() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (fake, host) = locked(true);
+        assert_eq!(gateway.handle(&host, &envelope("agent:test", Request::Status)), Some(Response::Status { exists: true, unlocked: false }));
+        let ext = extension(&gateway, "https://shop.example", &["password"]);
+        assert_eq!(gateway.handle(&host, &fill_request(None)).unwrap(), filled("https://shop.example", "Shop", "password"));
+        ext.join().unwrap();
+        // 解錠を頼んでから、いつもどおり許可を求める。解錠は許可の代わりにならない。
+        assert_eq!(*fake.asked.lock().unwrap(), vec!["unlock for test", "test https://shop.example Shop"]);
+    }
+
+    #[test]
+    fn a_vault_that_stays_locked_gives_nothing() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (fake, host) = locked(false);
+        let ext = extension(&gateway, "https://shop.example", &["password"]);
+        assert_eq!(gateway.handle(&host, &fill_request(None)), Some(Response::error(ErrorCode::Locked)));
+        assert!(ext.join().unwrap().is_empty());
+        assert_eq!(*fake.asked.lock().unwrap(), vec!["unlock for test"]);
+    }
+
+    #[test]
+    fn nobody_is_asked_to_unlock_for_a_page_without_a_login_form() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (fake, host) = locked(true);
+        let ext = extension(&gateway, "https://shop.example", &["no_field"]);
+        assert_eq!(gateway.handle(&host, &fill_request(None)), Some(Response::error(ErrorCode::NoField)));
+        ext.join().unwrap();
+        assert!(fake.asked.lock().unwrap().is_empty());
     }
 }

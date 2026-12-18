@@ -85,7 +85,12 @@ pub fn home_page(url: &str) -> Option<String> {
 /// 最後に、決まった場所（/apple-touch-icon.png、/favicon.ico）を足す。
 pub fn candidates(page_url: &str, html: &str) -> Vec<String> {
     let Some(origin) = origin_of(page_url) else { return Vec::new() };
-    let head = &html[..html.len().min(MAX_BYTES)];
+    // 文字の途中では切らない（多バイト文字のページで落ちないように）。
+    let mut end = html.len().min(MAX_BYTES);
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &html[..end];
     let mut found: Vec<(i32, String)> = Vec::new();
     let lower = head.to_ascii_lowercase();
     let mut at = 0;

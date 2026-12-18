@@ -53,7 +53,8 @@ class NoHackCredentialService : CredentialProviderService() {
         callback: OutcomeReceiver<BeginGetCredentialResponse, GetCredentialException>,
     ) {
         val response = BeginGetCredentialResponse.Builder()
-        if (request.beginGetCredentialOptions.any { it is BeginGetPublicKeyCredentialOption }) {
+        // Vault がまだ無ければ、パスキーもない。「ロックを解除」を出さない。
+        if (request.beginGetCredentialOptions.any { it is BeginGetPublicKeyCredentialOption } && NoHackAutofillService.vaultExists(this)) {
             response.addAuthenticationAction(AuthenticationAction.Builder("NoHack", passkeyIntent(this, PasskeyActivity.UNLOCK, 2)).build())
         }
         callback.onResult(response.build())

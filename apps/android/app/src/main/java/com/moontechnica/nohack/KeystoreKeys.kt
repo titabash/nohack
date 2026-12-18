@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.UserNotAuthenticatedException
 import androidx.biometric.BiometricManager.Authenticators
@@ -122,8 +123,16 @@ class KeystoreKeys(private val app: Context) : PlatformKeys {
         try {
             store.getKey(String(handle), null) as? PrivateKey
         } catch (e: Exception) {
-            null
+            throw failure(e)
         } ?: throw KeyStoreException.Failed()
+
+    /**
+     * 失敗の種類。画面ロックを外した・設定し直したなどで鍵が無効になったときは、やり直しても使えない。
+     * 「復旧断片で復旧する」と案内できるように、ふつうの失敗と分けて伝える。
+     */
+    private fun failure(e: Throwable): KeyStoreException =
+        if (generateSequence(e) { it.cause }.take(8).any { it is KeyPermanentlyInvalidatedException }) KeyStoreException.Invalidated()
+        else KeyStoreException.Failed()
 
     private fun fixed32(n: BigInteger): ByteArray {
         val raw = n.toByteArray()
@@ -138,7 +147,7 @@ class KeystoreKeys(private val app: Context) : PlatformKeys {
         val needsUser = try {
             KeyFactory.getInstance(key.algorithm, STORE).getKeySpec(key, KeyInfo::class.java).isUserAuthenticationRequired
         } catch (e: Exception) {
-            throw KeyStoreException.Failed()
+            throw failure(e)
         }
         if (needsUser) verifyUser(reason)
         return try {
@@ -146,7 +155,7 @@ class KeystoreKeys(private val app: Context) : PlatformKeys {
         } catch (e: UserNotAuthenticatedException) {
             throw KeyStoreException.Cancelled()
         } catch (e: Exception) {
-            throw KeyStoreException.Failed()
+            throw failure(e)
         }
     }
 

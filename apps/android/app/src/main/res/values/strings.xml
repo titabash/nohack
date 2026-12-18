@@ -236,6 +236,10 @@
     <string name="app_caution">NoHack can\'t verify this app. Check the item carefully before you choose.</string>
     <string name="not_for_site_title">This item isn\'t for this site</string>
     <string name="not_for_site_text">“%1$s” isn\'t saved for %2$s. Make sure this isn\'t a fake page.</string>
+    <string name="secret_load_failed">Couldn\'t load this item\'s password. You can save once it has loaded.</string>
+    <string name="load_again">Load again</string>
+    <string name="insecure_page_title">This page isn\'t encrypted</string>
+    <string name="insecure_page_text">%2$s is an http page. If you fill in “%1$s” here, it could be read on the way.</string>
     <string name="fill_anyway">Fill</string>
 
     <!-- パスキー -->

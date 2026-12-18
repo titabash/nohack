@@ -88,7 +88,7 @@ fn forward(socket: &Path, caller: &str, request: Request) -> Response {
     let attempt = || -> Result<Response, FrameError> {
         let stream = Stream::connect(socket)?;
         // 認証情報の要求は、利用者がデスクトップアプリで確認するまで応答が返らない。
-        stream.set_read_timeout(Some(Duration::from_secs(45)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(130)))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         let mut writer = stream.try_clone()?;
         write_line_message(&mut writer, &Envelope { caller: caller.to_owned(), request })?;

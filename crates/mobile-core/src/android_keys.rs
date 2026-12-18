@@ -7,6 +7,7 @@
 //!
 //! 未監査。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use hardware_security::{HardwareError, HardwareKeyProvider, KeyHandle, KeyProtection, KeyPurpose};
@@ -22,6 +23,10 @@ pub enum KeyStoreError {
     Cancelled,
     #[error("key store operation failed")]
     Failed,
+    /// 鍵が、もう使えない（画面ロックを外した・設定し直したなどで、鍵ストアが鍵を無効にした）。
+    /// 待っても直らないので、復旧へ案内する。
+    #[error("key was permanently invalidated")]
+    Invalidated,
 }
 
 impl From<uniffi::UnexpectedUniFFICallbackError> for KeyStoreError {
@@ -59,8 +64,19 @@ impl AndroidKeys {
     }
 }
 
+/// 直前の失敗が「鍵が無効になった」だったか。`HardwareError` には区別がないので、ここで覚えておき、
+/// 画面に出す文言を選ぶときに使う。
+static INVALIDATED: AtomicBool = AtomicBool::new(false);
+
+/// 直前の失敗が「鍵が無効になった」だったかを返し、印を消す。
+pub(crate) fn take_invalidated() -> bool {
+    INVALIDATED.swap(false, Ordering::SeqCst)
+}
+
 fn hw(e: KeyStoreError) -> HardwareError {
+    INVALIDATED.store(matches!(e, KeyStoreError::Invalidated), Ordering::SeqCst);
     match e {
+        KeyStoreError::Invalidated => HardwareError::Operation,
         KeyStoreError::Unavailable => HardwareError::Unavailable,
         KeyStoreError::Cancelled => HardwareError::UserVerification,
         KeyStoreError::Failed => HardwareError::Operation,

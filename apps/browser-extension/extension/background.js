@@ -92,7 +92,9 @@ async function passkey(message, sender) {
   const unavailable = { type: "error", code: "unavailable" };
   const request = message.request;
   const fields = PASSKEY_FIELDS[request?.type];
-  const origin = originOf({ url: sender.url });
+  // 送信元のオリジン（sender.origin）を使う。sandbox されたページは、URL がそのサイトでもオリジンは "null" で、
+  // そのサイトとしては扱わない。
+  const origin = typeof sender.origin === "string" && sender.origin !== "null" ? originOf({ url: sender.origin }) : null;
   if (!fields || !origin || sender.frameId !== 0) return unavailable;
   const body = { type: request.type, origin };
   for (const key of fields) body[key] = request[key];

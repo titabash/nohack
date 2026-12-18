@@ -188,28 +188,25 @@ private fun UpdateCard() {
                 stringResource(
                     when {
                         busy -> R.string.update_downloading
-                        failed -> R.string.update_failed
+                        failed || AppUpdates.installFailed -> R.string.update_failed
                         else -> R.string.update_text
                     },
                 ),
-                color = if (failed) p.danger else p.muted, style = Type.foot,
+                color = if (!busy && (failed || AppUpdates.installFailed)) p.danger else p.muted, style = Type.foot,
             )
         }
         Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = p.muted, modifier = Modifier.size(22.dp))
     }
 }
 
-/** 編集する相手。`item` が null なら、新しい項目。 */
-private data class EditTarget(val item: Item?)
-
 @Composable
 fun ListScreen(model: AppModel, approval: ApprovalModel) {
     val p = LocalPalette.current
     var query by remember { mutableStateOf("") }
-    var editing by remember { mutableStateOf<EditTarget?>(null) }
 
-    editing?.let { target ->
-        EditScreen(model, target.item) { editing = null }
+    // 書きかけは AppModel が持つ（裏に回って施錠されても残り、解錠するとここへ戻る）。
+    model.draft?.let { draft ->
+        EditScreen(model, draft) { model.endDraft() }
         return
     }
 
@@ -229,7 +226,7 @@ fun ListScreen(model: AppModel, approval: ApprovalModel) {
             )
             ApprovalButton(approval)
             BoxIconButton(Icons.Outlined.Lock, stringResource(R.string.lock_now)) { model.lockNow(manual = true) }
-            BoxIconButton(Icons.Outlined.Add, stringResource(R.string.add_item), filled = true) { editing = EditTarget(null) }
+            BoxIconButton(Icons.Outlined.Add, stringResource(R.string.add_item), filled = true) { model.startDraft(null) }
         }
         AutofillSetupCard()
         UpdateCard()
@@ -240,7 +237,7 @@ fun ListScreen(model: AppModel, approval: ApprovalModel) {
                 GlowRing(96.dp) { Icon(Icons.Filled.Key, null, tint = p.accent, modifier = Modifier.size(40.dp)) }
                 Text(stringResource(R.string.list_empty_title), Modifier.padding(top = 40.dp), color = p.text, fontSize = 20.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold)
                 Text(stringResource(R.string.list_empty_text), Modifier.padding(top = 6.dp, start = 32.dp, end = 32.dp), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
-                PrimaryButton(stringResource(R.string.add_first_item), Modifier.padding(top = 28.dp).widthIn(max = 260.dp), icon = Icons.Outlined.Add) { editing = EditTarget(null) }
+                PrimaryButton(stringResource(R.string.add_first_item), Modifier.padding(top = 28.dp).widthIn(max = 260.dp), icon = Icons.Outlined.Add) { model.startDraft(null) }
             }
         } else {
             SearchField(query, { query = it }, Modifier.padding(horizontal = 20.dp).padding(top = 6.dp))
@@ -253,7 +250,7 @@ fun ListScreen(model: AppModel, approval: ApprovalModel) {
                     )
                 }
                 itemsIndexed(filtered, key = { _, it -> it.id }) { _, item ->
-                    ItemRow(model, item) { editing = EditTarget(item) }
+                    ItemRow(model, item) { model.startDraft(item) }
                 }
                 if (filtered.isEmpty()) {
                     item {
@@ -322,15 +319,10 @@ private fun ItemRow(model: AppModel, item: Item, open: () -> Unit) {
 // 編集
 
 @Composable
-private fun EditScreen(model: AppModel, item: Item?, close: () -> Unit) {
+private fun EditScreen(model: AppModel, draft: Draft, close: () -> Unit) {
     val p = LocalPalette.current
     val scope = rememberCoroutineScope()
-    var title by remember { mutableStateOf(item?.title ?: "") }
-    var username by remember { mutableStateOf(item?.username ?: "") }
-    var url by remember { mutableStateOf(item?.url ?: "") }
-    var password by remember { mutableStateOf("") }
-    var notes by remember { mutableStateOf("") }
-    var totp by remember { mutableStateOf("") }
+    val item = draft.item
     var showPassword by remember { mutableStateOf(false) }
     var typingSecret by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
@@ -340,22 +332,14 @@ private fun EditScreen(model: AppModel, item: Item?, close: () -> Unit) {
 
     // 読み取った（貼り付けた）秘密鍵を取り込み、空欄なら題名とユーザー名も補う。
     fun adopt(text: String) {
-        totp = text
+        draft.totp = text
         val (issuer, account) = otpAuthLabel(text)
-        if (title.isEmpty()) title = issuer
-        if (username.isEmpty()) username = account
+        if (draft.title.isEmpty()) draft.title = issuer
+        if (draft.username.isEmpty()) draft.username = account
     }
 
     // 既存の項目は、編集画面を開いたときにだけ秘密を読み込む。
-    LaunchedEffect(item?.id) {
-        if (item == null) return@LaunchedEffect
-        if (item.hasPasskey) passkeys = model.passkeys(item.id)
-        model.secret(item.id)?.let {
-            password = it.password
-            notes = it.notes
-            totp = it.totp
-        }
-    }
+    LaunchedEffect(draft) { passkeys = model.loadDraft() }
 
     if (scanning) {
         QrScannerScreen(onScan = { adopt(it); scanning = false }, cancel = { scanning = false })
@@ -368,8 +352,9 @@ private fun EditScreen(model: AppModel, item: Item?, close: () -> Unit) {
             if (item == null) stringResource(R.string.add_item) else stringResource(R.string.edit_item),
             leading = { LinkButton(stringResource(R.string.cancel), onClick = close) },
             trailing = {
-                LinkButton(stringResource(R.string.save), color = p.accent, enabled = !model.busy && title.isNotBlank()) {
-                    scope.launch { if (model.save(item?.id, ItemForm(title, username, url, password, notes, totp))) close() }
+                // 既存の項目は、秘密を読み込めるまで保存させない（空のパスワード・メモ・2FA で上書きしないため）。
+                LinkButton(stringResource(R.string.save), color = p.accent, enabled = !model.busy && draft.title.isNotBlank() && draft.loaded) {
+                    scope.launch { if (model.save(item?.id, ItemForm(draft.title, draft.username, draft.url, draft.password, draft.notes, draft.totp))) close() }
                 }
             },
         )
@@ -377,21 +362,27 @@ private fun EditScreen(model: AppModel, item: Item?, close: () -> Unit) {
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(22.dp),
         ) {
+            if (draft.loadFailed) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Notice(stringResource(R.string.secret_load_failed))
+                    LinkButton(stringResource(R.string.load_again), color = p.accent, enabled = !model.busy) { scope.launch { passkeys = model.loadDraft() } }
+                }
+            }
             Group {
-                Field(stringResource(R.string.field_title_hint), title, { title = it }, label = stringResource(R.string.field_title))
+                Field(stringResource(R.string.field_title_hint), draft.title, { draft.title = it }, label = stringResource(R.string.field_title))
                 Line()
-                Field(stringResource(R.string.field_username_hint), username, { username = it }, plain = true, label = stringResource(R.string.label_username))
+                Field(stringResource(R.string.field_username_hint), draft.username, { draft.username = it }, plain = true, label = stringResource(R.string.label_username))
                 Line()
-                Field(stringResource(R.string.field_url_hint), url, { url = it }, plain = true, keyboard = KeyboardType.Uri, label = stringResource(R.string.field_url))
+                Field(stringResource(R.string.field_url_hint), draft.url, { draft.url = it }, plain = true, keyboard = KeyboardType.Uri, label = stringResource(R.string.field_url))
             }
             Group(stringResource(R.string.label_password)) {
-                Field(stringResource(R.string.label_password), password, { password = it }, plain = true, keyboard = KeyboardType.Password, hidden = !showPassword, mono = true) {
+                Field(stringResource(R.string.label_password), draft.password, { draft.password = it }, plain = true, keyboard = KeyboardType.Password, hidden = !showPassword, mono = true) {
                     BarButton(if (showPassword) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, if (showPassword) stringResource(R.string.hide) else stringResource(R.string.show), p.muted) { showPassword = !showPassword }
                 }
                 Line()
-                Action(stringResource(R.string.generate_password), Icons.Outlined.Key) { password = model.generate(); showPassword = true }
+                Action(stringResource(R.string.generate_password), Icons.Outlined.Key) { draft.password = model.generate(); showPassword = true }
             }
-            TotpGroup(model, totp, { totp = it }, typingSecret, { typingSecret = it }, { scanning = true }, ::adopt)
+            TotpGroup(model, draft.totp, { draft.totp = it }, typingSecret, { typingSecret = it }, { scanning = true }, ::adopt)
             if (item != null && passkeys.isNotEmpty()) {
                 Group(stringResource(R.string.group_passkeys), stringResource(R.string.passkeys_footer)) {
                     passkeys.forEachIndexed { i, info ->
@@ -407,7 +398,7 @@ private fun EditScreen(model: AppModel, item: Item?, close: () -> Unit) {
                     }
                 }
             }
-            Group(stringResource(R.string.group_notes)) { Field(stringResource(R.string.group_notes), notes, { notes = it }, lines = 4) }
+            Group(stringResource(R.string.group_notes)) { Field(stringResource(R.string.group_notes), draft.notes, { draft.notes = it }, lines = 4) }
             if (item != null) SecondaryButton(stringResource(R.string.delete_item), danger = true, icon = Icons.Outlined.Delete) { confirmDelete = true }
         }
     }

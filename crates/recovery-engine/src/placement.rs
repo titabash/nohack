@@ -83,6 +83,16 @@ pub fn place(
     device: &dyn ShareStore,
     clouds: &[&dyn ShareStore],
 ) -> Placement {
+    place_and_record(vault_id, shares, device, clouds).0
+}
+
+/// [`place`] の中身。預けた結果に加えて、書き込めた断片と、書き込みに失敗した場所を返す。
+fn place_and_record<'a>(
+    vault_id: &str,
+    shares: Vec<Zeroizing<String>>,
+    device: &'a dyn ShareStore,
+    clouds: &[&'a dyn ShareStore],
+) -> (Placement, Vec<Zeroizing<String>>, Vec<(&'a dyn ShareStore, u8)>) {
     // 使える置き場所のうち、提供元が重ならないものだけを順に選ぶ。
     let mut available: Vec<&dyn ShareStore> = Vec::new();
     for cloud in clouds.iter().copied().filter(|c| c.is_available() && c.provider() != Provider::Device) {
@@ -98,6 +108,8 @@ pub fn place(
     };
     let mut stored_in = Vec::new();
     let mut manual = Vec::new();
+    let mut written = Vec::new();
+    let mut failed = Vec::new();
     let mut cloud_ok = 0;
     for (share, target) in shares.into_iter().zip(targets) {
         match target {
@@ -106,8 +118,12 @@ pub fn place(
                 if !std::ptr::addr_eq(store, device) {
                     cloud_ok += 1;
                 }
+                written.push(share);
             }
-            _ => manual.push(share),
+            other => {
+                failed.extend(other);
+                manual.push(share);
+            }
         }
     }
     // 実際に預けられた結果から段階を決める（予定ではなく）。
@@ -116,7 +132,45 @@ pub fn place(
         (1, 2) => Tier::SingleCloud,
         _ => Tier::Manual,
     };
-    Placement { tier, stored_in, manual }
+    (Placement { tier, stored_in, manual }, written, failed)
+}
+
+/// 預けてある断片を、新しい断片に置き換える。[`clear`] してから [`place`] する代わりに使う。
+///
+/// 先に新しい断片を預け（同じ番号の古い断片は上書きされる）、その後で `everywhere` に残った
+/// 古い断片を片付ける。先に消さないので、途中でアプリが終了したり書き込みに失敗したりしても、
+/// 断片を持っていた置き場所が空になることはない。
+///
+/// `everywhere` は片付ける対象の全ての置き場所（端末と、接続している全てのクラウド。今回は
+/// 預け先に選ばれなかったものも含める）。片付けでは次のものを消さない:
+///
+/// - 今回預けた断片（中身を読んで確かめる。読めなかった場所は消さない）。
+/// - 今回の書き込みに失敗した場所の古い断片。その分の新しい断片は `manual` に入り、その
+///   置き場所は `stored_in` に出ず、段階も実際に預けられた分だけで決まる。
+///
+/// 残った古い断片は、新しい断片と混ざっていても復元の邪魔にならない（[`crate::reconstruct`]）。
+pub fn replace(
+    vault_id: &str,
+    shares: Vec<Zeroizing<String>>,
+    device: &dyn ShareStore,
+    clouds: &[&dyn ShareStore],
+    everywhere: &[&dyn ShareStore],
+) -> Placement {
+    let (placement, written, failed) = place_and_record(vault_id, shares, device, clouds);
+    for store in everywhere.iter().copied().filter(|s| s.is_available()) {
+        for slot in 0..SLOTS {
+            if failed.iter().any(|(f, s)| std::ptr::addr_eq(*f, store) && *s == slot) {
+                continue;
+            }
+            // 中身で判断する。同じ置き場所を指す別の値を渡されても、今回預けた断片は消さない。
+            if let Ok(Some(found)) = store.get(vault_id, slot) {
+                if !written.iter().any(|w| w.as_str() == found.as_str()) {
+                    let _ = store.remove(vault_id, slot);
+                }
+            }
+        }
+    }
+    placement
 }
 
 /// 置き場所から、預けてある断片を集める。使えない置き場所は飛ばす。
@@ -286,5 +340,108 @@ mod tests {
 
         clear("v", &[&device, &apple]);
         assert!(collect("v", &[&device, &apple, &google]).is_empty());
+    }
+
+    fn texts(found: &[Zeroizing<String>]) -> Vec<&str> {
+        found.iter().map(|s| s.as_str()).collect()
+    }
+
+    #[test]
+    fn replacing_overwrites_and_then_tidies_what_is_left_over() {
+        // 前回: クラウド 1 つ（Apple に 2 個）。今回: Google が増えて、クラウド 2 つになる。
+        let (device, apple, google) = (Memory::new("device"), Memory::new("apple"), Memory::new("google"));
+        let (old, _) = shares();
+        assert_eq!(place("v", old, &device, &[&apple]).stored_in, ["device", "apple", "apple"]);
+        // 以前使っていて今は預け先に選ばれない置き場所にも、古い断片が残っている。
+        let apple_2 = Memory::new("apple-2");
+        apple_2.put("v", 0, "stale").unwrap();
+        apple_2.put("other", 0, "another vault").unwrap();
+
+        let (new, public) = shares();
+        let expected: Vec<String> = new.iter().map(|s| s.to_string()).collect();
+        let placed = replace("v", new, &device, &[&apple, &apple_2, &google], &[&device, &apple, &apple_2, &google]);
+        assert_eq!(placed.tier, Tier::TwoClouds);
+        assert!(placed.manual.is_empty());
+        assert_eq!(placed.stored_in, ["device", "apple", "google"]);
+        // 残っているのは新しい 3 個だけ。Apple の 2 個目と、使わなくなった置き場所の分は片付いている。
+        assert_eq!(texts(&collect("v", &[&device, &apple, &apple_2, &google])), expected);
+        assert!(!recovers(&collect("v", &[&apple]), &public), "one cloud alone is no longer enough");
+        assert!(recovers(&collect("v", &[&apple, &google]), &public));
+        // 別の Vault の断片には触れない
+        assert_eq!(texts(&collect("other", &[&apple_2])), ["another vault"]);
+    }
+
+    #[test]
+    fn replacing_never_empties_a_store_whose_write_failed() {
+        let (device, apple) = (Memory::new("device"), Memory::new("apple"));
+        let mut google = Memory::new("google");
+        let (old, old_public) = shares();
+        let old_in_google = old[2].to_string();
+        assert_eq!(place("v", old, &device, &[&apple, &google]).tier, Tier::TwoClouds);
+
+        // 置き換えの途中で、Google への書き込みだけが失敗する。
+        google.broken = true;
+        let (new, new_public) = shares();
+        let third = new[2].to_string();
+        let everywhere: [&dyn ShareStore; 3] = [&device, &apple, &google];
+        let placed = replace("v", new, &device, &[&apple, &google], &everywhere);
+        // 結果は正直に伝える: 預けられたのは 2 か所、1 個は利用者が控える、段階は「2 つのクラウド」ではない。
+        assert_eq!(placed.tier, Tier::Manual);
+        assert_eq!(placed.stored_in, ["device", "apple"]);
+        assert_eq!(texts(&placed.manual), [third.as_str()]);
+        // Google にあった古い断片は消えていない（clear してから place すると、ここが空になる）。
+        assert_eq!(texts(&collect("v", &[&google])), [old_in_google.as_str()]);
+        // 古い断片が混じっていても、新しい 2 個で復旧できる。古い鍵は、残った 1 個では復元できない。
+        let found = collect("v", &everywhere);
+        assert_eq!(found.len(), 3);
+        assert!(recovers(&found, &new_public));
+        assert!(!recovers(&found, &old_public));
+
+        // 書き込みが直ってからやり直すと、古い断片は新しいもので置き換わる。
+        google.broken = false;
+        let (newer, newer_public) = shares();
+        let everywhere: [&dyn ShareStore; 3] = [&device, &apple, &google];
+        let placed = replace("v", newer, &device, &[&apple, &google], &everywhere);
+        assert_eq!((placed.tier, placed.manual.len()), (Tier::TwoClouds, 0));
+        assert!(recovers(&collect("v", &[&apple, &google]), &newer_public));
+        assert!(!collect("v", &everywhere).iter().any(|s| s.as_str() == old_in_google));
+    }
+
+    #[test]
+    fn replacing_leaves_a_store_alone_when_it_cannot_be_read_or_reached() {
+        /// 読み出しに失敗する置き場所。消したかどうかを記録する。
+        struct Unreadable(Memory, RefCell<u32>);
+        impl ShareStore for Unreadable {
+            fn label(&self) -> &str {
+                self.0.label()
+            }
+            fn provider(&self) -> Provider {
+                self.0.provider()
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn put(&self, vault_id: &str, slot: u8, share: &str) -> Result<(), StoreError> {
+                self.0.put(vault_id, slot, share)
+            }
+            fn get(&self, _: &str, _: u8) -> Result<Option<Zeroizing<String>>, StoreError> {
+                Err(StoreError::Failed("read failed".into()))
+            }
+            fn remove(&self, vault_id: &str, slot: u8) -> Result<(), StoreError> {
+                *self.1.borrow_mut() += 1;
+                self.0.remove(vault_id, slot)
+            }
+        }
+        let (device, apple) = (Memory::new("device"), Unreadable(Memory::new("apple"), RefCell::new(0)));
+        let mut google = Memory::new("google");
+        google.put("v", 0, "old").unwrap();
+        google.available = false;
+        let (new, _) = shares();
+        let placed = replace("v", new, &device, &[&apple, &google], &[&device, &apple, &google]);
+        assert_eq!(placed.tier, Tier::SingleCloud);
+        // 中身を確かめられない場所からは何も消さない。使えない場所にも触れない。
+        assert_eq!(*apple.1.borrow(), 0);
+        assert_eq!(apple.0.items.borrow().len(), 2);
+        assert_eq!(google.items.borrow().len(), 1);
     }
 }

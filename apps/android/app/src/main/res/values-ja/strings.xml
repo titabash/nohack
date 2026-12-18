@@ -224,6 +224,10 @@
     <string name="app_caution">入力先のアプリは確かめられません。項目をよく確かめて選んでください。</string>
     <string name="not_for_site_title">このサイトの項目ではありません</string>
     <string name="not_for_site_text">「%1$s」は、%2$s のものとして保存されていません。偽のページでないか確かめてください。</string>
+    <string name="secret_load_failed">この項目のパスワードを読み込めませんでした。読み込めると、保存できます。</string>
+    <string name="load_again">もう一度読み込む</string>
+    <string name="insecure_page_title">暗号化されていないページです</string>
+    <string name="insecure_page_text">%2$s は http のページです。ここに「%1$s」を入力すると、通信の途中で読み取られるおそれがあります。</string>
     <string name="fill_anyway">入力する</string>
 
     <!-- パスキー -->

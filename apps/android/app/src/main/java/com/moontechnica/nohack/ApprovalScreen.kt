@@ -38,6 +38,7 @@ import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -111,6 +112,17 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
     val waiting = requests.size + if (proposal) 1 else 0
     // 1 件だけなら、その依頼を画面の主役にする（光る輪・大きな見出し・下に固定したボタン）。
     val focus = if (waiting == 1 && requests.size == 1) requests[0] else null
+    // 並びが変わった直後（別の依頼に入れ替わった・件数が変わった）は、ボタンを 1 秒だけ止める。
+    // 押そうとした瞬間に、同じ場所のボタンが別の依頼のものに替わっても、押し間違えないようにする。
+    val order = requests.map { it.key }
+    var settledOrder by remember { mutableStateOf(order) }
+    LaunchedEffect(order) {
+        if (settledOrder != order) {
+            delay(1000)
+            settledOrder = order
+        }
+    }
+    val settled = settledOrder == order
 
     Column(Modifier.fillMaxSize().background(p.bg).topGlow(if (focus != null) 560.dp else 360.dp, if (focus != null) 1f else 0.6f).safeDrawingPadding()) {
         TopBar(stringResource(R.string.approvals_title), trailing = { CloseButton { approval.sheet = false } })
@@ -123,7 +135,7 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
             } else if (waiting > 0) {
                 SectionLabel(stringResource(R.string.pending_count, waiting))
                 SharedProposal(shared)
-                requests.forEach { RequestCard(it) }
+                requests.forEach { RequestCard(it, settled) }
             }
             when (val state = approval.state) {
                 PairState.Unpaired -> {
@@ -172,7 +184,7 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
         if (focus != null) {
             Column(Modifier.padding(horizontal = 20.dp).padding(top = 10.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 focus.secondsLeft?.let { Countdown(it) }
-                DecisionButtons(stringResource(R.string.approve), enabled = focus.enabled, onDeny = focus.deny, onApprove = focus.approve)
+                DecisionButtons(stringResource(R.string.approve), enabled = focus.enabled && settled, onDeny = focus.deny, onApprove = focus.approve)
             }
         }
     }
@@ -201,7 +213,7 @@ private fun RequestHero(ui: RequestUi) {
 
 /** 何件も届いているときの、1 件ぶんのカード。 */
 @Composable
-private fun RequestCard(ui: RequestUi) {
+private fun RequestCard(ui: RequestUi, settled: Boolean) {
     CardBox(spacing = 0.dp, padding = 0.dp) {
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             SourceTag(ui.agent)
@@ -212,7 +224,7 @@ private fun RequestCard(ui: RequestUi) {
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             ui.extra?.invoke(this)
             ui.secondsLeft?.let { Countdown(it) }
-            DecisionButtons(stringResource(R.string.approve), enabled = ui.enabled, onDeny = ui.deny, onApprove = ui.approve)
+            DecisionButtons(stringResource(R.string.approve), enabled = ui.enabled && settled, onDeny = ui.deny, onApprove = ui.approve)
         }
     }
 }

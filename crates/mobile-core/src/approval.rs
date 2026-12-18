@@ -46,6 +46,9 @@ pub struct PendingApproval {
     pub purpose: String,
     /// 期限（Unix 時刻、ミリ秒）。
     pub expires_at_ms: u64,
+    /// 要求の中身のハッシュ（H）。承認するときにそのまま返してもらい、画面に出したものと
+    /// 同じ中身にだけ署名する。
+    pub hash: String,
 }
 
 #[derive(uniffi::Enum)]
@@ -229,16 +232,22 @@ impl ApprovalDevice {
                     .map(browser_protocol::tidy_purpose)
                     .unwrap_or_default(),
                 expires_at_ms: v.expires_at,
+                hash: v.hash,
             })
             .collect())
     }
 
     /// 承認する。ここで本人確認（Face ID）を求め、署名して Mac に返す。
-    pub fn approve(&self, request_id: String) -> Result<(), MobileError> {
+    /// `hash` は、画面に出した要求（`pending` が返したもの）の H。同じ番号の要求でも、
+    /// 中身が画面に出したものと違っていれば、署名しない。
+    pub fn approve(&self, request_id: String, hash: String) -> Result<(), MobileError> {
         let link = self.connected()?;
         // 署名するのは、いま Mac に問い合わせて、自分で H を確かめた要求だけ。
         let (views, _) = self.call(link.list())?;
         let view = views.into_iter().find(|v| v.request_id == request_id).ok_or_else(|| failed(i18n::tr!("この要求は、もう有効ではありません。", "This request is no longer valid.")))?;
+        if view.hash != hash {
+            return Err(failed(i18n::tr!("要求の内容が、画面に出したものから変わりました。内容を確かめて、もう一度お試しください。", "The request changed after it was shown. Check it and try again.")));
+        }
         let key = self.load_key().ok_or_else(|| failed(i18n::tr!("署名鍵がありません。ペアリングし直してください。", "No signing key. Pair this device again.")))?;
         let der = platform()?
             .sign(&key, &signed_message(&view.hash), i18n::tr!("パソコンへの操作を承認", "Approve the action on your computer"))
@@ -324,7 +333,9 @@ mod tests {
         };
         assert_eq!((pending.op.as_str(), pending.origin.as_str()), ("fill", "https://github.com"));
         assert!(pending.summary.contains("it1"));
-        phone.approve(pending.request_id).unwrap();
+        // 画面に出したものと違う中身（H）には、署名しない。
+        assert!(phone.approve(pending.request_id.clone(), "0".repeat(pending.hash.len())).is_err());
+        phone.approve(pending.request_id, pending.hash).unwrap();
         assert_eq!(waiter.join().unwrap().as_deref(), Some(rec.id.as_str()));
 
         // 拒否は、待っている側にすぐ伝わる。
@@ -339,7 +350,7 @@ mod tests {
         phone.deny(pending.request_id.clone()).unwrap();
         assert_eq!(waiter.join().unwrap(), None);
         // 使い終わった要求を、もう一度承認することはできない。
-        assert!(phone.approve(pending.request_id).is_err());
+        assert!(phone.approve(pending.request_id, pending.hash).is_err());
 
         // Mac で失効されると、端末は何も見られない。
         assert!(host.revoke(&rec.id));

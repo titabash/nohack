@@ -60,8 +60,8 @@ enum Preview {
     static func pending(agentFirst: Bool = false) -> [PendingApproval] {
         let later = UInt64(Date().timeIntervalSince1970 * 1000) + 600_000
         // 説明（summary）はパソコンが作る文。見本は、いまの言語で出す。
-        let fill = PendingApproval(requestId: "a", kind: "use", op: "fill", summary: String(localized: "https://github.com に GitHub（octo-dev）を入力"), origin: "https://github.com", agent: "", purpose: "", expiresAtMs: later)
-        let agent = PendingApproval(requestId: "b", kind: "use", op: "agent_fill", summary: String(localized: "AI エージェント（claude-code）の依頼: https://github.com に GitHub（octo-dev）でログイン（ユーザー名・パスワード・確認コードを入力）"), origin: "https://github.com", agent: "claude-code", purpose: purpose, expiresAtMs: later)
+        let fill = PendingApproval(requestId: "a", kind: "use", op: "fill", summary: String(localized: "https://github.com に GitHub（octo-dev）を入力"), origin: "https://github.com", agent: "", purpose: "", expiresAtMs: later, hash: "")
+        let agent = PendingApproval(requestId: "b", kind: "use", op: "agent_fill", summary: String(localized: "AI エージェント（claude-code）の依頼: https://github.com に GitHub（octo-dev）でログイン（ユーザー名・パスワード・確認コードを入力）"), origin: "https://github.com", agent: "claude-code", purpose: purpose, expiresAtMs: later, hash: "")
         return agentFirst ? [agent, fill] : [fill, agent]
     }
 
@@ -116,19 +116,19 @@ enum Preview {
     static func standalone() -> some View {
         switch name {
         case "autofill-working": AutofillWorkingView(status: AutofillStatus(), cancel: {})
-        case "autofill-locked": AutofillListView(hosts: ["github.com"], unlock: { false }, list: { [] }, pick: { _ in }, cancel: {})
-        case "autofill-list": AutofillListView(hosts: ["github.com"], unlock: { true }, list: { items }, pick: { _ in }, cancel: {})
-        case "autofill-empty": AutofillListView(hosts: ["github.com"], unlock: { true }, list: { [] }, pick: { _ in }, cancel: {})
-        case "autofill-code": AutofillListView(hosts: ["github.com"], unlock: { true }, list: { items }, pick: { _ in }, title: "確認コードを入れる項目", cancel: {})
+        case "autofill-locked": AutofillListView(hosts: ["github.com"], unlock: { .cancelled }, list: { [] }, pick: { _ in }, cancel: {})
+        case "autofill-list": AutofillListView(hosts: ["github.com"], unlock: { .ok }, list: { items }, pick: { _ in }, cancel: {})
+        case "autofill-empty": AutofillListView(hosts: ["github.com"], unlock: { .ok }, list: { [] }, pick: { _ in }, cancel: {})
+        case "autofill-code": AutofillListView(hosts: ["github.com"], unlock: { .ok }, list: { items }, pick: { _ in }, title: "確認コードを入れる項目", cancel: {})
         case "autofill-message": AutofillMessageView(title: "まだ Vault がありません", message: "NoHack アプリを開いて、Vault を作成してください。", close: {})
-        case "passkey-confirm": PasskeyConfirmView(site: "github.com", user: "octo-dev", create: {}, cancel: {})
+        case "passkey-confirm": PasskeyConfirmView(site: "github.com", user: "octo-dev", create: { nil }, cancel: {})
         case "passkey-list":
-            PasskeyListView(site: "github.com", unlock: { true }, load: {
+            PasskeyListView(site: "github.com", unlock: { .ok }, load: {
                 [PasskeyInfo(itemId: "1", credentialId: Data([1]), rpId: "github.com", userName: "octo-dev", userHandle: Data()),
                  PasskeyInfo(itemId: "1", credentialId: Data([2]), rpId: "github.com", userName: "octo-dev-work", userHandle: Data())]
             }, pick: { _ in }, usePassword: {}, cancel: {})
         case "marks": marks
-        case "passkey-list-empty": PasskeyListView(site: "github.com", unlock: { true }, load: { [] }, pick: { _ in }, usePassword: {}, cancel: {})
+        case "passkey-list-empty": PasskeyListView(site: "github.com", unlock: { .ok }, load: { [] }, pick: { _ in }, usePassword: {}, cancel: {})
         default: EmptyView()
         }
     }

@@ -9,21 +9,45 @@ const nohackPage = (() => {
   const visible = (el) => {
     const rect = el.getBoundingClientRect();
     const style = getComputedStyle(el);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && !el.disabled && !el.readOnly;
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      // 画面の外に追い出した欄や、透明な欄（人には見えない、機械よけの欄）には入力しない。
+      rect.right > 0 &&
+      rect.bottom > 0 &&
+      style.visibility !== "hidden" &&
+      style.opacity !== "0" &&
+      el.getAttribute("aria-hidden") !== "true" &&
+      !el.disabled &&
+      !el.readOnly
+    );
+  };
+  // ページの中の入力欄。開いている Shadow DOM の中も見る（部品で組んだログイン画面のため）。
+  const inputs = (root) => {
+    const found = [...root.querySelectorAll("input")];
+    for (const el of root.querySelectorAll("*")) if (el.shadowRoot) found.push(...inputs(el.shadowRoot));
+    return found;
   };
   const kind = (el) => (el.getAttribute("type") || "text").toLowerCase();
   const hint = (el) =>
-    `${el.autocomplete} ${el.name} ${el.id} ${el.getAttribute("aria-label") ?? ""} ${el.placeholder ?? ""}`;
-  const CODE = /otp|totp|2fa|mfa|one.?time|verif|auth.?code|pass.?code|security.?code|確認コード|認証コード/i;
-  const USER = /user|e.?mail|login|account|identifier|メール|ユーザー/i;
-  const isCode = (el) => el.autocomplete === "one-time-code" || CODE.test(hint(el));
+    `${el.autocomplete} ${el.name} ${el.id} ${el.getAttribute("aria-label") ?? ""} ${el.placeholder ?? ""} ${el.labels?.[0]?.textContent ?? ""}`;
+  const CODE = /otp|totp|2fa|mfa|one.?time|verif|auth.?code|pass.?code|security.?code|sms.?code|確認コード|認証コード|認証番号|ワンタイム/i;
+  const USER = /user|e.?mail|login|account|identifier|メール|ユーザー|ログイン|会員|お客様番号|\bid\b/i;
+  // 数字 6〜8 桁だけを受ける欄。名前に手がかりがなくても、確認コードの欄とみなす。
+  const shortDigits = (el) => el.inputMode === "numeric" && el.maxLength >= 6 && el.maxLength <= 8;
+  const isCode = (el) =>
+    // カードのセキュリティコードなど、支払いの欄は対象外。
+    !el.autocomplete.startsWith("cc-") && (el.autocomplete === "one-time-code" || CODE.test(hint(el)) || shortDigits(el));
   const isName = (el) => ["text", "email", "tel"].includes(kind(el));
 
   const find = () => {
-    const all = [...document.querySelectorAll("input")].filter(visible);
-    const password = all.find((el) => kind(el) === "password" && !isCode(el));
+    const all = inputs(document).filter(visible);
+    const passwords = all.filter((el) => kind(el) === "password" && !isCode(el));
+    // 「新しいパスワード」の欄には入れない。登録や変更の画面（その欄が複数ある）は、ログイン画面として扱わない。
+    const current = passwords.filter((el) => el.autocomplete !== "new-password");
+    const password = current[0] ?? (passwords.length === 1 ? passwords[0] : undefined);
     if (password) {
-      const username = [...(password.form ?? document).querySelectorAll("input")]
+      const username = (password.form ? [...password.form.querySelectorAll("input")] : all)
         .filter((el) => isName(el) && visible(el))
         .filter((el) => el.compareDocumentPosition(password) & Node.DOCUMENT_POSITION_FOLLOWING)
         .pop();

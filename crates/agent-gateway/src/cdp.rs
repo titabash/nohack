@@ -90,13 +90,14 @@ fn process_commands() -> Vec<String> {
     #[cfg(not(windows))]
     let mut command = {
         let mut command = Command::new("/bin/ps");
-        command.args(["-axww", "-o", "command="]);
+        // 自分（この利用者）のプロセスだけを見る。ほかの利用者が「ブラウザ」を名乗るプロセスを置いても、相手にしない。
+        command.args(["-xww", "-o", "command="]);
         command
     };
     #[cfg(windows)]
     let mut command = {
         let mut command = Command::new("powershell.exe");
-        command.args(["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }"]);
+        command.args(["-NoProfile", "-NonInteractive", "-Command", "$s = (Get-Process -Id $PID).SessionId; Get-CimInstance Win32_Process -Filter \"SessionId = $s\" | ForEach-Object { $_.CommandLine }"]);
         command
     };
     let Ok(output) = command.stdin(Stdio::null()).stderr(Stdio::null()).output() else { return Vec::new() };
@@ -144,9 +145,17 @@ fn choose(candidates: Vec<AgentPage>) -> OpenError {
     endpoints.sort();
     endpoints.dedup();
     if endpoints.len() <= 1 {
-        return OpenError::Choose(candidates);
+        // 選ぶのに要るのは、ID と、どのページかが分かる場所まで。問い合わせ文字列や # 以降には、
+        // リセット用のトークンや認可コードが載っていることがあるので、エージェントには返さない。
+        let listed = candidates.into_iter().map(|page| AgentPage { url: without_query(&page.url), ..page }).collect();
+        return OpenError::Choose(listed);
     }
     OpenError::Choose(endpoints.into_iter().map(|endpoint| AgentPage { id: String::new(), url: String::new(), endpoint }).collect())
+}
+
+/// URL から、問い合わせ文字列と # 以降を除く。
+fn without_query(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or_default().to_owned()
 }
 
 /// 開いているページの一覧（`/json/list`）。
@@ -516,7 +525,7 @@ pub fn watch(
             return Ok(origin);
         }
         if watching.len() >= limit {
-            return Err(ErrorCode::NoBrowser.into());
+            return Err(ErrorCode::Busy.into());
         }
         watching.insert(page.key.clone());
     }
@@ -555,6 +564,8 @@ impl CdpPage {
         let mut apart = self.apart.take()?;
         let url = apart.frame().ok().map(|(_, _, url)| url).filter(|url| web_origin(url).is_some());
         let id = apart.id.clone();
+        // まず、別のタブ自身の接続で閉じる（エージェントのページの接続が切れていても、開いたままにしない）。
+        let _ = apart.call("Page.close", json!({}));
         drop(apart);
         let _ = self.call("Target.closeTarget", json!({ "targetId": id }));
         url
@@ -568,7 +579,20 @@ impl super::Page for CdpPage {
             return Err(ErrorCode::Navigated);
         }
         // 前面には出さない。エージェントのページの見た目は変えない。
-        let created = self.call("Target.createTarget", json!({ "url": url, "background": true }))?;
+        // エージェントのページと同じ入れ物（Cookie の置き場）に開く。Playwright の context やシークレットウィンドウは、
+        // 既定の入れ物とは別なので、そろえないと、ログインしてもエージェントのページには効かない。
+        let mut wanted = json!({ "url": url, "background": true });
+        if let Ok(info) = self.call("Target.getTargetInfo", json!({ "targetId": self.id })) {
+            if let Some(context) = info["targetInfo"]["browserContextId"].as_str().filter(|c| !c.is_empty()) {
+                wanted["browserContextId"] = context.into();
+            }
+        }
+        let created = match self.call("Target.createTarget", wanted.clone()) {
+            Ok(created) => created,
+            // 入れ物を指定できないブラウザでは、指定なしで開く。
+            Err(_) if wanted.get("browserContextId").is_some() => self.call("Target.createTarget", json!({ "url": url, "background": true }))?,
+            Err(code) => return Err(code),
+        };
         let id = created["targetId"].as_str().ok_or(ErrorCode::NoBrowser)?.to_owned();
         let mut apart = match Self::attach(&self.host, self.port, &id) {
             Ok(apart) => apart,

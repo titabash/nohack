@@ -23,28 +23,28 @@ def main() -> None:
         code = int(args[args.index("--android-code") + 1])
 
     cargo = ROOT / "Cargo.toml"
-    text = cargo.read_text()
+    text = cargo.read_text(encoding="utf-8")
     text, n = re.subn(r'(\[workspace\.package\]\s*\nversion = )"[^"]*"', rf'\1"{version}"', text, count=1)
     assert n == 1, "Cargo.toml の [workspace.package] version が見つかりません"
-    cargo.write_text(text)
+    cargo.write_text(text, encoding="utf-8")
 
     conf = ROOT / "apps/desktop/src-tauri/tauri.conf.json"
-    data = json.loads(conf.read_text())
+    data = json.loads(conf.read_text(encoding="utf-8"))
     data["version"] = version
-    conf.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    conf.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     manifest = ROOT / "apps/browser-extension/extension/manifest.json"
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8"))
     data["version"] = core
     if core != version:
         data["version_name"] = version
     else:
         data.pop("version_name", None)
-    manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     props = ROOT / "apps/android/version.properties"
-    old = dict(l.split("=", 1) for l in props.read_text().splitlines() if "=" in l) if props.exists() else {}
-    props.write_text(f"versionName={version}\nversionCode={code if code is not None else old.get('versionCode', '1')}\n")
+    old = dict(l.split("=", 1) for l in props.read_text(encoding="utf-8").splitlines() if "=" in l) if props.exists() else {}
+    props.write_text(f"versionName={version}\nversionCode={code if code is not None else old.get('versionCode', '1')}\n", encoding="utf-8")
     print(f"version {version}" + (f" (android {code})" if code is not None else ""))
 
 if __name__ == "__main__":
