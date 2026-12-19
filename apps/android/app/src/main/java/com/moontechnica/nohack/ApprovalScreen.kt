@@ -2,6 +2,7 @@ package com.moontechnica.nohack
 
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.ui.text.style.LineBreak
+import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -50,6 +51,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -62,6 +64,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import uniffi.mobile_core.ScanKind
+import uniffi.mobile_core.scanKind
 import uniffi.mobile_core.PendingApproval
 import uniffi.mobile_core.siteName
 
@@ -93,10 +97,11 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
     if (scanning) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             QrScannerScreen(
-                onScan = { approval.pair(it); scanning = false },
+                // 登録の QR と、「スマートフォンから復旧」の QR のどちらも読める。種類はコアが見分ける。
+                onScan = { approval.scanned(it); scanning = false },
                 cancel = { scanning = false },
                 // 版の違う QR（nhq1- など）もここでは通す。共通コアが「両方のアプリを更新する」案内を返す。
-                accepts = { it.trim().startsWith("nhq", ignoreCase = true) },
+                accepts = { scanKind(it) != ScanKind.UNKNOWN },
                 title = stringResource(R.string.scan_pc_qr),
                 hint = stringResource(R.string.scan_pc_qr_hint),
                 wrongHint = stringResource(R.string.wrong_pair_qr),
@@ -138,7 +143,10 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
                 SharedProposal(shared)
                 requests.forEach { RequestCard(it, settled) }
             }
-            when (val state = approval.state) {
+            val restoring = approval.restore != RestoreStage.None
+            // 新しいパソコンへの復旧の途中は、それだけを出す。
+            if (restoring) RestoreCard(approval)
+            else when (val state = approval.state) {
                 PairState.Unpaired -> {
                     if (waiting == 0) {
                         Hero(Icons.Outlined.Devices, stringResource(R.string.unpaired_title), stringResource(R.string.unpaired_text))
@@ -174,12 +182,16 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
 
             val paired = approval.state == PairState.Paired
             if (paired || shared.stage == SharedStage.Ready) SectionLabel(stringResource(R.string.device_roles), Modifier.padding(top = 8.dp))
-            if (paired) {
+            if (paired && !restoring) {
                 StatusRow(Icons.Outlined.Laptop, stringResource(R.string.role_approve_title), stringResource(R.string.role_approve_text)) {
                     LinkButton(stringResource(R.string.unpair), color = p.danger) { confirmUnpair = true }
                 }
             }
             SharedStatus(shared)
+            // パソコンの復旧の備え（預かっているもの）と、新しいパソコンへの復旧の入り口。
+            if (!restoring && (paired || approval.guardStatus?.holding == true)) {
+                GuardCard(approval) { scanning = true }
+            }
         }
         // 主役の依頼は、残り時間とボタンを下に固定する。
         if (focus != null) {
@@ -280,6 +292,104 @@ fun PurposeNote(purpose: String, modifier: Modifier = Modifier) {
 }
 
 /** 残り時間。最後の 10 秒は赤にする。 */
+/**
+ * このスマートフォンが預かっている、パソコンの復旧の備え。新しいパソコンへの復旧の入り口も、ここに置く。
+ * 利用者が保存するもの・書き写すものはない。
+ */
+@Composable
+private fun GuardCard(approval: ApprovalModel, scan: () -> Unit) {
+    val p = LocalPalette.current
+    val status = approval.guardStatus
+    // いまのパソコンの分を預かっているか（登録していないときは、預かっているものがあれば真）。
+    val holding = status != null && status.holding && (status.currentComputer || approval.state != PairState.Paired)
+    val detail = if (status == null || !holding) {
+        stringResource(R.string.guard_waiting_text)
+    } else {
+        val lines = mutableListOf(stringResource(if (status.place == "cloud") R.string.guard_place_cloud else R.string.guard_place_device))
+        if (status.updatedAtMs > 0uL) {
+            val at = DateUtils.formatDateTime(
+                LocalContext.current, status.updatedAtMs.toLong(),
+                DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH,
+            )
+            lines += stringResource(R.string.guard_updated, at)
+        }
+        if (!status.backup) lines += stringResource(R.string.guard_no_backup)
+        lines.joinToString("\n")
+    }
+    SectionLabel(stringResource(R.string.guard_section), Modifier.padding(top = 8.dp))
+    CardBox(spacing = 12.dp) {
+        Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) { }, verticalAlignment = Alignment.Top) {
+            Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(if (holding) p.brandSoft else p.fill), contentAlignment = Alignment.Center) {
+                Icon(if (holding) Icons.Filled.VerifiedUser else Icons.Outlined.Schedule, null, tint = if (holding) p.accent else p.muted, modifier = Modifier.size(20.dp))
+            }
+            Column(Modifier.weight(1f).padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(stringResource(if (holding) R.string.guard_holding else R.string.guard_waiting), color = p.text, style = Type.sub, fontWeight = FontWeight.SemiBold)
+                Text(detail, color = p.muted, style = Type.foot)
+            }
+        }
+        SecondaryButton(stringResource(R.string.restore_entry), icon = Icons.Outlined.QrCodeScanner, enabled = !approval.busy && approval.available, onClick = scan)
+        Text(stringResource(R.string.restore_entry_text), color = p.faint, style = Type.foot)
+    }
+}
+
+/** 新しいパソコンへの復旧。番号を見比べ、本人確認をして、預かっている復旧の備えを送る。 */
+@Composable
+private fun RestoreCard(approval: ApprovalModel) {
+    val p = LocalPalette.current
+    SectionLabel(stringResource(R.string.restore_title))
+    when (val stage = approval.restore) {
+        RestoreStage.None -> {}
+        RestoreStage.Joining -> CardBox { WaitingRow(stringResource(R.string.restore_joining)) }
+        is RestoreStage.Confirm, is RestoreStage.Sending -> {
+            val sas = if (stage is RestoreStage.Confirm) stage.sas else (stage as RestoreStage.Sending).sas
+            CardBox(align = Alignment.CenterHorizontally) {
+                Text(stringResource(R.string.restore_same_number), color = p.text, style = Type.heading, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                CodeBox(sas, 40.dp, Modifier.semantics { contentDescription = sas.toList().joinToString(" ") }, spacing = 4.dp)
+                Text(stringResource(R.string.restore_same_number_text), color = p.muted, style = Type.sub, textAlign = TextAlign.Center)
+                if (stage is RestoreStage.Sending) {
+                    WaitingRow(stringResource(R.string.restore_sending))
+                } else {
+                    PrimaryButton(stringResource(R.string.restore_confirm), icon = Icons.Outlined.Fingerprint, enabled = !approval.busy) { approval.confirmRestore() }
+                }
+            }
+            if (stage is RestoreStage.Confirm) {
+                LinkButton(stringResource(R.string.restore_cancel_mismatch), Modifier.fillMaxWidth(), color = p.danger, enabled = !approval.busy) { approval.endRestore() }
+            }
+        }
+        RestoreStage.WaitingComputer -> {
+            CardBox {
+                Text(stringResource(R.string.restore_arrived), color = p.text, style = Type.heading, fontWeight = FontWeight.Bold)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Bullet(stringResource(R.string.restore_step1), "1")
+                    Bullet(stringResource(R.string.restore_step2), "2")
+                }
+                WaitingRow(stringResource(R.string.restore_waiting_pc))
+            }
+            LinkButton(stringResource(R.string.pairing_cancel), Modifier.fillMaxWidth(), color = p.danger) { approval.endRestore() }
+        }
+        RestoreStage.Done -> RestoreResult(approval, Icons.Filled.VerifiedUser, p.accent, stringResource(R.string.restore_done), stringResource(R.string.restore_done_text))
+        is RestoreStage.Failed -> RestoreResult(
+            approval, Icons.Outlined.WarningAmber, p.warn, stringResource(R.string.restore_failed),
+            stage.message ?: stringResource(R.string.restore_failed_text),
+        )
+    }
+}
+
+@Composable
+private fun RestoreResult(approval: ApprovalModel, icon: ImageVector, tint: Color, title: String, text: String) {
+    val p = LocalPalette.current
+    CardBox {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(icon, null, tint = tint, modifier = Modifier.padding(top = 2.dp).size(22.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(title, color = p.text, style = Type.heading, fontWeight = FontWeight.Bold)
+                Text(text, color = p.muted, style = Type.sub)
+            }
+        }
+        SecondaryButton(stringResource(R.string.close)) { approval.endRestore() }
+    }
+}
+
 @Composable
 fun Countdown(left: Int) {
     val p = LocalPalette.current

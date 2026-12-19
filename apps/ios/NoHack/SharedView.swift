@@ -241,9 +241,15 @@ final class SharedModel: ObservableObject {
         return result
     }
 
-    /// 移行の確かめ待ち（`importPreview`）を、パソコンと共有の Vault に保存する。保存した数を返す。
-    func importCommit(includeDuplicates: Bool) async -> Result<UInt32, Failure> {
-        let result = await perform { try $0.importCommit(includeDuplicates: includeDuplicates) }
+    /// 移行: 読んだ中身を、パソコンと共有の Vault の今の項目と突き合わせる（サイトとユーザー名だけで比べる。
+    /// パスキーは保存できない）。`data` は、呼んだ側が返ってきたあと 0 で塗りつぶす。
+    func importPreview(data: Data) async -> Result<ImportPreview, Failure> {
+        await perform { try $0.importPreview(data: data) }
+    }
+
+    /// 移行の確かめ待ち（`importPreview`）を、パソコンと共有の Vault に保存する。足した・書き換えた数を返す。
+    func importCommit(conflicts: ImportChoice) async -> Result<UInt32, Failure> {
+        let result = await perform { try $0.importCommit(conflicts: conflicts) }
         await reloadIfChanged()
         return result
     }

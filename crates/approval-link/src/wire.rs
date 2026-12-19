@@ -4,11 +4,24 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const ALPN: &[u8] = b"nohack/approval/1";
-/// 1 メッセージの上限。承認の要求は小さいので、これで足りる。
+/// 1 メッセージの上限。承認の要求は小さいので、これで足りる。バックアップのような大きなものは、
+/// [`CHUNK_BYTES`] ずつに分けて運ぶ。
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+/// 1 回のやり取りで運ぶバックアップの断片の上限。バイト列は CBOR の配列として符号化されるので
+/// （1 バイトが最大 2 バイトになる）、倍にしても [`MAX_MESSAGE_BYTES`] に収まる大きさにしてある。
+pub const CHUNK_BYTES: usize = 24 * 1024;
+/// 運ぶバックアップの大きさの上限。
+pub const MAX_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
+/// 1 回の預け入れ・復元で運ぶ復旧断片の数の上限。
+pub const MAX_SHARES: usize = 4;
+/// 復旧断片 1 個の文字数の上限。
+pub const MAX_SHARE_CHARS: usize = 512;
 /// ペアリングの申し出の印。形式を変えたら数字を上げる（古いアプリが新しい QR を読んで、
 /// 一致しない確認コードを出すことがないように）。
 pub const OFFER_PREFIX: &str = "nhq2-";
+/// 「スマートフォンから復旧」の申し出の印。ペアリングの申し出とは別の印にして、取り違えないようにする
+/// （古いアプリは、これをペアリングの QR ではないものとして断る）。中の並びはペアリングの申し出と同じ。
+pub const RESTORE_OFFER_PREFIX: &str = "nhx1-";
 /// ペアリングで両者が出す乱数の長さ。
 pub const NONCE_LEN: usize = 32;
 const SECRET_LEN: usize = 16;
@@ -23,7 +36,83 @@ pub fn decode<T: for<'de> Deserialize<'de>>(b: &[u8]) -> Option<T> {
     ciborium::from_reader(b).ok()
 }
 
+/// 復旧断片の文字列。`Debug` には中身を出さず、捨てるときに消す。
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct SecretText(String);
+
+impl SecretText {
+    pub fn new(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretText(..)")
+    }
+}
+
+impl Drop for SecretText {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+/// 端末に預ける復旧断片。`generation` は預け直すたびに増える。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Deposit {
+    pub vault_id: String,
+    pub generation: u64,
+    /// ふつうは 1 個。クラウドのない構成では 2 個。
+    pub shares: Vec<SecretText>,
+}
+
+/// [`Req::Deposit`] への答え。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct DepositState {
+    /// この端末が、このパソコンの復旧断片を預かる端末か。偽なら、端末はこのパソコンから
+    /// 預かった断片を捨てる（別の端末が預かることになった）。
+    pub designated: bool,
+    /// この端末宛てに出した、いちばん新しい世代（まだなければ 0）。
+    pub generation: u64,
+    /// まだ受け取りの返事（[`Req::DepositAck`]）がない預け入れ。
+    pub pending: Option<Deposit>,
+}
+
+/// パソコンが持っている、いちばん新しいバックアップ。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BackupHead {
+    pub vault_id: String,
+    /// バックアップ全体の SHA-256。端末が持っているものと同じなら、取りに行かない。
+    pub hash: Vec<u8>,
+    pub len: u64,
+}
+
+/// 「スマートフォンから復旧」の進み具合（端末から見たもの）。
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
+pub enum RestoreState {
+    /// この復旧とは関係がない（始まっていない・期限切れ・別の端末が参加済み）。
+    None,
+    /// 参加済み。端末からの送信を待っている。
+    Waiting,
+    /// 受け取っている途中。
+    Receiving,
+    /// 全部受け取った。パソコンが復元を終えるのを待っている。
+    Received,
+    /// パソコンが復元を終え、この端末を登録した。
+    Done,
+    /// パソコンが復元を取りやめた。
+    Failed,
+}
+
 /// 端末 → Mac。
+///
+/// 後から足した種類（`Deposit` 以降）を知らない古い版は、読めない要求として
+/// [`Refusal::BadRequest`] を返す。
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Req {
     /// ペアリングへの参加。`secret` は QR にあった 1 回限りの秘密。
@@ -33,6 +122,22 @@ pub enum Req {
     List,
     Submit { request_id: String, signature: Vec<u8> },
     Deny { request_id: String },
+    /// この端末宛ての復旧断片の預け入れを尋ねる。登録済みの端末だけ。
+    Deposit,
+    /// `generation` の預け入れを、端末の鍵で封印して保存した。パソコンは手元の写しを消す。
+    DepositAck { generation: u64 },
+    /// いちばん新しいバックアップの大きさとハッシュを尋ねる。復旧断片を預かる端末だけ。
+    BackupHead,
+    /// バックアップの `offset` から先を、最大 [`CHUNK_BYTES`] だけ受け取る。`hash` は
+    /// [`Req::BackupHead`] で聞いたもの。途中でバックアップが変わっていたら [`Refusal::Stale`]。
+    BackupChunk { hash: Vec<u8>, offset: u64 },
+    /// 「スマートフォンから復旧」への参加。中身は [`Req::Pair`] と同じ。
+    RestoreJoin { secret: Vec<u8>, name: String, p256: Vec<u8>, nonce: Vec<u8> },
+    /// 復旧の材料を送り始める。利用者が端末で確認した後にだけ送る。
+    RestoreBegin { vault_id: String, shares: Vec<SecretText>, backup_len: u64, backup_hash: Vec<u8> },
+    /// バックアップの続き。`offset` は、これまでに送った長さ。1 回に最大 [`CHUNK_BYTES`]。
+    RestoreChunk { offset: u64, bytes: Vec<u8> },
+    RestoreStatus,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
@@ -44,6 +149,8 @@ pub enum Refusal {
     /// 秘密が違う。
     BadSecret,
     BadRequest,
+    /// 受け取っている途中で、バックアップが新しいものに変わった。最初から取り直す。
+    Stale,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
@@ -67,6 +174,13 @@ pub enum Resp {
     Submitted(u8),
     Denied(bool),
     Refused(Refusal),
+    Deposit(DepositState),
+    /// 受け取りの返事を受け付けたか。偽なら、その世代はもう古い（もう一度 [`Req::Deposit`] で尋ねる）。
+    DepositAcked(bool),
+    BackupHead(Option<BackupHead>),
+    /// 空なら、もう続きはない。
+    BackupChunk(Vec<u8>),
+    Restore(RestoreState),
 }
 
 pub fn submit_code(r: signed_approval::SubmitResult) -> u8 {
@@ -127,6 +241,15 @@ pub struct Offer {
     pub commit: Vec<u8>,
 }
 
+/// 申し出の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfferKind {
+    /// 端末の登録（ペアリング）。
+    Pairing,
+    /// スマートフォンから、新しいパソコンへの復旧。
+    Restore,
+}
+
 /// 申し出のコードを読めなかった理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfferError {
@@ -147,6 +270,34 @@ impl Offer {
         format!("{OFFER_PREFIX}{}", base32_encode(&raw))
     }
 
+    /// 「スマートフォンから復旧」の申し出として文字にする。
+    pub fn to_restore_code(&self) -> String {
+        let code = self.to_code();
+        format!("{RESTORE_OFFER_PREFIX}{}", &code[OFFER_PREFIX.len()..])
+    }
+
+    /// 「スマートフォンから復旧」の申し出を読む。ペアリングの申し出は受けない。
+    pub fn parse_restore(text: &str) -> Option<Offer> {
+        let text = text.trim();
+        let (prefix, body) = text.split_at_checked(RESTORE_OFFER_PREFIX.len())?;
+        if !prefix.eq_ignore_ascii_case(RESTORE_OFFER_PREFIX) {
+            return None;
+        }
+        Self::from_body(body).ok()
+    }
+
+    /// 読み取った文字が、どちらの申し出か（どちらでもなければ None）。中身までは確かめない。
+    pub fn kind(text: &str) -> Option<OfferKind> {
+        let prefix = text.trim().get(..OFFER_PREFIX.len())?;
+        if prefix.eq_ignore_ascii_case(OFFER_PREFIX) {
+            Some(OfferKind::Pairing)
+        } else if prefix.eq_ignore_ascii_case(RESTORE_OFFER_PREFIX) {
+            Some(OfferKind::Restore)
+        } else {
+            None
+        }
+    }
+
     pub fn parse(text: &str) -> Option<Offer> {
         Self::parse_checked(text).ok()
     }
@@ -158,6 +309,10 @@ impl Offer {
         if !prefix.eq_ignore_ascii_case(OFFER_PREFIX) {
             return Err(if is_other_version(prefix) { OfferError::Version } else { OfferError::NotAnOffer });
         }
+        Self::from_body(body)
+    }
+
+    fn from_body(body: &str) -> Result<Offer, OfferError> {
         let raw = base32_decode(body).ok_or(OfferError::NotAnOffer)?;
         if raw.len() <= SECRET_LEN + COMMIT_LEN {
             return Err(OfferError::NotAnOffer);
@@ -222,6 +377,11 @@ pub fn commitment(nonce_m: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// バックアップ全体のハッシュ。
+pub fn backup_hash(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 /// 定数時間の比較。
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -247,8 +407,18 @@ pub struct SasInput<'a> {
 /// 相手の乱数を見た後で自分の材料を選び直せないので、間に入った者が鍵や乱数を作り直して
 /// 同じ 6 桁を探すことはできない（当たるのは 1 回の試みにつき 100 万分の 1）。
 pub fn sas(t: &SasInput<'_>) -> String {
+    sas_labeled(b"nohack-pair-sas-v2", t)
+}
+
+/// 「スマートフォンから復旧」の 6 桁の確認コード。作り方は [`sas`] と同じで、印だけが違う
+/// （ペアリングのコードと取り違えられないように）。
+pub fn restore_sas(t: &SasInput<'_>) -> String {
+    sas_labeled(b"nohack-restore-sas-v1", t)
+}
+
+fn sas_labeled(label: &[u8], t: &SasInput<'_>) -> String {
     let mut h = Sha256::new();
-    h.update(b"nohack-pair-sas-v2");
+    h.update(label);
     for part in [&t.mac_id[..], &t.phone_id[..], t.p256, t.secret, t.commit, t.nonce_mac, t.nonce_phone] {
         h.update((part.len() as u32).to_be_bytes());
         h.update(part);
@@ -304,6 +474,49 @@ mod tests {
             changed[5] += u32::from(sas(&t) != base);
         }
         assert!(changed.iter().all(|&c| c >= 199), "{changed:?}");
+    }
+
+    /// 版が違う相手とのやり取り: 知らない種類の要求は、読めないもの（→ `BadRequest`）になるだけで、
+    /// 別の要求として読まれることはない。前からある要求の符号は変わっていない。
+    #[test]
+    fn requests_from_another_version_decode_cleanly_or_not_at_all() {
+        /// 預け入れや復旧を足す前の版が知っていた要求。
+        #[derive(Serialize, Deserialize, Debug)]
+        enum OldReq {
+            Pair { secret: Vec<u8>, name: String, p256: Vec<u8>, nonce: Vec<u8> },
+            PairStatus,
+            List,
+            Submit { request_id: String, signature: Vec<u8> },
+            Deny { request_id: String },
+        }
+        #[derive(Serialize)]
+        enum FutureReq {
+            SomethingNew { value: u8 },
+        }
+        // 新しい端末 → 古い Mac。
+        for new in [Req::Deposit, Req::DepositAck { generation: 1 }, Req::BackupHead, Req::RestoreStatus] {
+            assert!(decode::<OldReq>(&encode(&new)).is_none(), "{new:?}");
+        }
+        // 古い端末 → 新しい Mac。
+        assert!(matches!(decode::<Req>(&encode(&OldReq::List)), Some(Req::List)));
+        assert!(matches!(decode::<Req>(&encode(&OldReq::Deny { request_id: "r".into() })), Some(Req::Deny { .. })));
+        assert!(decode::<Req>(&encode(&FutureReq::SomethingNew { value: 1 })).is_none());
+        assert!(decode::<Req>(b"not cbor at all").is_none());
+    }
+
+    #[test]
+    fn a_full_chunk_fits_in_one_message_and_shares_stay_out_of_debug_output() {
+        // 値の大きいバイトばかりでも（符号化で 2 倍になる）、1 メッセージの上限に収まる。
+        let chunk = Req::RestoreChunk { offset: u64::MAX, bytes: vec![0xff; CHUNK_BYTES] };
+        assert!(encode(&chunk).len() < MAX_MESSAGE_BYTES);
+        assert!(encode(&Resp::BackupChunk(vec![0xff; CHUNK_BYTES])).len() < MAX_MESSAGE_BYTES);
+        let deposit = Resp::Deposit(DepositState {
+            designated: true,
+            generation: 1,
+            pending: Some(Deposit { vault_id: "v".into(), generation: 1, shares: vec![SecretText::new("nhr1-secret")] }),
+        });
+        assert!(!format!("{deposit:?}").contains("nhr1-secret"));
+        assert!(decode::<Resp>(&encode(&deposit)).is_some());
     }
 
     #[test]

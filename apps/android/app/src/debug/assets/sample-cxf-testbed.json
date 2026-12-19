@@ -1,0 +1,41 @@
+{
+ "version": {
+  "major": 1,
+  "minor": 0
+ },
+ "exporterRpId": "com.example.pm",
+ "exporterDisplayName": "Example Passwords",
+ "timestamp": 1765000000,
+ "accounts": [
+  {
+   "id": "AQID",
+   "username": "demo",
+   "email": "demo@example.com",
+   "collections": [],
+   "items": [
+    {
+     "id": "Aw",
+     "creationAt": 1765000000,
+     "title": "NoHack Testbed",
+     "scope": {
+      "urls": [
+       "https://nohack-testbed.example"
+      ],
+      "androidApps": []
+     },
+     "credentials": [
+      {
+       "type": "passkey",
+       "credentialId": "dGVzdGJlZC1jeGY",
+       "rpId": "nohack-testbed.example",
+       "username": "demo-user",
+       "userDisplayName": "Demo User",
+       "userHandle": "ZGVtbw",
+       "key": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgPPvLBWbDj7lyWmEcIhE-a-IroU6S-GorQhLgMBlGFUKhRANCAARUVncIBOXzhkcDIp7ZpeXz3SytvzjfgbLMi80MXI2sH5teFvpxXyMNF7c_F9TXYChNWUmk3b6Sjq8z9JMRlna_"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

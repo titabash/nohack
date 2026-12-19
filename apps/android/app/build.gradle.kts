@@ -68,10 +68,15 @@ dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.autofill:autofill:1.3.0")
     implementation("androidx.credentials:credentials:1.6.0")
+    // ほかのパスワードマネージャーから OS の仕組みで直接受け取る（FIDO CXF。Google Play 開発者サービスが仲立ちする）。
+    implementation("androidx.credentials.providerevents:providerevents:1.0.0-beta01")
+    implementation("androidx.credentials.providerevents:providerevents-play-services:1.0.0-beta01")
     implementation("androidx.camera:camera-camera2:1.6.0")
     implementation("androidx.camera:camera-lifecycle:1.6.0")
     implementation("androidx.camera:camera-view:1.6.0")
     implementation("com.google.zxing:core:3.5.3")
+    // 復旧に使うデータの預け先（利用者の Google アカウントのバックアップ。OAuth の登録は要らない）。
+    implementation("com.google.android.gms:play-services-auth-blockstore:16.4.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     // UniFFI の Kotlin は JNA でコアを呼ぶ。
     implementation("net.java.dev.jna:jna:5.17.0@aar")

@@ -19,7 +19,7 @@
 #   TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD  … 自動更新の署名（必須）
 #   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD … APK の署名
 #   APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY, APPLE_TEAM_ID,
-#   APPLE_PROVISIONING_PROFILE, APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_P8 … macOS の署名と公証
+#   APPLE_PROVISIONING_PROFILE, APPLE_AUTOFILL_PROVISIONING_PROFILE, APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_P8 … macOS の署名と公証
 name: release
 
 on:
@@ -193,6 +193,8 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_PROVISIONING_PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+          APPLE_AUTOFILL_PROVISIONING_PROFILE: ${{ secrets.APPLE_AUTOFILL_PROVISIONING_PROFILE }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -208,6 +210,28 @@ jobs:
           <key>keychain-access-groups</key><array><string>${APPLE_TEAM_ID}.com.moontechnica.nohack</string></array>
           </dict></plist>
           PLIST
+          # 自動入力の拡張（ほかのパスワードマネージャーからの直接の受け取りの書き出し先）。
+          # アプリより先に署名し、アプリの Contents/PlugIns に入れる（tauri.macos.release.conf.json）。
+          # 証明書は、tauri の前に一時のキーチェーンへ入れて使う。
+          if [ -z "$APPLE_AUTOFILL_PROVISIONING_PROFILE" ]; then
+            # 拡張のプロファイルがなければ、拡張なしで作る（直接の受け取りの書き出し先に出ないだけ）。
+            echo "::warning::自動入力の拡張のプロファイルがないので、拡張なしで作ります。"
+            python3 -c "import json,sys; p=sys.argv[1]; c=json.load(open(p)); c['bundle']['macOS']['files'].pop('PlugIns/NoHackAutofill.appex',None); json.dump(c,open(p,'w'),indent=2)" apps/desktop/src-tauri/tauri.macos.release.conf.json
+          else
+          KC="$RUNNER_TEMP/autofill.keychain-db"; KCPW="$(openssl rand -hex 16)"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          /bin/rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KCPW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          echo "$APPLE_AUTOFILL_PROVISIONING_PROFILE" | base64 --decode > "$RUNNER_TEMP/autofill.provisionprofile"
+          scripts/build-mac-autofill.sh "${{ needs.meta.outputs.version }}" "$APPLE_SIGNING_IDENTITY" "$RUNNER_TEMP/autofill.provisionprofile" "$APPLE_TEAM_ID"
+          # tauri は自分のキーチェーンに同じ証明書を入れて署名する。同じ名前が 2 つあると署名に失敗するので消す。
+          security delete-keychain "$KC"
+          fi
           mkdir -p ~/private_keys
           echo "$APPLE_API_KEY_P8" > ~/private_keys/AuthKey_${APPLE_API_KEY}.p8
           echo "APPLE_API_KEY_PATH=$HOME/private_keys/AuthKey_${APPLE_API_KEY}.p8" >> "$GITHUB_ENV"

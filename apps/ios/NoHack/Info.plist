@@ -33,6 +33,10 @@
 	<string>Face ID で Vault のロックを解除します。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>同じネットワークにあるパソコンの NoHack に直接接続して、承認のやり取りをします。</string>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>ASCredentialExchangeActivity</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

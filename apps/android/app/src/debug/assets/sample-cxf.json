@@ -1,0 +1,80 @@
+{
+ "version": {
+  "major": 1,
+  "minor": 0
+ },
+ "exporterRpId": "com.example.pm",
+ "exporterDisplayName": "Example Passwords",
+ "timestamp": 1765000000,
+ "accounts": [
+  {
+   "id": "AQID",
+   "username": "demo",
+   "email": "demo@example.com",
+   "collections": [],
+   "items": [
+    {
+     "id": "AQ",
+     "creationAt": 1765000000,
+     "title": "Example Shop",
+     "scope": {
+      "urls": [
+       "https://shop.example.com/login"
+      ],
+      "androidApps": []
+     },
+     "credentials": [
+      {
+       "type": "basic-auth",
+       "username": {
+        "fieldType": "string",
+        "value": "demo-user"
+       },
+       "password": {
+        "fieldType": "concealed-string",
+        "value": "Demo-Pass-123"
+       }
+      },
+      {
+       "type": "totp",
+       "secret": "JBSWY3DPEHPK3PXP",
+       "period": 30,
+       "digits": 6,
+       "algorithm": "sha1",
+       "issuer": "Example Shop"
+      },
+      {
+       "type": "note",
+       "content": {
+        "fieldType": "string",
+        "value": "Made-up test data"
+       }
+      }
+     ]
+    },
+    {
+     "id": "Ag",
+     "creationAt": 1765000000,
+     "title": "Passkey Demo",
+     "scope": {
+      "urls": [
+       "https://passkey-demo.example.com"
+      ],
+      "androidApps": []
+     },
+     "credentials": [
+      {
+       "type": "passkey",
+       "credentialId": "q83vEjRWeJA",
+       "rpId": "passkey-demo.example.com",
+       "username": "demo-user",
+       "userDisplayName": "Demo User",
+       "userHandle": "ZGVtbw",
+       "key": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgPPvLBWbDj7lyWmEcIhE-a-IroU6S-GorQhLgMBlGFUKhRANCAARUVncIBOXzhkcDIp7ZpeXz3SytvzjfgbLMi80MXI2sH5teFvpxXyMNF7c_F9TXYChNWUmk3b6Sjq8z9JMRlna_"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

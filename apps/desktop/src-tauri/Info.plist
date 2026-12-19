@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Tauri がアプリの Info.plist に足す項目（macOS）。 -->
+<plist version="1.0">
+<dict>
+	<!-- ほかのパスワードマネージャーからの直接の受け取り（Credential Exchange）で、OS がアプリを起こすときの種類。 -->
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>ASCredentialExchangeActivity</string>
+	</array>
+</dict>
+</plist>

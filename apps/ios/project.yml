@@ -55,6 +55,9 @@ targets:
         NSLocalNetworkUsageDescription: 同じネットワークにあるパソコンの NoHack に直接接続して、承認のやり取りをします。
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         ITSAppUsesNonExemptEncryption: false
+        # iOS 26 以降: ほかのパスワードマネージャーの「ほかのアプリに書き出す」（FIDO の Credential Exchange）から
+        # 直接受け取る。値は AuthenticationServices の ASCredentialExchangeActivity と同じ文字列。
+        NSUserActivityTypes: [ASCredentialExchangeActivity]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.moontechnica.nohack
@@ -106,6 +109,9 @@ targets:
               ProvidesPasswords: true
               ProvidesPasskeys: true
               ProvidesOneTimeCodes: true
+              # iOS 26 以降: 書き出し先の一覧に NoHack を出す（受け取りはアプリ本体が行う）。
+              SupportsCredentialExchange: true
+              SupportedCredentialExchangeVersions: ["1.0"]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.moontechnica.nohack.autofill

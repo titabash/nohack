@@ -17,18 +17,32 @@
 //!   どちらも相手の乱数を見てから自分の材料を選べないので、QR を差し替えて間に入った者が、鍵を
 //!   作り直して同じ 6 桁を探すことはできない（当たる見込みは 1 回の試みにつき 100 万分の 1）。
 //!
+//! 承認のほかに、復旧のための 2 つのことも、同じ通信路で運ぶ。
+//! - 復旧断片の預け入れ: 登録した端末は、ふだんの問い合わせのついでに、自分宛ての復旧断片
+//!   （[`Deposit`]）を受け取り、自分の鍵で封印して保存してから、受け取ったと答える。Mac は、
+//!   答えが来るまで [`Outbox`] に置いておき、来たら消す。あわせて、暗号化済みのバックアップも
+//!   端末に写しておく（Mac を失ったときに、Vault のデータを端末から戻せるように）。
+//! - スマートフォンからの復旧: Vault のない新しいパソコンが QR（[`RESTORE_OFFER_PREFIX`]）を出し、
+//!   端末が読み取って、6 桁の確認コードを利用者が端末で確かめた後に、復旧断片とバックアップを送る。
+//!   確認コードの作り方はペアリングと同じ（約束してから明かす）。
+//!
 //! 通信は端末側からの問い合わせ（ポーリング）だけで、Mac から端末へは接続しない。
 //! アプリを閉じている間の通知（APNs）は別の層で行う。未監査。
 
 #![forbid(unsafe_code)]
 
 mod host;
+mod outbox;
 mod phone;
 mod wire;
 
-pub use host::{ApprovalGate, Host, LinkedDevice, PairingView};
-pub use phone::PhoneLink;
-pub use wire::{commitment, sas, Offer, OfferError, PairState, Refusal, SasInput, WireView, ALPN, NONCE_LEN, OFFER_PREFIX};
+pub use host::{ApprovalGate, Host, LinkedDevice, PairingView, RestorePayload, RestoreView};
+pub use outbox::{Outbox, OutboxStatus, SealedSlot};
+pub use phone::{BackupFetch, PhoneLink};
+pub use wire::{
+    backup_hash, commitment, restore_sas, sas, BackupHead, Deposit, DepositState, Offer, OfferError, OfferKind, PairState, Refusal, RestoreState,
+    SasInput, SecretText, WireView, ALPN, CHUNK_BYTES, MAX_BACKUP_BYTES, MAX_SHARES, NONCE_LEN, OFFER_PREFIX, RESTORE_OFFER_PREFIX,
+};
 
 pub use iroh::EndpointAddr;
 

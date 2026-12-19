@@ -33,40 +33,62 @@
     <string name="feature_device_title">鍵はこの端末の中だけ</string>
     <string name="feature_device_text">端末の鍵ストアで守り、外には出しません。</string>
     <string name="feature_recovery_title">機種変更にも備える</string>
-    <string name="feature_recovery_text">復旧キットを保存しておけば、新しい端末で元に戻せます。</string>
+    <string name="feature_recovery_text">復旧に使うデータは自動で預けます。保存するものも、書き写すものもありません。</string>
     <string name="preparing">準備しています…</string>
     <string name="get_started">始める</string>
 
     <!-- 復旧キット -->
-    <string name="kit_title">復旧キットを保存してください</string>
-    <string name="kit_text">端末を失ったときに、Vault を開き直すためのものです。ファイルに保存するか、印刷して、他人に見られない場所に保管してください。</string>
-    <string name="kit_stored_in">復旧に使うデータの一部は、%1$sに保存しました。残りが、この復旧キットです。</string>
-    <string name="kit_save">復旧キットを保存</string>
-    <string name="kit_show">画面に表示して書き写す</string>
     <string name="copy">コピー</string>
-    <string name="kit_written">控えました</string>
-    <string name="later">あとで</string>
-    <string name="kit_saved">復旧キットを保存しました。</string>
-    <string name="kit_save_failed">復旧キットを保存できませんでした。別の場所を選んでください。</string>
-    <string name="label_recovery_share">復旧断片</string>
     <string name="recovery_pending_title">復旧の備えがまだです</string>
-    <string name="recovery_pending_text">いま端末を失うと、パスワードを取り戻せません。</string>
-    <string name="share_n_of">断片 %1$d / %2$d</string>
+    <string name="recovery_pending_text">画面ロックを設定し、Google アカウントにサインインしてください。タップすると、確かめ直します。</string>
 
     <!-- ロック・復旧 -->
     <string name="waiting_verification">本人確認を待っています…</string>
-    <string name="recover_link">解除できないときは、復旧キットで復旧</string>
+    <string name="recover_link">解除できないときは、復旧</string>
     <string name="recover_title">復旧</string>
-    <string name="recover_text">保存しておいた復旧キットで、この端末の Vault を開き直します。</string>
-    <string name="recover_bullet_old">復旧すると、古い復旧キットは使えなくなります。</string>
-    <string name="recover_bullet_new">代わりに、新しい復旧キットが発行されます。</string>
-    <string name="share_first">1 個目の断片</string>
-    <string name="share_first_note">復旧キットの中身をそのまま貼り付けられます。</string>
-    <string name="share_second">2 個目の断片</string>
-    <string name="share_second_hint">この端末に残っていれば不要</string>
     <string name="recovering">復旧しています…</string>
     <string name="recover_action">復旧する</string>
-    <string name="recovery_ready">復旧の準備ができました（保存先: %1$s）。控えるものはありません。</string>
+    <string name="recovery_ready">復旧の準備ができました（保存先: %1$s）。</string>
+    <string name="recovery_still_pending">まだ預け先がそろっていません。画面ロックを設定し、Google アカウントにサインインしてから、もう一度お試しください。</string>
+    <string name="recover_auto_title">Google アカウントから自動で復旧します</string>
+    <string name="recover_auto_where">復旧に使うデータは、この端末と Google アカウントのバックアップに預けてあります。入力するものはありません。</string>
+    <string name="recover_auto_rebind">Vault を開き直し、この端末の新しい鍵に結び付けます。</string>
+    <string name="recover_auto_renew">完了すると、復旧に使うデータは新しく作り直して預け直します。</string>
+    <string name="recover_check_title">見つからないときは</string>
+    <string name="recover_check_account">Vault を作ったときと同じ Google アカウントでサインインしていますか。</string>
+    <string name="recover_check_lock">この端末に画面ロック（PIN・パターン・パスワード）を設定していますか。</string>
+    <string name="recover_check_wait">設定した直後は、届くまで数分かかることがあります。少し待ってから、もう一度お試しください。</string>
+    <string name="recover_again">もう一度確かめる</string>
+    <string name="recover_old_kit">以前の版の復旧キットを持っている</string>
+    <string name="recover_old_kit_field">復旧キット</string>
+    <string name="recover_old_kit_hint">復旧キットの文章を貼り付け</string>
+    <string name="recover_old_kit_action">復旧キットで復旧</string>
+    <string name="guard_section">パソコンの復旧の備え</string>
+    <string name="guard_holding">このスマートフォンが、パソコンの復旧の備えを預かっています</string>
+    <string name="guard_waiting">まだ受け取っていません</string>
+    <string name="guard_waiting_text">パソコンで NoHack を開いている間に、自動で受け取ります。</string>
+    <string name="guard_place_cloud">保存先: Google アカウントのバックアップ（機種変更しても引き継がれます）</string>
+    <string name="guard_place_device">保存先: この端末の中</string>
+    <string name="guard_updated">最後の更新: %1$s</string>
+    <string name="guard_no_backup">Vault のバックアップは、まだ受け取っていません。</string>
+    <string name="restore_entry">新しいパソコンに復旧する</string>
+    <string name="restore_entry_text">パソコンを失ったときは、新しいパソコンの NoHack で「スマートフォンから復旧」を選び、出てきた QR をここから読み取ります。</string>
+    <string name="restore_title">パソコンを復旧</string>
+    <string name="restore_joining">パソコンに接続しています</string>
+    <string name="restore_same_number">パソコンの画面と同じ番号ですか？</string>
+    <string name="restore_same_number_text">同じ番号のときだけ進めてください。このスマートフォンが預かっている復旧の備えを、このパソコンへ送ります。</string>
+    <string name="restore_confirm">同じです。復旧する</string>
+    <string name="restore_cancel_mismatch">ちがう・やめる</string>
+    <string name="restore_sending">パソコンへ送っています</string>
+    <string name="restore_arrived">パソコンに届きました</string>
+    <string name="restore_step1">パソコンの画面で、番号が同じことを確かめて「復元する」を押す</string>
+    <string name="restore_step2">復元が終わるまで、この画面を開いたままにする</string>
+    <string name="restore_waiting_pc">パソコンでの復元を待っています</string>
+    <string name="restore_done">パソコンを復旧しました</string>
+    <string name="restore_done_text">このスマートフォンは、新しいパソコンに登録されました。これまでどおり、ここで承認できます。</string>
+    <string name="restore_failed">復旧できませんでした</string>
+    <string name="restore_failed_text">パソコンで、もう一度「スマートフォンから復旧」を始めて、QR を読み取り直してください。</string>
+    <string name="restore_expired">この復旧は期限切れです。パソコンで、もう一度やり直してください。</string>
 
     <!-- 一覧 -->
     <string name="autofill_setup_title">自動入力を有効にする</string>
@@ -129,8 +151,8 @@
     <!-- パソコンの承認 -->
     <string name="approvals_title">パソコンの承認</string>
     <string name="scan_pc_qr">パソコンの QR を読み取る</string>
-    <string name="scan_pc_qr_hint">パソコンの NoHack「設定 → スマートフォンによる承認」の QR を枠に入れてください</string>
-    <string name="wrong_pair_qr">これは NoHack のペアリングの QR ではありません</string>
+    <string name="scan_pc_qr_hint">パソコンの NoHack に出ている QR（スマートフォンの登録、またはスマートフォンから復旧）を枠に入れてください</string>
+    <string name="wrong_pair_qr">これは NoHack のパソコンの QR ではありません</string>
     <string name="pending_count">承認待ち　%1$d</string>
     <string name="unpaired_title">パソコンの操作を\nこの端末で承認</string>
     <string name="unpaired_text">ログインなどを、指紋や顔で承認できます。</string>
@@ -328,22 +350,18 @@
         <item quantity="other">%1$s から %2$d 件を読みました</item>
     </plurals>
     <string name="import_stat_new">新しい項目</string>
-    <string name="import_stat_existing">すでにある</string>
-    <string name="import_stat_totp">2FA つき</string>
     <plurals name="import_skipped">
         <item quantity="other">カード・住所など、ログイン情報とメモ以外の %1$d 件は取り込みません。</item>
     </plurals>
     <plurals name="import_merged">
         <item quantity="other">ファイルの中で重なっていた %1$d 件は 1 つにまとめました。</item>
     </plurals>
-    <string name="import_include_duplicates">すでにある項目（サイトとユーザー名が同じ）も、別の項目として取り込む</string>
     <string name="import_destination">取り込み先</string>
     <string name="import_dest_phone">この端末</string>
     <string name="import_dest_phone_text">このスマートフォンだけで使います</string>
     <string name="import_dest_shared">パソコンと共有</string>
     <string name="import_dest_shared_text">このスマートフォンとパソコンで使えます</string>
     <string name="import_dest_shared_locked">施錠中です。一覧で開いてから選べます。</string>
-    <string name="import_exists">すでにある</string>
     <string name="import_note">メモ</string>
     <plurals name="import_more">
         <item quantity="other">ほか %1$d 件</item>
@@ -357,4 +375,53 @@
     </plurals>
     <string name="import_done_warning">書き出したファイルには、パスワードがそのまま入っています。「ダウンロード」など保存した場所から消し、ゴミ箱からも消してください。前のパスワードマネージャーのデータは、NoHack で使えることを確かめてから消すと安心です。</string>
     <string name="import_go_to_items">一覧へ</string>
+    <string name="import_text_direct">いま使っているパスワードマネージャーから直接受け取るか、書き出したファイルを選んでください。</string>
+    <string name="import_on_device_direct">中身はこのスマートフォンの中だけで読みます。どこにも送らず、写しも残しません。</string>
+    <string name="import_direct_title">ほかのアプリから直接受け取る</string>
+    <string name="import_direct_text">パスワードもパスキーも 2FA も、ファイルを作らずに移せます。</string>
+    <string name="import_direct_receiving">受け取っています…</string>
+    <string name="import_direct_none">送れるアプリが見つかりませんでした。パスワードマネージャーを最新にするか、ファイルで移行してください。</string>
+    <string name="import_direct_unsupported">この端末では直接受け取れません。ファイルで移行してください。</string>
+    <string name="import_direct_failed">受け取れませんでした。もう一度試すか、ファイルで移行してください。</string>
+    <plurals name="import_received_title">
+        <item quantity="other">%1$s から %2$d 件を受け取りました</item>
+    </plurals>
+    <string name="import_direct_from_app">%1$s からファイルを作らずに受け取りました。</string>
+    <string name="import_direct_from_os">ファイルを作らずに受け取りました。</string>
+    <plurals name="import_merged_direct">
+        <item quantity="other">重なっていた %1$d 件は 1 つにまとめました。</item>
+    </plurals>
+    <string name="import_stat_update">足りない情報を足す</string>
+    <string name="import_stat_same">変わらない</string>
+    <string name="import_stat_conflict">パスワードが違う</string>
+    <string name="import_stat_conflict_shared">同じサイト・ユーザー名</string>
+    <plurals name="import_passkeys">
+        <item quantity="other">パスキー %1$d 件</item>
+    </plurals>
+    <plurals name="import_totp">
+        <item quantity="other">2FA つき %1$d 件</item>
+    </plurals>
+    <plurals name="import_passkeys_unsupported">
+        <item quantity="other">パソコンと共有の Vault にはパスキーを保存できないため、パスキー %1$d 件は取り込みません。「この端末」を選ぶと、パスキーも取り込めます。</item>
+    </plurals>
+    <plurals name="import_conflict_label">
+        <item quantity="other">パスワードが違う %1$d 件の扱い</item>
+    </plurals>
+    <plurals name="import_conflict_label_shared">
+        <item quantity="other">同じサイト・ユーザー名の項目 %1$d 件の扱い</item>
+    </plurals>
+    <string name="import_choice_both">両方残す</string>
+    <string name="import_choice_both_text">取り込んだ方を、別の項目として足します。</string>
+    <string name="import_choice_imported">取り込んだ方にする</string>
+    <string name="import_choice_imported_text">今の項目を置き換えます。前のパスワードはメモに残します。</string>
+    <string name="import_choice_current">今のままにする</string>
+    <string name="import_choice_current_text">今の項目を変えません。</string>
+    <string name="import_choice_current_passkeys_text">今の項目は変えず、パスキーだけ足します。</string>
+    <string name="import_pill_update">情報を足す</string>
+    <string name="import_pill_same">変わらない</string>
+    <string name="import_pill_conflict">パスワードが違う</string>
+    <string name="import_pill_conflict_shared">すでにある</string>
+    <string name="import_nothing">すべて取り込み済みです</string>
+    <string name="import_start_over">ほかの方法を選ぶ</string>
+    <string name="import_done_direct_warning">前のパスワードマネージャーのデータは、NoHack で使えることを確かめてから消すと安心です。</string>
 </resources>

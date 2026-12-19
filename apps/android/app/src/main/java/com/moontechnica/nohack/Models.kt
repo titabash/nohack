@@ -22,6 +22,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.mobile_core.ApprovalDevice
+import uniffi.mobile_core.ImportChoice
+import uniffi.mobile_core.ImportPreview
 import uniffi.mobile_core.Item
 import uniffi.mobile_core.ItemForm
 import uniffi.mobile_core.ItemSecret
@@ -30,7 +32,11 @@ import uniffi.mobile_core.MobileVault
 import uniffi.mobile_core.PairingPhase
 import uniffi.mobile_core.PasskeyInfo
 import uniffi.mobile_core.PendingApproval
+import uniffi.mobile_core.RecoveryGuardStatus
 import uniffi.mobile_core.RecoveryInfo
+import uniffi.mobile_core.RestorePhase
+import uniffi.mobile_core.ScanKind
+import uniffi.mobile_core.scanKind
 import uniffi.mobile_core.TotpCode
 import uniffi.mobile_core.generatePassword
 import java.io.File
@@ -38,9 +44,6 @@ import java.io.File
 sealed interface Screen {
     data object Loading : Screen
     data object Setup : Screen
-
-    /** 復旧キット（利用者が保存する復旧断片）。保存は後回しにもできる。 */
-    data class Shares(val info: RecoveryInfo) : Screen
     data object Locked : Screen
     data object Recover : Screen
     data object List : Screen
@@ -98,8 +101,12 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     var busy by mutableStateOf(false)
         private set
 
-    /** 復旧キットをまだ保存していない（一覧の上で知らせる）。 */
+    /** 復旧に使うデータを預け切れていない（一覧の上で知らせる）。利用者が保存するものはない。 */
     var recoveryPending by mutableStateOf(false)
+        private set
+
+    /** 自動の復旧を試して、復旧に使うデータが見つからなかった（確かめることを、復旧の画面に出す）。 */
+    var recoverNotFound by mutableStateOf(false)
         private set
 
     /** 書きかけの追加・編集。あれば、一覧の代わりに編集画面を出す。 */
@@ -132,12 +139,13 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 検証用: 本人確認を始めずに、指定の画面を見本として出す（確認用のビルドだけ）。 */
-    fun preview(next: Screen, sample: List<Item>? = null, pending: Boolean = false) {
+    fun preview(next: Screen, sample: List<Item>? = null, pending: Boolean = false, notFound: Boolean = false) {
         if (!BuildConfig.DEBUG) return
         didAutoUnlock = true
         screen = next
         if (sample != null) items = sample
         recoveryPending = pending
+        recoverNotFound = notFound
     }
 
     /** 検証用: 移行の画面を、見本の状態で出す（確認用のビルドだけ）。 */
@@ -158,13 +166,21 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     /** 移行を終える。読んだまま取り込んでいない項目は捨てる。 */
     fun endImport() {
+        // 直接受け取った中身（CXF）も、ここで 0 で消す。
+        importFlow?.wipe()
         importFlow = null
         importCancelQuietly()
     }
 
-    /** 移行の確かめ待ちを、この端末の Vault に保存する。保存した数を返す（失敗は null。理由は error に出る）。 */
-    suspend fun importCommit(includeDuplicates: Boolean): UInt? {
-        val count = core { it.importCommit(includeDuplicates) } ?: return null
+    /**
+     * 移行の中身を読み、この端末の Vault の今の項目と比べる（パスワードも比べる）。画面は止めないこと（IO で呼ぶ）。
+     * 失敗は例外のまま返す（MobileException.Failed は、そのまま見せてよい説明つき）。
+     */
+    fun importPreview(data: ByteArray): ImportPreview = (vault ?: throw MobileException.Locked()).importPreview(data)
+
+    /** 移行の確かめ待ちを、この端末の Vault に保存する。保存（追加・変更）した数を返す（失敗は null。理由は error に出る）。 */
+    suspend fun importCommit(conflicts: ImportChoice): UInt? {
+        val count = core { it.importCommit(conflicts) } ?: return null
         reload()
         fetchIcons()
         return count
@@ -181,8 +197,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     /** ファイルを選ぶ画面を開いているなら、施錠するまでの残りの時間。開いていなければ null。 */
     fun pickerGraceLeft(): Long? {
-        // 一覧（移行のファイル選び）と、復旧キットの保存先選びの間だけ。
-        if (pickerUntil == 0L || (screen != Screen.List && screen !is Screen.Shares)) return null
+        // 一覧（移行のファイル選び）の間だけ。
+        if (pickerUntil == 0L || screen != Screen.List) return null
         val left = pickerUntil - SystemClock.elapsedRealtime()
         return if (left > 0) left else null
     }
@@ -191,6 +207,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     fun go(next: Screen) {
         error = null
+        recoverNotFound = false
         screen = next
     }
 
@@ -313,8 +330,19 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     fun refresh() = viewModelScope.launch { reload() }
 
-    fun recover(shares: List<String>) = viewModelScope.launch {
-        val info = core { it.recover(shares) } ?: return@launch
+    /**
+     * Vault を復旧する。復旧に使うデータは、この端末と Google アカウントのバックアップ（Block Store）から自動で集める。
+     * `kit` は、以前の版で保存した復旧キットの文章（持っている人だけ。ふつうは空）。
+     */
+    fun recover(kit: String = "") = viewModelScope.launch {
+        val typed = kit.trim()
+        val info = core { it.recover(if (typed.isEmpty()) emptyList() else listOf(typed)) }
+        if (info == null) {
+            // 取り消し（本人確認）や施錠ではなく、失敗したときだけ、確かめることを出す。
+            if (error != null) recoverNotFound = true
+            return@launch
+        }
+        recoverNotFound = false
         showRecovery(info)
     }
 
@@ -372,43 +400,31 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     fun generate(): String = generatePassword(20u)
 
-    // 復旧キット
+    // 復旧の備え
 
-    /** 復旧キットの文章（保存する中身）。 */
-    fun recoveryKit(info: RecoveryInfo): String = vault?.recoveryKit(info.manual, info.storedIn) ?: ""
-
-    /** 復旧キットの画面を閉じる。`saved` なら、保存した（控えた）ことを覚える。 */
-    fun finishRecovery(saved: Boolean) {
-        val v = vault ?: return
-        if (saved) v.confirmRecovery()
-        recoveryPending = !saved && v.recoveryPending()
-        error = null
-        // 保存先の画面へ移っている間に施錠されていたら、解錠から。
-        if (v.status().unlocked) {
-            screen = Screen.List
-            refresh()
-        } else {
-            items = emptyList()
-            screen = Screen.Locked
-        }
-        if (saved) flash(str(R.string.kit_saved))
-    }
-
-    /** 一覧の知らせから。復旧鍵を作り直して、新しい復旧キットの画面を出す（古い断片は使えなくなる）。 */
-    fun renewRecovery() = viewModelScope.launch {
+    /** 一覧の知らせから。預け先がそろったかを確かめ直す（復旧鍵を作り直して、預け直す）。 */
+    fun retryRecovery() = viewModelScope.launch {
         val info = core { it.refreshRecovery() } ?: return@launch
-        // 控えるものがなくなっていたら、知らせを消すだけ。
-        if (info.manual.isEmpty()) recoveryPending = false else screen = Screen.Shares(info)
+        val v = vault ?: return@launch
+        recoveryPending = withContext(Dispatchers.IO) { v.recoveryPending() }
+        if (recoveryPending) error = str(R.string.recovery_still_pending) else flashReady(info)
     }
 
+    /**
+     * Vault を作った・復旧したあと。利用者が保存するものはないので、そのまま一覧へ進む。
+     * 預け先が足りないときは、一覧の上で知らせる。
+     */
     private fun showRecovery(info: RecoveryInfo) {
-        if (info.manual.isEmpty()) {
-            screen = Screen.List
-            flash(str(R.string.recovery_ready, info.storedIn.distinct().joinToString(str(R.string.list_separator))))
-            refresh()
-        } else {
-            screen = Screen.Shares(info)
+        screen = Screen.List
+        if (info.tier != "incomplete") flashReady(info)
+        viewModelScope.launch {
+            reload()
+            fetchIcons()
         }
+    }
+
+    private fun flashReady(info: RecoveryInfo) {
+        flash(str(R.string.recovery_ready, info.storedIn.distinct().joinToString(str(R.string.list_separator))))
     }
 
     // コピー
@@ -456,6 +472,33 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 /** 承認の期限を見るときに許す、端末とパソコンの時計のずれ。 */
 private const val CLOCK_SLACK_MS = 120_000uL
 
+/** 新しいパソコンへの復旧（このスマートフォンが預かっている復旧の備えを送る）の段階。 */
+sealed interface RestoreStage {
+    data object None : RestoreStage
+
+    /** 新しいパソコンに接続している。 */
+    data object Joining : RestoreStage
+
+    /** パソコンの画面と見比べる 6 桁を出している。まだ何も送っていない。 */
+    data class Confirm(val sas: String) : RestoreStage
+
+    /** 本人確認を通して、送っている。 */
+    data class Sending(val sas: String) : RestoreStage
+
+    /** 送り終えた。パソコンでの復元を待っている。 */
+    data object WaitingComputer : RestoreStage
+    data object Done : RestoreStage
+
+    /** 失敗。`message` はコアの知らせ（なければ決まった文を出す）。 */
+    data class Failed(val message: String?) : RestoreStage
+
+    /** 進んでいる途中か（ふだんの問い合わせを止める）。 */
+    val active: Boolean get() = this !is None && this !is Done && this !is Failed
+}
+
+/** 復旧の備えを確かめる間隔（預け入れそのものは、承認の問い合わせのたびに見ている）。 */
+private const val GUARD_EVERY_MS = 20_000L
+
 sealed interface PairState {
     data object Unpaired : PairState
 
@@ -478,6 +521,14 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
     var busy by mutableStateOf(false)
         private set
 
+    /** 新しいパソコンへの復旧の段階。 */
+    var restore by mutableStateOf<RestoreStage>(RestoreStage.None)
+        private set
+
+    /** このスマートフォンが預かっている、パソコンの復旧の備え（まだ調べていなければ null）。 */
+    var guardStatus by mutableStateOf<RecoveryGuardStatus?>(null)
+        private set
+
     /** 承認の画面を出しているか（どの画面のボタンからでも開ける）。 */
     var sheet by mutableStateOf(false)
 
@@ -493,7 +544,10 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
     private var pollError: String? = null
 
     /** 検証用: 見本の状態を出す。パソコンには問い合わせない（確認用のビルドだけ）。 */
-    fun preview(next: PairState, items: List<PendingApproval> = emptyList(), note: String? = null, working: Boolean = false) {
+    fun preview(
+        next: PairState, items: List<PendingApproval> = emptyList(), note: String? = null, working: Boolean = false,
+        restoring: RestoreStage = RestoreStage.None, held: RecoveryGuardStatus? = null,
+    ) {
         if (!BuildConfig.DEBUG) return
         previewing = true
         stop()
@@ -501,6 +555,8 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
         pending = items
         message = note
         busy = working
+        restore = restoring
+        guardStatus = held
         sheet = true
     }
 
@@ -514,6 +570,8 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
     /** 前面にいる間だけ、パソコンに問い合わせる（アプリを閉じている間の通知は未対応）。 */
     fun start() {
         if (poller != null || device == null || previewing) return
+        // 前面に来たら、復旧の備えをすぐ確かめる。
+        guardDue = 0L
         poller = viewModelScope.launch {
             while (isActive) {
                 tick()
@@ -535,8 +593,64 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun <T> io(work: (ApprovalDevice) -> T): T = withContext(Dispatchers.IO) { work(device!!) }
 
+    /** 復旧の備えの受け取りを走らせているか。 */
+    private var guardSyncing = false
+
+    /** 次に復旧の備えを確かめる時刻（端末の起動からの経過時間）。 */
+    private var guardDue = 0L
+
+    /**
+     * 復旧の備えを受け取る（預け入れ・置き場所の手入れ・バックアップ）。本人確認は求めない。
+     * バックアップは大きいことがあるので、承認の問い合わせとは別に走らせる。
+     */
+    private fun syncGuard(force: Boolean = false) {
+        if (device == null || previewing || guardSyncing || restore.active) return
+        if (!force && SystemClock.elapsedRealtime() < guardDue) return
+        guardSyncing = true
+        guardDue = SystemClock.elapsedRealtime() + GUARD_EVERY_MS
+        val paired = state == PairState.Paired
+        viewModelScope.launch {
+            try {
+                guardStatus = io {
+                    if (paired) runCatching { it.syncRecoveryGuard() }
+                    it.recoveryGuardStatus()
+                }
+            } catch (e: Exception) {
+                // 次の機会に確かめ直す。
+            } finally {
+                guardSyncing = false
+            }
+        }
+    }
+
+    /** 新しいパソコンへの復旧の進み具合を確かめる。 */
+    private suspend fun tickRestore() {
+        val polling = restore is RestoreStage.Confirm || restore == RestoreStage.WaitingComputer
+        if (!polling) return
+        val phase = try { io { it.restorePhase() } } catch (e: Exception) { return }
+        // 確かめている間に、利用者が進めた・やめた。
+        if (restore !is RestoreStage.Confirm && restore != RestoreStage.WaitingComputer) return
+        when (phase) {
+            RestorePhase.DONE -> {
+                restore = RestoreStage.Done
+                state = PairState.Paired
+                pending = emptyList()
+                message = null
+                syncGuard(force = true)
+            }
+            RestorePhase.FAILED -> restore = RestoreStage.Failed(null)
+            RestorePhase.UNKNOWN -> restore = RestoreStage.Failed(str(R.string.restore_expired))
+            RestorePhase.WAITING, RestorePhase.SENDING, RestorePhase.RECEIVED -> {}
+        }
+    }
+
     private suspend fun tick() {
         if (device == null) return
+        if (restore.active) {
+            tickRestore()
+            return
+        }
+        syncGuard()
         when (val s = state) {
             PairState.Unpaired -> return
             is PairState.Pairing -> try {
@@ -544,6 +658,8 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
                     PairingPhase.CONFIRMED -> {
                         state = PairState.Paired
                         message = str(R.string.pair_done)
+                        // 登録の直後に、パソコンが復旧の備えを預けてくる。
+                        syncGuard(force = true)
                     }
                     PairingPhase.REJECTED -> {
                         state = PairState.Unpaired
@@ -577,8 +693,7 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
         if (device == null || busy) return
         busy = true
         message = null
-        val app = getApplication<Application>()
-        val name = Settings.Global.getString(app.contentResolver, Settings.Global.DEVICE_NAME) ?: Build.MODEL
+        val name = deviceName()
         viewModelScope.launch {
             try {
                 state = PairState.Pairing(io { it.beginPairing(code.trim(), name) })
@@ -588,6 +703,62 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
                 busy = false
             }
         }
+    }
+
+    private fun deviceName(): String {
+        val app = getApplication<Application>()
+        return Settings.Global.getString(app.contentResolver, Settings.Global.DEVICE_NAME) ?: Build.MODEL
+    }
+
+    /** 読み取ったパソコンの QR を、種類で振り分ける（登録か、新しいパソコンへの復旧か）。 */
+    fun scanned(code: String) {
+        if (scanKind(code) == ScanKind.RESTORE) beginRestore(code) else pair(code)
+    }
+
+    // 新しいパソコンへの復旧
+
+    fun beginRestore(code: String) {
+        if (device == null || busy || restore.active) return
+        busy = true
+        message = null
+        restore = RestoreStage.Joining
+        val name = deviceName()
+        viewModelScope.launch {
+            restore = try {
+                RestoreStage.Confirm(io { it.beginRestore(code.trim(), name) })
+            } catch (e: Exception) {
+                RestoreStage.Failed(text(e))
+            }
+            busy = false
+        }
+    }
+
+    /** 利用者が、番号がパソコンの画面と同じだと確かめた。本人確認（指紋・顔・画面ロック）はコアが求める。 */
+    fun confirmRestore() {
+        val stage = restore as? RestoreStage.Confirm ?: return
+        if (device == null || busy) return
+        busy = true
+        restore = RestoreStage.Sending(stage.sas)
+        viewModelScope.launch {
+            restore = try {
+                io { it.confirmRestore() }
+                RestoreStage.WaitingComputer
+            } catch (e: MobileException.Cancelled) {
+                // 本人確認を取り消しただけなら、番号の確認に戻る。
+                stage
+            } catch (e: Exception) {
+                RestoreStage.Failed(text(e))
+            }
+            busy = false
+        }
+    }
+
+    /** 復旧をやめる・結果の表示を閉じる。 */
+    fun endRestore() {
+        val wasActive = restore.active
+        restore = RestoreStage.None
+        if (previewing || device == null || !wasActive) return
+        viewModelScope.launch { runCatching { io { it.cancelRestore() } } }
     }
 
     fun approve(item: PendingApproval) = answer(item, approve = true)
@@ -618,6 +789,7 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
             state = PairState.Unpaired
             pending = emptyList()
             message = null
+            syncGuard(force = true)
         }
     }
 }

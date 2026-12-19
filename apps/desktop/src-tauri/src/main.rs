@@ -12,6 +12,7 @@ mod agent;
 mod approval;
 mod passkey_bridge;
 mod bridge;
+mod exchange;
 mod import;
 mod link;
 mod platform;
@@ -189,6 +190,9 @@ struct Status {
     unlock_wanted: Option<String>,
     /// 項目が変わった回数。増えたら、画面は一覧を読み直す（他の端末からの取り込みを含む）。
     items_rev: u64,
+    /// ほかのパスワードマネージャーから直接受け取ったものが、確かめ待ち。画面は移行の画面を開く。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    import_waiting: bool,
 }
 
 #[derive(Serialize)]
@@ -251,6 +255,7 @@ fn status(state: State<'_, AppState>) -> Status {
             unlock_wanted: state.unlock_wanted.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             mode: if ready { "shared" } else { "pairing" },
             items_rev: shared.changes(),
+            import_waiting: exchange::waiting(),
             // 分散モードでは、他の端末がバックアップの役割を持つ。
             backup: "off",
             backup_found: false,
@@ -272,6 +277,7 @@ fn status(state: State<'_, AppState>) -> Status {
         mode: if exists { "standard" } else { "none" },
         // 1 台だけの Vault は、この画面からしか変わらない（画面が自分で読み直す）。
         items_rev: 0,
+        import_waiting: exchange::waiting(),
         pairing: None,
         backup: *state.backup_state.lock().unwrap_or_else(|e| e.into_inner()),
         backup_found: !exists && state.backup_dir.as_deref().is_some_and(|dir| backup::newest_in_dir(dir).is_some()),
@@ -460,7 +466,27 @@ fn link_confirm(state: State<'_, AppState>) -> Result<(), String> {
             return Err(tr!("登録済みの端末の承認が得られませんでした。", "Your registered device didn't approve.").into());
         }
     }
-    link.host().confirm_pairing().map(|_| ()).map_err(|e| e.to_string())
+    let rec = link.host().confirm_pairing().map_err(|e| e.to_string())?;
+    // 新しく登録した端末が、復旧断片を預かる。復旧鍵を作り直して、端末の分を預かり箱に置く
+    // （前に預かっていた端末があれば、その断片は使えなくなる）。
+    link.designate(&rec.id);
+    rotate_for_phone(&state);
+    Ok(())
+}
+
+/// 復旧断片を預かる端末が替わった・いなくなったときに、復旧鍵を作り直して預け直す。
+/// 複数の端末で使うモードでは作り直せないので、何もしない。失敗しても端末の登録・失効は取り消さない
+/// （「復旧の備えがまだ」として画面に出て、やり直せる）。
+fn rotate_for_phone(state: &AppState) {
+    if state.shared().is_some() {
+        return;
+    }
+    if let Err(e) = replace_recovery(state) {
+        if let Some(dir) = state.vault_path.parent() {
+            kit::mark_pending(dir);
+        }
+        eprintln!("could not re-place the recovery shares: {e}");
+    }
 }
 
 #[tauri::command(async)]
@@ -479,7 +505,17 @@ fn link_revoke(state: State<'_, AppState>, id: String) -> Result<(), String> {
         return Err("locked".into());
     }
     let link = state.link().ok_or(tr!("端末が登録されていません。", "No devices are registered."))?;
-    link.host().revoke(&id).then_some(()).ok_or_else(|| tr!("その端末は登録されていません。", "That device isn't registered.").into())
+    let held_recovery = link.recovery_phone().is_some_and(|rec| rec.id == id);
+    if !link.host().revoke(&id) {
+        return Err(tr!("その端末は登録されていません。", "That device isn't registered.").into());
+    }
+    // 失効した端末が復旧断片を預かっていたら、残りの端末（なければ端末なし）で預け直す。
+    // 作り直すので、失効した端末に残っている断片は使えなくなる。
+    if held_recovery {
+        link.designate_latest();
+        rotate_for_phone(&state);
+    }
+    Ok(())
 }
 
 /// 拡張への入力に端末の署名を求めるか。求めない側へ変えるのは承認を弱めるので、端末の署名を要する。
@@ -507,15 +543,15 @@ fn link_set_fill_mode(state: State<'_, AppState>, needs_device: bool) -> Result<
     Ok(())
 }
 
-/// 復旧断片をどこに預けたかと、利用者が控える必要がある断片。
+/// 復旧断片をどこに預けたか。断片そのものは、どんな場合も画面へ渡さない。
 #[derive(Serialize)]
 struct RecoveryInfo {
-    /// 利用者が控える断片。空なら何も控えなくてよい。
-    manual: Vec<String>,
     /// 自動で預けた先の名前。
     stored_in: Vec<String>,
     /// "manual" | "single_cloud" | "two_clouds"
     tier: &'static str,
+    /// 復旧の備えの状態（[`RecoveryStatus::state`] と同じ）。
+    state: &'static str,
 }
 
 fn device_store(state: &AppState) -> Result<DeviceShareStore<PlatformKeys>, String> {
@@ -546,6 +582,14 @@ impl Account {
         match self {
             Account::Google => "googleconnection",
             Account::Microsoft => "microsoftconnection",
+        }
+    }
+
+    /// 置き場所の部品が返す名前（預け入れの記録と照らすのに使う）。
+    fn store_label(self) -> &'static str {
+        match self {
+            Account::Google => "Google アカウント",
+            Account::Microsoft => "Microsoft アカウント",
         }
     }
 
@@ -632,34 +676,74 @@ fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| scope.spawn(f).join().expect("worker thread panicked"))
 }
 
-/// 復旧断片を預ける。預けられなかった分だけを利用者に見せる。
+/// 直近の預け入れの結果（どこに何個置いたか）。秘密は含まない。設定の画面で、置き場所ごとの様子を出すのに使う。
+#[derive(Serialize, Deserialize, Default)]
+struct PlacedSummary {
+    vault_id: String,
+    /// 置き場所の名前（断片 1 個につき 1 つ。共通の部品が返す日本語のまま）。
+    stored_in: Vec<String>,
+    /// 置き切れなかった断片の数。
+    unplaced: usize,
+}
+
+const PLACED_FILE: &str = "recovery-places.json";
+
+fn placed_summary(state: &AppState) -> Option<PlacedSummary> {
+    let bytes = std::fs::read(state.vault_path.parent()?.join(PLACED_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// 自動テストだけが使う: 置き切れずに捨てた断片（Vault ごと）。製品では、どこにも残さない。
+#[cfg(test)]
+static DROPPED: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
+
+/// 復旧断片を預ける。置き場所は、このパソコン・登録したスマートフォン・クラウド。
+///
+/// 置き切れなかった断片は、利用者に渡さずに捨てる（控えさせない）。その場合は「復旧の備えが
+/// まだ」と覚えておき、スマートフォンの登録やクラウドの接続で置き場所が増えたときに、復旧鍵を
+/// 作り直して預け直す。
 fn place_shares(state: &AppState, vault_id: &str, shares: Vec<Zeroizing<String>>) -> Result<RecoveryInfo, String> {
     let device = device_store(state)?;
     let clouds = cloud_stores(state);
+    // 複数の端末で使うモードでは、復旧鍵を作り直せないので、スマートフォンには預けない（これまでどおり）。
+    let phone = state.link().filter(|_| state.shared().is_none()).map(|link| link.phone_store());
     let placed = off_runtime(|| {
-        let clouds = as_refs(&clouds);
+        // スマートフォンを先頭にする: スマートフォンとクラウドがあれば 1 個ずつ、スマートフォンだけなら 2 個。
+        let mut outside: Vec<&dyn ShareStore> = phone.iter().map(|p| p as &dyn ShareStore).collect();
+        outside.extend(as_refs(&clouds));
         let mut everywhere = vec![&device as &dyn ShareStore];
-        everywhere.extend(clouds.iter().copied());
+        everywhere.extend(outside.iter().copied());
         // 先に新しい断片を書き、うまく書けたあとで古いものを片付ける
         // （途中で止まっても、預け先が空にならないように）。
-        placement::replace(vault_id, shares, &device, &clouds, &everywhere)
+        placement::replace(vault_id, shares, &device, &outside, &everywhere)
     });
-    // 控える断片が残ったら、控えたと聞くまで覚えておく（画面を閉じても、あとで作り直して出せる）。
+    // スマートフォンの分を、ひとまとまりの預け入れとして見せる（次の問い合わせで渡る）。
+    if let Some(phone) = &phone {
+        phone.publish();
+    }
+    #[cfg(test)]
+    DROPPED.lock().unwrap_or_else(|e| e.into_inner()).push((vault_id.to_owned(), placed.manual.iter().map(|s| s.to_string()).collect()));
     if let Some(dir) = state.vault_path.parent() {
         if placed.manual.is_empty() {
             kit::clear_pending(dir);
         } else {
             kit::mark_pending(dir);
         }
+        let summary = PlacedSummary { vault_id: vault_id.to_owned(), stored_in: placed.stored_in.clone(), unplaced: placed.manual.len() };
+        if let Ok(json) = serde_json::to_vec(&summary) {
+            let _ = write_private(&dir.join(PLACED_FILE), &json);
+        }
     }
+    // 置き切れなかった断片は、ここで消える（Zeroizing）。
+    drop(placed.manual);
     Ok(RecoveryInfo {
-        manual: placed.manual.iter().map(|s| s.to_string()).collect(),
         stored_in: placed.stored_in.iter().map(|label| store_label(label)).collect(),
         tier: match placed.tier {
             Tier::Manual => "manual",
             Tier::SingleCloud => "single_cloud",
             Tier::TwoClouds => "two_clouds",
         },
+        state: recovery_status(state, false).state,
     })
 }
 
@@ -669,6 +753,7 @@ fn store_label(label: &str) -> String {
         "この端末" => "This device",
         "iCloud キーチェーン" => "iCloud Keychain",
         "この端末のキーチェーン" => "This device's keychain",
+        "登録したスマートフォン" => "Your registered phone",
         "Google アカウント" | "google" => "Google account",
         "Microsoft アカウント" | "microsoft" => "Microsoft account",
         _ => label,
@@ -676,12 +761,14 @@ fn store_label(label: &str) -> String {
     if i18n::is_ja() { label.to_owned() } else { english.to_owned() }
 }
 
-/// 預けてある復旧断片を集める。
+/// 預けてある復旧断片を集める（このパソコン、スマートフォンがまだ取りに来ていない分、クラウド）。
 fn collect_shares(state: &AppState, vault_id: &str) -> Result<Vec<Zeroizing<String>>, String> {
     let device = device_store(state)?;
     let clouds = cloud_stores(state);
+    let phone = state.link().map(|link| link.phone_store());
     Ok(off_runtime(|| {
         let mut everywhere = vec![&device as &dyn ShareStore];
+        everywhere.extend(phone.iter().map(|p| p as &dyn ShareStore));
         everywhere.extend(as_refs(&clouds));
         placement::collect(vault_id, &everywhere)
     }))
@@ -714,8 +801,115 @@ struct CloudStatus {
     overexposed: bool,
     /// 読めない項目の数（壊れた行）。
     damaged: usize,
-    /// 利用者が控える復旧断片があるのに、まだ控えていない。いま端末を失うと復旧できない。
-    unsaved: bool,
+    /// 復旧の備えの状態と、置き場所ごとの様子。
+    recovery: RecoveryStatus,
+}
+
+/// 復旧断片の置き場所 1 つ。
+#[derive(Serialize)]
+struct Place {
+    /// "device" | "phone" | "cloud"
+    kind: &'static str,
+    name: String,
+    /// "ok"（置いてある）| "waiting"（スマートフォンがまだ取りに来ていない）| "missing"（まだない）|
+    /// "unused"（つながっているが、いまは置いていない）
+    state: &'static str,
+    /// 置いてある断片の数。
+    shares: usize,
+}
+
+/// 復旧の備えの状態。
+#[derive(Serialize)]
+struct RecoveryStatus {
+    /// "ready"（備えができている）| "waiting_for_phone"（スマートフォンが断片をまだ受け取っていない。
+    /// スマートフォンのアプリを開けば済む）| "incomplete"（置き場所が足りない。いま端末を失うと復旧できない）
+    state: &'static str,
+    /// "incomplete" のとき、足りないもの: "phone"（スマートフォンの登録）| "cloud"（`missing_name` への接続）|
+    /// "retry"（預け直し）。ほかの状態では空。
+    missing: &'static str,
+    missing_name: String,
+    places: Vec<Place>,
+}
+
+/// 復旧の備えの状態だけを返す（"ready" | "waiting_for_phone" | "incomplete"）。画面が、スマートフォンの
+/// 受け取りを待っている間に、定期的に呼ぶ。
+#[tauri::command(async)]
+fn recovery_state(state: State<'_, AppState>) -> &'static str {
+    recovery_status(&state, false).state
+}
+
+/// 復旧の備えの状態を調べる。通信はしない（直近の預け入れの記録と、預かり箱の様子から決める）。
+/// `detail` が偽なら、状態だけを調べる（置き場所の一覧と、足りないクラウドの名前は空のまま）。
+fn recovery_status(state: &AppState, detail: bool) -> RecoveryStatus {
+    // 複数の端末で使うモードでは、鍵は端末に分かれている。ここでの知らせは出さない。
+    if state.shared().is_some() {
+        return RecoveryStatus { state: "ready", missing: "", missing_name: String::new(), places: Vec::new() };
+    }
+    // まだ Vault がなければ、備えるものもない。
+    if state.inner.lock().unwrap_or_else(|e| e.into_inner()).vault.is_none() && !DeviceVault::exists(&state.vault_path) {
+        return RecoveryStatus { state: "ready", missing: "", missing_name: String::new(), places: Vec::new() };
+    }
+    let summary = placed_summary(state);
+    let held = |label: &str| summary.as_ref().map_or(0, |s| s.stored_in.iter().filter(|l| l.as_str() == label).count());
+    let unplaced = state.vault_path.parent().is_some_and(kit::is_pending);
+    let link = state.link();
+    let phone = link.as_ref().and_then(|l| l.recovery_phone());
+    let outbox = link.as_ref().map(|l| l.outbox().status());
+    let delivered = outbox.as_ref().is_some_and(|o| o.delivered());
+    let waiting = outbox.as_ref().is_some_and(|o| o.pending > 0 && !o.unsettled);
+
+    let mut places = vec![Place {
+        kind: "device",
+        name: tr!("この{device}", "This {device}", device = platform::DEVICE),
+        state: if summary.is_none() || held("この端末") > 0 { "ok" } else { "missing" },
+        shares: held("この端末"),
+    }];
+    places.push(match &phone {
+        Some(rec) => Place {
+            kind: "phone",
+            name: rec.name.clone(),
+            state: if delivered { "ok" } else { "waiting" },
+            shares: held("登録したスマートフォン"),
+        },
+        None => Place { kind: "phone", name: tr!("スマートフォン", "Phone").to_string(), state: "missing", shares: 0 },
+    });
+    let mut clouds: Vec<(String, &str)> = Vec::new();
+    if detail {
+        if icloud_keychain_available() {
+            clouds.push((store_label("iCloud キーチェーン"), "iCloud キーチェーン"));
+        }
+        for account in Account::ALL {
+            if account.configured() && saved_token(state, account).is_some() {
+                clouds.push((account.name().to_owned(), account.store_label()));
+            }
+        }
+    }
+    let unused_cloud = clouds.iter().find(|(_, label)| held(label) == 0).map(|(name, _)| name.clone());
+    if clouds.is_empty() {
+        places.push(Place { kind: "cloud", name: tr!("クラウド", "Cloud").to_string(), state: "missing", shares: 0 });
+    }
+    for (name, label) in &clouds {
+        places.push(Place { kind: "cloud", name: name.clone(), state: if held(label) > 0 { "ok" } else { "unused" }, shares: held(label) });
+    }
+
+    let (state_name, missing, missing_name) = if unplaced {
+        match (&phone, unused_cloud) {
+            (None, _) => ("incomplete", "phone", String::new()),
+            // スマートフォンがあるのに置き切れなかった: つないであるクラウドに書けなかった。
+            (Some(_), Some(name)) => ("incomplete", "cloud", name),
+            (Some(_), None) => ("incomplete", "retry", String::new()),
+        }
+    } else if phone.is_some() && !delivered {
+        if waiting {
+            ("waiting_for_phone", "", String::new())
+        } else {
+            // スマートフォン宛ての預け入れが、まだ出せていない（途中で止まった）。
+            ("incomplete", "retry", String::new())
+        }
+    } else {
+        ("ready", "", String::new())
+    };
+    RecoveryStatus { state: state_name, missing, missing_name, places }
 }
 
 /// 解錠のあとの点検の結果。施錠で消す。
@@ -744,6 +938,14 @@ fn check_health<R: Runtime>(app: &AppHandle<R>) {
         let mut everywhere = vec![&device as &dyn ShareStore];
         everywhere.extend(as_refs(&clouds));
         OVEREXPOSED.store(!placement::overexposed(&vault_id, &everywhere).is_empty(), Ordering::SeqCst);
+        // 登録したスマートフォンがあるのに、そのスマートフォン宛ての預け入れが出ていない
+        // （以前の版で登録した・預け直しの途中でアプリが終了した）なら、預け直す。
+        if let Some(link) = state.link().filter(|l| l.recovery_phone().is_some()) {
+            let outbox = link.outbox().status();
+            if outbox.unsettled || (!outbox.delivered() && outbox.pending == 0) {
+                rotate_for_phone(&state);
+            }
+        }
     });
 }
 
@@ -803,42 +1005,8 @@ fn cloud_status(state: State<'_, AppState>) -> CloudStatus {
             .collect(),
         overexposed: OVEREXPOSED.load(Ordering::SeqCst),
         damaged: DAMAGED.load(Ordering::SeqCst),
-        unsaved: state.shared().is_none() && state.vault_path.parent().is_some_and(kit::is_pending),
+        recovery: recovery_status(&state, true),
     }
-}
-
-/// 利用者が、復旧断片を控えたと答えた。
-#[tauri::command(async)]
-fn confirm_recovery(state: State<'_, AppState>) {
-    if let Some(dir) = state.vault_path.parent() {
-        kit::clear_pending(dir);
-    }
-}
-
-/// 復旧キット（控える断片をまとめた文章）を、利用者が選んだ場所にファイルとして保存する。
-/// 保存できたら「控えた」ものとして扱う。保存先を選ばずに閉じたら、偽を返す。
-#[tauri::command(async, rename_all = "snake_case")]
-fn save_recovery_kit<R: Runtime>(
-    app: AppHandle<R>,
-    state: State<'_, AppState>,
-    manual: Vec<String>,
-    stored_in: Vec<String>,
-) -> Result<bool, String> {
-    use tauri_plugin_dialog::DialogExt;
-    let manual: Vec<String> = manual.into_iter().filter(|s| !kit::find_shares(s).is_empty()).collect();
-    if manual.is_empty() {
-        return Err(tr!("保存する復旧断片がありません。", "There are no recovery shares to save.").into());
-    }
-    let text = kit::text(&manual, &stored_in, i18n::is_ja());
-    let name = tr!("NoHack-復旧キット.txt", "NoHack-recovery-kit.txt");
-    let Some(chosen) = app.dialog().file().set_file_name(name).add_filter("Text", &["txt"]).blocking_save_file() else {
-        return Ok(false);
-    };
-    let path = chosen.into_path().map_err(|_| tr!("その場所には保存できません。", "Can't save to that location.").to_string())?;
-    write_private(&path, text.as_bytes())
-        .map_err(|_| tr!("復旧キットを保存できませんでした。", "Couldn't save the recovery kit.").to_string())?;
-    confirm_recovery(state);
-    Ok(true)
 }
 
 /// 本人だけが読めるファイルとして書く（Unix）。
@@ -856,13 +1024,8 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// 復旧断片をコピーする。パスワードと同じ扱い（履歴に残さず、一定時間後に消す）。
-#[tauri::command(async, rename_all = "snake_case")]
-fn copy_recovery<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, text: String) -> Result<(), String> {
-    copy_secret(app, &state, Zeroizing::new(text))
-}
-
-/// 利用者が入力した文字から、復旧断片を拾う。復旧キットの文章をそのまま貼り付けてもよい。
+/// 渡された文字から、復旧断片を拾う。以前の版で保存した復旧キットの文章をそのまま渡してもよい。
+/// いまの画面は断片の入力を求めないが、以前に保存したキットを使えるように、コマンドの引数は残してある。
 /// 断片として読めない入力は、そのまま残す（「書き間違い」の失敗として知らせるため）。
 fn typed_shares(inputs: Vec<String>) -> Vec<Zeroizing<String>> {
     let mut shares: Vec<Zeroizing<String>> = Vec::new();
@@ -883,13 +1046,6 @@ fn typed_shares(inputs: Vec<String>) -> Vec<Zeroizing<String>> {
 /// 同意を行う。
 #[tauri::command(async)]
 fn cloud_connect(state: State<'_, AppState>, account: Account) -> Result<RecoveryInfo, String> {
-    let unconfigured = || {
-        tr!(
-            "このビルドでは {name} への接続が設定されていません。",
-            "This build isn't set up to connect to a {name}.",
-            name = account.name()
-        )
-    };
     if state.shared().is_some() {
         return Err(tr!(
             "複数の端末で使うモードでは、クラウドのアカウントへの接続は使いません。",
@@ -899,6 +1055,30 @@ fn cloud_connect(state: State<'_, AppState>, account: Account) -> Result<Recover
     }
     // 先に解錠を確かめる（サインインの後で失敗させない）。
     with_vault(&state, |_| Ok(()))?;
+    connect_account(&state, account)?;
+    drop(state.lock());
+    replace_recovery(&state)
+}
+
+/// 「スマートフォンから復旧」の途中で、復旧断片を預けてあるアカウントに接続する。まだ Vault がない
+/// ので、接続の情報を保存するだけ（復旧のときに、そのアカウントにある断片を読む）。
+#[tauri::command(async)]
+fn cloud_connect_for_restore(state: State<'_, AppState>, account: Account) -> Result<(), String> {
+    if state.shared().is_some() || DeviceVault::exists(&state.vault_path) {
+        return Err(tr!("この {device} には既に Vault があります。", "This {device} already has a vault.", device = platform::DEVICE));
+    }
+    connect_account(&state, account)
+}
+
+/// アカウントにサインインして、接続の情報（更新用のトークン）を封印して保存する。
+fn connect_account(state: &AppState, account: Account) -> Result<(), String> {
+    let unconfigured = || {
+        tr!(
+            "このビルドでは {name} への接続が設定されていません。",
+            "This build isn't set up to connect to a {name}.",
+            name = account.name()
+        )
+    };
     let sign_in = match account {
         Account::Google => cloud_google::sign_in(&google_client().ok_or_else(unconfigured)?, &Default::default()),
         Account::Microsoft => cloud_microsoft::sign_in(&microsoft_client_id().ok_or_else(unconfigured)?, &Default::default()),
@@ -911,11 +1091,9 @@ fn cloud_connect(state: State<'_, AppState>, account: Account) -> Result<Recover
             name = account.name()
         )
     })?;
-    device_store(&state)?
+    device_store(state)?
         .put(account.token_name(), 0, &token)
-        .map_err(|_| tr!("接続の情報を保存できませんでした。", "Couldn't save the connection.").to_string())?;
-    drop(state.lock());
-    replace_recovery(&state)
+        .map_err(|_| tr!("接続の情報を保存できませんでした。", "Couldn't save the connection.").to_string())
 }
 
 fn finish_in_browser(sign_in: SignIn) -> Result<Zeroizing<String>, cloud_oauth::OAuthError> {
@@ -947,12 +1125,22 @@ fn cloud_disconnect(state: State<'_, AppState>, account: Account) -> Result<Reco
 }
 
 /// バックアップを作り直す。Vault が変わるたびに呼ぶ。失敗しても操作は止めず、状態に記録する。
+///
+/// 同じものを、登録したスマートフォンにも写す（スマートフォンが次に問い合わせてきたときに渡る）。
+/// このパソコンを失ったときに、Vault のデータをスマートフォンから戻せるようにするため。
 fn backup_now(state: &AppState) {
-    let Some(dir) = &state.backup_dir else { return };
+    let link = state.link().filter(|_| state.shared().is_none());
+    if state.backup_dir.is_none() && link.is_none() {
+        return;
+    }
     let exported = {
         let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.vault.as_ref().and_then(|v| Some((v.vault_id().to_owned(), v.export_backup().ok()?)))
     };
+    if let (Some(link), Some((vault_id, bytes))) = (&link, &exported) {
+        link.set_phone_backup(vault_id, bytes);
+    }
+    let Some(dir) = &state.backup_dir else { return };
     let ok = exported.is_some_and(|(vault_id, bytes)| backup::write_to_dir(dir, &vault_id, &bytes).is_ok());
     *state.backup_state.lock().unwrap_or_else(|e| e.into_inner()) = if ok { "ok" } else { "failed" };
 }
@@ -997,6 +1185,95 @@ fn restore_backup(state: State<'_, AppState>, shares: Vec<String>) -> Result<Rec
     let Some(((vault, new_shares), vault_id)) = restored else { return Err(first_error.unwrap_or_default()) };
     state.lock().vault = Some(vault);
     let info = place_shares(&state, &vault_id, new_shares)?;
+    // 復元後は鍵が変わっているので、バックアップも作り直す。
+    backup_now(&state);
+    Ok(info)
+}
+
+/// 「スマートフォンから復旧」を始める。まだ Vault のないパソコンで、QR を出す。
+#[tauri::command(async)]
+fn restore_phone_start(state: State<'_, AppState>) -> Result<PairingOffer, String> {
+    if state.shared().is_some() || DeviceVault::exists(&state.vault_path) {
+        return Err(tr!("この {device} には既に Vault があります。", "This {device} already has a vault.", device = platform::DEVICE));
+    }
+    let link = state.ensure_link()?;
+    let code = link.host().start_restore();
+    Ok(PairingOffer { qr_svg: link::qr_svg(&code), code })
+}
+
+#[derive(Serialize)]
+struct RestoreProgress {
+    /// スマートフォンが名乗った名前（信用しない。確認コードで確かめる）。
+    phone_name: Option<String>,
+    /// スマートフォンが参加したら、6 桁の確認コード。
+    sas: Option<String>,
+    /// スマートフォンから、復旧の材料を全部受け取った。
+    received: bool,
+}
+
+/// 「スマートフォンから復旧」の進み具合。始まっていなければ（期限切れを含む）None。
+#[tauri::command(async)]
+fn restore_phone_status(state: State<'_, AppState>) -> Option<RestoreProgress> {
+    let view = state.link()?.host().restore_view()?;
+    Some(RestoreProgress { phone_name: view.phone_name, sas: view.sas, received: view.received })
+}
+
+#[tauri::command(async)]
+fn restore_phone_cancel(state: State<'_, AppState>) {
+    if let Some(link) = state.link() {
+        link.host().cancel_restore();
+    }
+}
+
+/// スマートフォンから受け取った復旧断片とバックアップで、このパソコンに Vault を復元する。
+///
+/// 利用者が、このパソコンの画面でも 6 桁の一致を確かめて押したときに呼ぶ（QR を盗み見た別の端末が
+/// 先に参加して、偽の Vault を送り込むのを防ぐ）。スマートフォンの断片で足りなければ、つないである
+/// クラウドの断片も使う。復元できたら、そのスマートフォンを登録済みにして、新しい復旧断片を預け直す。
+#[tauri::command(async)]
+fn restore_from_phone(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
+    if state.shared().is_some() || DeviceVault::exists(&state.vault_path) {
+        return Err(tr!("この {device} には既に Vault があります。", "This {device} already has a vault.", device = platform::DEVICE));
+    }
+    let not_started = || tr!("復旧が始まっていません。QR を出し直してください。", "The restore hasn't started. Show the QR code again.").to_string();
+    let link = state.link().ok_or_else(not_started)?;
+    if link.host().restore_view().is_none() {
+        return Err(not_started());
+    }
+    let payload = link.host().restore_payload().ok_or(tr!(
+        "スマートフォンからまだ届いていません。スマートフォンで 6 桁を確かめて、送信してください。",
+        "Nothing has arrived from your phone yet. Check the 6 digits on your phone and send."
+    ))?;
+    let mut shares = payload.shares.clone();
+    shares.extend(collect_shares(&state, &payload.vault_id)?);
+    let refs: Vec<&str> = shares.iter().map(|s| s.as_str()).collect();
+    let restored = Vault::restore_from_backup(&state.vault_path, provider()?, &payload.backup, &refs, state.protection, &mut OsRng);
+    let (vault, new_shares) = restored.map_err(|e| match e {
+        // スマートフォンには 1 個しかなく、残りはクラウドにある。
+        VaultError::Recovery(RecoveryError::NotEnoughShares { .. }) => {
+            if cfg!(target_os = "macos") {
+                tr!(
+                    "スマートフォンにあった復旧断片だけでは足りません。残りはクラウドにあります。iCloud キーチェーンが有効か確かめるか、下のアカウントに接続してから、もう一度「復元する」を押してください。",
+                    "The recovery share on your phone isn't enough on its own; the rest is in your cloud. Check that iCloud Keychain is on, or connect an account below, then click Restore again."
+                )
+                .to_string()
+            } else {
+                tr!(
+                    "スマートフォンにあった復旧断片だけでは足りません。残りはクラウドにあります。先に下のアカウントに接続してから、もう一度「復元する」を押してください。",
+                    "The recovery share on your phone isn't enough on its own; the rest is in your cloud. Connect an account below first, then click Restore again."
+                )
+                .to_string()
+            }
+        }
+        other => message(other),
+    })?;
+    state.lock().vault = Some(vault);
+    // 送ってきたスマートフォンを、このパソコンの登録済みの端末にして、復旧断片を預かる端末にする。
+    match link.host().finish_restore() {
+        Ok(rec) => link.designate(&rec.id),
+        Err(e) => eprintln!("the phone could not be registered after the restore: {e}"),
+    }
+    let info = place_shares(&state, &payload.vault_id, new_shares)?;
     // 復元後は鍵が変わっているので、バックアップも作り直す。
     backup_now(&state);
     Ok(info)
@@ -1180,29 +1457,89 @@ fn save_item<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, id: Opti
 /// 他のパスワードマネージャーの書き出しファイルを読み、取り込む前の確認に見せる。
 #[tauri::command(async, rename_all = "snake_case")]
 fn import_preview(state: State<'_, AppState>, data: Vec<u8>) -> Result<import::Preview, String> {
-    let existing = match state.shared_ready() {
-        Some(shared) => {
-            drop(state.lock());
-            shared.list()?
-        }
-        None => with_vault(&state, |v| v.list())?,
-    };
-    import::preview(data, &existing)
+    preview_import(&state, data)
 }
 
-/// 確かめた項目を保存する。保存した数を返す。
+/// ほかのパスワードマネージャーから直接受け取ったものを、確かめ待ちにする（[`exchange`]）。
 #[tauri::command(async, rename_all = "snake_case")]
-fn import_commit<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, include_duplicates: bool) -> Result<usize, String> {
-    let items = import::take(include_duplicates)?;
+fn import_received(state: State<'_, AppState>) -> Result<import::Preview, String> {
+    match exchange::take() {
+        None => Err(tr!("受け取ったデータがありません。前のアプリから、もう一度書き出してください。", "Nothing was received. Export again from your previous app.").into()),
+        Some(Err(message)) => Err(message),
+        Some(Ok(data)) => preview_import(&state, data.to_vec()),
+    }
+}
+
+fn preview_import(state: &AppState, data: Vec<u8>) -> Result<import::Preview, String> {
     if let Some(shared) = state.shared_ready() {
         drop(state.lock());
-        return shared.import_items(&items);
+        // 共有の Vault は、他の端末に頼まないと中身を読めないので、サイトとユーザー名だけで比べる。
+        let current: Vec<_> = shared
+            .list()?
+            .into_iter()
+            .map(|i| importer::merge::Current { id: i.id, url: i.url, username: i.username, title: i.title, secret: None })
+            .collect();
+        return import::preview(data, &current, false);
+    }
+    let current = with_vault(state, |v| {
+        v.list()?
+            .into_iter()
+            .map(|i| {
+                let s = v.reveal(&i.id)?;
+                Ok(importer::merge::Current {
+                    secret: Some(importer::merge::CurrentSecret {
+                        password: zeroize::Zeroizing::new(s.password.clone()),
+                        notes: zeroize::Zeroizing::new(s.notes.clone()),
+                        totp: zeroize::Zeroizing::new(s.totp.clone()),
+                        passkey_ids: s.passkeys.iter().map(|p| p.credential_id.clone()).collect(),
+                    }),
+                    id: i.id,
+                    url: i.url,
+                    username: i.username,
+                    title: i.title,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    import::preview(data, &current, true)
+}
+
+/// 確かめた項目を保存する。`conflicts` は、パスワードが食い違う項目（と、中身を比べられない一致）の扱い。
+/// 足した・書き換えた項目の数を返す。
+#[tauri::command(async, rename_all = "snake_case")]
+fn import_commit<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, conflicts: importer::merge::Choice) -> Result<usize, String> {
+    use importer::merge::Step;
+    let planned = import::take()?;
+    if let Some(shared) = state.shared_ready() {
+        drop(state.lock());
+        return shared.import_planned(&planned, conflicts);
     }
     let saved = with_vault(&state, |v| {
-        for item in &items {
-            v.add(item, &mut OsRng)?;
+        let mut saved = 0;
+        for p in &planned {
+            match p.step(conflicts) {
+                Step::Add(item, passkeys) => {
+                    let id = v.add(item, &mut OsRng)?;
+                    for pk in passkeys {
+                        v.add_passkey(&id, pk.clone(), &mut OsRng)?;
+                    }
+                }
+                Step::Update(id, item, passkeys) => {
+                    v.update(id, item, &mut OsRng)?;
+                    for pk in passkeys {
+                        v.add_passkey(id, pk.clone(), &mut OsRng)?;
+                    }
+                }
+                Step::AddPasskeys(id, passkeys) => {
+                    for pk in passkeys {
+                        v.add_passkey(id, pk.clone(), &mut OsRng)?;
+                    }
+                }
+                Step::Skip => continue,
+            }
+            saved += 1;
         }
-        Ok(items.len())
+        Ok(saved)
     });
     if saved.is_ok() {
         backup_now(&state);
@@ -1472,18 +1809,22 @@ fn vault_path(app: &AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
 fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder.invoke_handler(tauri::generate_handler![
         import_preview,
+        import_received,
         import_commit,
         import_cancel,
         status,
         touch,
         answer_approval,
         cloud_status,
+        recovery_state,
         delete_damaged,
         refresh_recovery,
-        confirm_recovery,
-        save_recovery_kit,
-        copy_recovery,
         cloud_connect,
+        cloud_connect_for_restore,
+        restore_phone_start,
+        restore_phone_status,
+        restore_phone_cancel,
+        restore_from_phone,
         cloud_disconnect,
         restore_backup,
         shared_start,
@@ -1561,7 +1902,6 @@ fn main() {
     }
     with_commands(builder)
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_dialog::init())
         .manage(updates::Updates::default())
         .setup(|app| {
             // Dock には出さず、メニューバーにだけ常駐する。
@@ -1569,6 +1909,16 @@ fn main() {
             #[cfg(target_os = "macos")]
             if std::env::var_os("NOHACK_SHOW_IN_DOCK").is_none() {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
+
+            // ほかのパスワードマネージャーからの直接の受け取り。受け取ったらウィンドウを出す
+            // （画面は状態を見て移行の画面を開く）。
+            {
+                let handle = app.handle().clone();
+                exchange::install(move || {
+                    let handle2 = handle.clone();
+                    let _ = handle.run_on_main_thread(move || show_main(&handle2));
+                });
             }
 
             let state = AppState {
@@ -1771,6 +2121,20 @@ fn main() {
 /// クリップボードに書き込むコマンドは、利用者のクリップボードを壊さないよう呼ばない。
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    /// 検証用の受け取りデータ（CXF）。パスキーの鍵は固定の値から作る。
+    fn cxf_sample_for_test() -> Vec<u8> {
+        use base64::Engine;
+        use p256::pkcs8::EncodePrivateKey;
+        let key = p256::SecretKey::from_slice(&[5u8; 32]).unwrap();
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.to_pkcs8_der().unwrap().as_bytes());
+        format!(
+            r#"{{"version":{{"major":1,"minor":0}},"exporterRpId":"com.example.pm","exporterDisplayName":"Example PM","timestamp":1765000000,
+            "accounts":[{{"id":"AQ","username":"u","email":"e","collections":[],"items":[{{"id":"Ag","title":"Passkey Site","scope":{{"urls":["https://passkey.example"],"androidApps":[]}},
+            "credentials":[{{"type":"passkey","credentialId":"q83vEjRWeJA","rpId":"passkey.example","username":"demo","userDisplayName":"Demo","userHandle":"ZGVtbw","key":"{key}"}}]}}]}}]}}"#
+        )
+        .into_bytes()
+    }
+
     use super::*;
     use serde::de::DeserializeOwned;
     use serde_json::{json, Value};
@@ -1795,6 +2159,13 @@ mod tests {
             Ok(body) => Ok(body.deserialize::<T>().expect("response shape")),
             Err(e) => Err(e.as_str().unwrap_or("non-string error").to_owned()),
         }
+    }
+
+    /// 直近の預け入れで、置き切れずに捨てた復旧断片（自動テストだけが見られる。製品では、どこにも残らない）。
+    /// 端末を失った利用者が、以前の版で保存した復旧キットを持っている場合の検査に使う。
+    fn dropped(dir: &std::path::Path) -> Vec<String> {
+        let vault_id = DeviceVault::stored_vault_id(&dir.join("vault.db")).expect("a vault");
+        DROPPED.lock().unwrap().iter().rev().find(|(id, _)| *id == vault_id).map(|(_, shares)| shares.clone()).unwrap_or_default()
     }
 
     #[test]
@@ -1827,16 +2198,24 @@ mod tests {
         let status: Value = call(&w, "status", json!({})).unwrap();
         assert_eq!(status, json!({ "exists": false, "unlocked": false, "approval": null, "link": { "strict": false, "devices": 0 }, "mode": "none", "pairing": null, "backup": "off", "backup_found": false, "items_rev": 0 }));
 
-        // 作成すると復旧断片が 3 個返り、解錠済みになる
-        // 作成すると、復旧断片 3 個のうち 1 個は端末に預けられ、控えるのは 2 個になる
+        // 作成すると、復旧断片 3 個のうち 1 個はこの端末に預けられる。残りの 2 個は置き場所がまだないが、
+        // 利用者には渡さない（画面への応答に、断片は入っていない）。
         let info: Value = call(&w, "create_vault", json!({})).unwrap();
-        assert_eq!((info["tier"].as_str(), info["stored_in"].clone()), (Some("manual"), json!(["この端末"])));
-        let shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
+        assert_eq!(info, json!({ "stored_in": ["この端末"], "tier": "manual", "state": "incomplete" }));
+        let shares = dropped(&dir);
         assert_eq!(shares.len(), 2);
-        // 控える断片があるうちは「まだ控えていない」と覚えている。控えたと答えると消える。
-        assert_eq!(call::<Value>(&w, "cloud_status", json!({})).unwrap()["unsaved"], true);
-        call::<()>(&w, "confirm_recovery", json!({})).unwrap();
-        assert_eq!(call::<Value>(&w, "cloud_status", json!({})).unwrap()["unsaved"], false);
+        // 置き場所が足りない間は「復旧の備えがまだ」で、足りないのはスマートフォンの登録。
+        let cloud: Value = call(&w, "cloud_status", json!({})).unwrap();
+        assert_eq!((cloud["recovery"]["state"].as_str(), cloud["recovery"]["missing"].as_str()), (Some("incomplete"), Some("phone")));
+        assert_eq!(call::<String>(&w, "recovery_state", json!({})).unwrap(), "incomplete");
+        assert!(!cloud.to_string().contains("nhr1-"));
+        let places = cloud["recovery"]["places"].as_array().unwrap();
+        let states: Vec<(&str, &str)> = places.iter().map(|p| (p["kind"].as_str().unwrap(), p["state"].as_str().unwrap())).collect();
+        assert_eq!(states, [("device", "ok"), ("phone", "missing"), ("cloud", "missing")]);
+        // 断片を見せる・保存する・コピーするコマンドは、もうない。
+        for gone in ["confirm_recovery", "save_recovery_kit", "copy_recovery"] {
+            assert!(call::<Value>(&w, gone, json!({ "manual": [], "stored_in": [], "text": "" })).is_err(), "{gone}");
+        }
         let status: Value = call(&w, "status", json!({})).unwrap();
         assert_eq!(status, json!({ "exists": true, "unlocked": true, "approval": null, "link": { "strict": false, "devices": 0 }, "mode": "standard", "pairing": null, "backup": "off", "backup_found": false, "items_rev": 0 }));
 
@@ -1851,20 +2230,47 @@ mod tests {
         assert!(!items[0].to_string().contains("first-password"));
         let id = items[0]["id"].as_str().unwrap().to_owned();
 
-        // 移行: 既にある項目（GitHub・tester）は既定で取り込まず、新しい項目だけを保存する。
-        // 確かめの結果にパスワードは含まれない。
+        // 移行: 既にある項目（GitHub・tester）はパスワードが違うので食い違いになる。「今のまま」を選ぶと
+        // 新しい項目だけが保存される。確かめの結果にパスワードは含まれない。
         let export = b"name,url,username,password,note\nGitHub,https://www.github.com/,tester,other,\nShop,https://shop.example,alice,secret-shop,\n";
         let preview: Value = call(&w, "import_preview", json!({ "data": export.to_vec() })).unwrap();
-        assert_eq!((preview["source"].as_str(), preview["total"].as_u64(), preview["duplicates"].as_u64()), (Some("chrome"), Some(2), Some(1)));
-        assert!(!preview.to_string().contains("secret-shop"));
-        assert_eq!(call::<usize>(&w, "import_commit", json!({ "include_duplicates": false })).unwrap(), 1);
+        assert_eq!(
+            (preview["source"].as_str(), preview["total"].as_u64(), preview["new"].as_u64(), preview["conflict"].as_u64()),
+            (Some("chrome"), Some(2), Some(1), Some(1))
+        );
+        assert_eq!(preview["samples"][0]["status"], "conflict");
+        assert!(!preview.to_string().contains("secret-shop") && !preview.to_string().contains("other"));
+        assert_eq!(call::<usize>(&w, "import_commit", json!({ "conflicts": "keep_current" })).unwrap(), 1);
         let after: Vec<Value> = call(&w, "list_items", json!({})).unwrap();
         assert_eq!(after.len(), 2);
         // 確かめ待ちは 1 回で使い切る。
-        assert!(call::<usize>(&w, "import_commit", json!({ "include_duplicates": true })).is_err());
+        assert!(call::<usize>(&w, "import_commit", json!({ "conflicts": "keep_both" })).is_err());
         assert!(call::<Value>(&w, "import_preview", json!({ "data": b"hello".to_vec() })).is_err());
+        // 同じファイルをもう一度: Shop は変わらない、GitHub は食い違いのまま。メモだけ違えば足す。
+        let again = b"name,url,username,password,note\nShop,https://shop.example,alice,secret-shop,from old manager\n";
+        let preview: Value = call(&w, "import_preview", json!({ "data": again.to_vec() })).unwrap();
+        assert_eq!(preview["update"].as_u64(), Some(1));
+        assert_eq!(call::<usize>(&w, "import_commit", json!({ "conflicts": "keep_both" })).unwrap(), 1);
         let shop = after.iter().find(|i| i["title"] == "Shop").unwrap()["id"].as_str().unwrap().to_owned();
+        let (pw, memo): (String, String) = call(&w, "reveal_item", json!({ "id": shop })).unwrap();
+        assert_eq!((pw.as_str(), memo.as_str()), ("secret-shop", "Chrome / Edge / Brave から: from old manager"));
+        assert_eq!(call::<Vec<Value>>(&w, "list_items", json!({})).unwrap().len(), 2);
         call::<()>(&w, "delete_item", json!({ "id": shop })).unwrap();
+
+        // 直接の受け取り（macOS の Credential Exchange）: 受け取ると状態が知らせ、確認と保存はファイルと同じ。
+        // パスキーは秘密鍵ごと保存され、署名に使える。
+        assert!(call::<Value>(&w, "status", json!({})).unwrap().get("import_waiting").is_none());
+        exchange::receive_for_test(&cxf_sample_for_test());
+        assert_eq!(call::<Value>(&w, "status", json!({})).unwrap()["import_waiting"], true);
+        let preview: Value = call(&w, "import_received", json!({})).unwrap();
+        assert_eq!((preview["source"].as_str(), preview["source_label"].as_str()), (Some("exchange"), Some("Example PM")));
+        assert_eq!((preview["new"].as_u64(), preview["passkeys"].as_u64()), (Some(1), Some(1)));
+        assert!(call::<Value>(&w, "status", json!({})).unwrap().get("import_waiting").is_none());
+        assert_eq!(call::<usize>(&w, "import_commit", json!({ "conflicts": "keep_both" })).unwrap(), 1);
+        let received = call::<Vec<Value>>(&w, "list_items", json!({})).unwrap().into_iter().find(|i| i["title"] == "Passkey Site").unwrap();
+        assert_eq!(received["has_passkey"], true);
+        call::<()>(&w, "delete_item", json!({ "id": received["id"].as_str().unwrap() })).unwrap();
+        assert!(call::<Value>(&w, "import_received", json!({})).is_err());
 
         // 表示 → 編集（パスワード欄が空なら既存のものを保つ）
         let (password, notes): (String, String) = call(&w, "reveal_item", json!({ "id": id })).unwrap();
@@ -1881,12 +2287,14 @@ mod tests {
         call::<()>(&w, "unlock", json!({})).unwrap();
         assert_eq!(call::<Vec<Value>>(&w, "list_items", json!({})).unwrap().len(), 1);
 
-        // 復旧（この端末に預けた断片が残っている場合）: 控えた断片 1 個を入れるだけでよい
+        // 復旧（この端末に預けた断片が残っている場合）: 以前の版で保存した断片が 1 個あれば足りる
+        // （いまの画面は断片を尋ねないが、コマンドは受け付ける）。
         call::<()>(&w, "lock", json!({})).unwrap();
         let typo = call::<Value>(&w, "recover", json!({ "shares": ["nhr1-1-zz"] }));
         assert!(typo.unwrap_err().contains("形式"));
         let info: Value = call(&w, "recover", json!({ "shares": [shares[0]] })).unwrap();
-        let new_shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
+        assert!(info.get("manual").is_none() && !info.to_string().contains("nhr1-"));
+        let new_shares = dropped(&dir);
         assert_eq!(new_shares.len(), 2);
         assert!(new_shares.iter().all(|s| !shares.contains(s)), "古い断片は作り直される");
         let (password, _): (String, String) = call(&w, "reveal_item", json!({ "id": id })).unwrap();
@@ -1905,9 +2313,10 @@ mod tests {
         // 復旧キットの文章を、1 つの欄にそのまま貼り付けてよい（1 行の欄では改行が消える）。
         let kit_text = kit::text(&new_shares, &["この端末".to_owned()], true).replace('\n', "");
         let info: Value = call(&w, "recover", json!({ "shares": [kit_text, ""] })).unwrap();
-        assert_eq!(info["manual"].as_array().unwrap().len(), 2);
-        // 復旧で断片が作り直されたので、また「まだ控えていない」になる。
-        assert_eq!(call::<Value>(&w, "cloud_status", json!({})).unwrap()["unsaved"], true);
+        assert_eq!(info["state"], "incomplete");
+        assert_eq!(dropped(&dir).len(), 2);
+        // 復旧で断片が作り直され、置き場所はまだ足りないまま。
+        assert_eq!(call::<Value>(&w, "cloud_status", json!({})).unwrap()["recovery"]["state"], "incomplete");
         let (password, _): (String, String) = call(&w, "reveal_item", json!({ "id": id })).unwrap();
         assert_eq!(password, "first-password");
         call::<()>(&w, "lock", json!({})).unwrap();
@@ -2017,8 +2426,9 @@ mod tests {
         assert_eq!(status(&a)["pairing"]["approved"]["can_create"], true);
         assert_eq!(status(&b)["pairing"]["approved"]["can_create"], false);
         let info: Value = call(&a, "shared_create", json!({})).unwrap();
-        let shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
-        assert_eq!(shares.len(), 2);
+        assert!(info.get("manual").is_none() && !info.to_string().contains("nhr1-"), "no share reaches the screen");
+        // 複数の端末で使うモードでは、復旧の知らせは出さない。
+        assert_eq!(call::<Value>(&a, "cloud_status", json!({})).unwrap()["recovery"]["state"], "ready");
         for w in [&a, &b, &c] {
             assert_eq!(status(w)["mode"], "shared");
         }
@@ -2063,7 +2473,7 @@ mod tests {
 
         // 鍵の作成後は取りやめられない。単独の Vault への復旧操作も受け付けない。
         assert!(call::<()>(&b, "shared_cancel", json!({})).is_err());
-        assert!(call::<Value>(&b, "recover", json!({ "shares": [shares[0], shares[1]] })).is_err());
+        assert!(call::<Value>(&b, "recover", json!({ "shares": ["nhr1-1-zz", "nhr1-2-zz"] })).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2168,21 +2578,24 @@ mod tests {
         // 古い端末: Vault を作って項目を追加すると、そのたびにバックアップが更新される
         let (_old_app, old) = device(&root.join("old"));
         assert_eq!(status(&old)["backup_found"], false);
-        let info: Value = call(&old, "create_vault", json!({})).unwrap();
-        let shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
+        call::<Value>(&old, "create_vault", json!({})).unwrap();
+        // 以前の版で保存した復旧キットにあたる断片。
+        let shares = dropped(&root.join("old"));
         let form = json!({ "title": "GitHub", "username": "tester", "url": "https://github.com", "password": "hunter2", "notes": "memo" });
         call::<()>(&old, "save_item", json!({ "id": null, "form": form })).unwrap();
         assert_eq!(status(&old)["backup"], "ok");
         let id = call::<Vec<Value>>(&old, "list_items", json!({})).unwrap()[0]["id"].as_str().unwrap().to_owned();
 
-        // 新しい端末: 古い端末のファイルは無い。あるのはバックアップ（クラウド）と、控えた断片だけ。
+        // 新しい端末: 古い端末のファイルは無い。あるのはバックアップ（クラウド）と、以前に保存した断片だけ。
         let (_new_app, new) = device(&root.join("new"));
         assert_eq!(status(&new)["mode"], "none");
         assert_eq!(status(&new)["backup_found"], true);
         let one = call::<Value>(&new, "restore_backup", json!({ "shares": [shares[0]] }));
         assert!(one.unwrap_err().contains("足りません"));
         let info: Value = call(&new, "restore_backup", json!({ "shares": [shares[0], shares[1]] })).unwrap();
-        assert_eq!(info["manual"].as_array().unwrap().len(), 2);
+        assert_eq!(info["state"], "incomplete");
+        let new_shares = dropped(&root.join("new"));
+        assert_eq!(new_shares.len(), 2);
         assert_eq!(status(&new)["mode"], "standard");
         let (password, notes): (String, String) = call(&new, "reveal_item", json!({ "id": id })).unwrap();
         assert_eq!((password.as_str(), notes.as_str()), ("hunter2", "memo"));
@@ -2190,7 +2603,6 @@ mod tests {
         // 復元後に項目を消すと、バックアップにも反映される（次に復元する端末には出てこない）
         call::<()>(&new, "delete_item", json!({ "id": id })).unwrap();
         let (_third_app, third) = device(&root.join("third"));
-        let new_shares: Vec<String> = serde_json::from_value(info["manual"].clone()).unwrap();
         // 古い断片では、作り直されたバックアップを開けない
         assert!(call::<Value>(&third, "restore_backup", json!({ "shares": [shares[0], shares[1]] })).is_err());
         call::<Value>(&third, "restore_backup", json!({ "shares": [new_shares[0], new_shares[1]] })).unwrap();
@@ -2208,13 +2620,15 @@ mod tests {
     struct SimPhone {
         link: PhoneLink,
         key: SigningKey,
+        /// 接続鍵。別のパソコンにつなぎ直すときも、同じ端末として名乗る。
+        seed: [u8; 32],
     }
 
     impl SimPhone {
         async fn new(offer: &Offer) -> SimPhone {
             let mut seed = [0u8; 32];
             OsRng.fill_bytes(&mut seed);
-            SimPhone { link: PhoneLink::from_offer(&seed, offer, LinkConnectivity::DirectOnly).await.unwrap(), key: SigningKey::random(&mut OsRng) }
+            SimPhone { link: PhoneLink::from_offer(&seed, offer, LinkConnectivity::DirectOnly).await.unwrap(), key: SigningKey::random(&mut OsRng), seed }
         }
         fn public(&self) -> Vec<u8> {
             self.key.verifying_key().to_encoded_point(false).as_bytes().to_vec()
@@ -2273,6 +2687,12 @@ mod tests {
         let st: Value = call(&w, "status", json!({})).unwrap();
         assert_eq!(st["link"], json!({ "strict": true, "devices": 1 }));
         assert!(state.device_guard().is_some());
+        // 登録したスマートフォンは、復旧断片も預かる。取りに来るまでは「スマートフォンを待っている」。
+        assert_eq!(call::<String>(&w, "recovery_state", json!({})).unwrap(), "waiting_for_phone");
+        let deposit = rt.block_on(first.link.deposit()).unwrap().pending.unwrap();
+        assert_eq!(deposit.shares.len(), 2, "with no cloud, the phone holds two");
+        assert!(rt.block_on(first.link.deposit_ack(deposit.generation)).unwrap());
+        assert_eq!(call::<String>(&w, "recovery_state", json!({})).unwrap(), "ready");
 
         // 拡張への入力: 端末の署名がなければ許可にならない。署名で許可になり、内容は端末に見える。
         let link = state.link().unwrap();
@@ -2315,6 +2735,12 @@ mod tests {
         });
         assert_eq!(link.host().devices().len(), 2);
         assert_eq!(rt.block_on(second.link.pair_status()).unwrap(), PairState::Confirmed);
+        // 新しく登録した端末が、復旧断片を預かる端末になる。復旧鍵は作り直され、前の端末は「預からない」と知る。
+        assert!(!rt.block_on(first.link.deposit()).unwrap().designated);
+        let moved = rt.block_on(second.link.deposit()).unwrap().pending.unwrap();
+        assert!(moved.generation > deposit.generation);
+        assert!(moved.shares.iter().all(|s| !deposit.shares.contains(s)), "the first phone's shares no longer work");
+        assert_eq!(call::<String>(&w, "recovery_state", json!({})).unwrap(), "waiting_for_phone");
 
         // 署名なしの承認に戻す設定は、端末の署名がなければ変えられない。
         std::thread::scope(|scope| {
@@ -2350,11 +2776,118 @@ mod tests {
         }
         assert!(state.device_guard().is_none());
         assert!(rt.block_on(first.link.list()).is_err());
+        // 預かっていた端末を失効すると、復旧鍵は作り直される。置き場所が足りなくなり、スマートフォンの登録を促す。
+        let cloud: Value = call(&w, "cloud_status", json!({})).unwrap();
+        assert_eq!((cloud["recovery"]["state"].as_str(), cloud["recovery"]["missing"].as_str()), (Some("incomplete"), Some("phone")));
+        assert!(link.outbox().status().device_id.is_none());
 
         // 再起動しても、名簿は（封印して）残っている。
         let again = link::has_saved_devices(&dir);
         assert!(!again, "all devices were revoked");
         drop(link);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// データ置き場のどのファイルにも、その文字列が平文で入っていない。
+    fn nowhere_on_disk(dir: &std::path::Path, needle: &str) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().all(|entry| {
+            let bytes = std::fs::read(entry.path()).unwrap_or_default();
+            !bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+        })
+    }
+
+    #[test]
+    fn the_phone_keeps_recovery_shares_and_restores_a_new_computer() {
+        use approval_link::{BackupFetch, RestoreState};
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
+            return;
+        }
+        let root = std::path::PathBuf::from(format!("/tmp/nh-phone-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let recovery = |w: &WebviewWindow<MockRuntime>| call::<Value>(w, "cloud_status", json!({})).unwrap()["recovery"].clone();
+
+        // 古いパソコン: Vault を作り、項目を入れ、スマートフォンを登録する。
+        let (_old_app, old) = device(&root.join("old"));
+        call::<Value>(&old, "create_vault", json!({})).unwrap();
+        let form = json!({ "title": "GitHub", "username": "tester", "url": "https://github.com", "password": "hunter2", "notes": "memo" });
+        call::<()>(&old, "save_item", json!({ "id": null, "form": form })).unwrap();
+        let id = call::<Vec<Value>>(&old, "list_items", json!({})).unwrap()[0]["id"].as_str().unwrap().to_owned();
+        let phone = enroll(&rt, &old, "My iPhone");
+        call::<()>(&old, "link_confirm", json!({})).unwrap();
+
+        // スマートフォンが取りに来るまで、断片はパソコンの預かり箱にある（封印済みで、平文のファイルはない）。
+        assert_eq!(recovery(&old)["state"], "waiting_for_phone");
+        let deposit = rt.block_on(phone.link.deposit()).unwrap().pending.unwrap();
+        let kept: Vec<String> = deposit.shares.iter().map(|s| s.as_str().to_owned()).collect();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|share| nowhere_on_disk(&root.join("old"), share)));
+        assert!(dropped(&root.join("old")).is_empty(), "nothing is left without a place");
+        assert!(rt.block_on(phone.link.deposit_ack(deposit.generation)).unwrap());
+        let ready = recovery(&old);
+        assert_eq!(ready["state"], "ready");
+        let places: Vec<(&str, &str, u64)> =
+            ready["places"].as_array().unwrap().iter().map(|p| (p["kind"].as_str().unwrap(), p["state"].as_str().unwrap(), p["shares"].as_u64().unwrap())).collect();
+        assert_eq!(places, [("device", "ok", 1), ("phone", "ok", 2), ("cloud", "missing", 0)]);
+        assert_eq!(ready["places"][1]["name"], "My iPhone");
+
+        // バックアップもスマートフォンに写る。Vault が変わると新しくなり、変わらなければ取りに行かない。
+        let BackupFetch::New { hash, .. } = rt.block_on(phone.link.fetch_backup(None)).unwrap() else { panic!("expected a backup") };
+        assert_eq!(rt.block_on(phone.link.fetch_backup(Some(&hash))).unwrap(), BackupFetch::Unchanged);
+        let form = json!({ "title": "Shop", "username": "alice", "url": "https://shop.example", "password": "pw2", "notes": "" });
+        call::<()>(&old, "save_item", json!({ "id": null, "form": form })).unwrap();
+        let BackupFetch::New { vault_id, hash, bytes: backup } = rt.block_on(phone.link.fetch_backup(Some(&hash))).unwrap() else {
+            panic!("expected the newer backup")
+        };
+        assert_eq!(rt.block_on(phone.link.fetch_backup(Some(&hash))).unwrap(), BackupFetch::Unchanged);
+
+        // 新しいパソコン: Vault はない。QR を出し、スマートフォンが読み取る。
+        let (_new_app, new) = device(&root.join("new"));
+        assert!(call::<Option<Value>>(&new, "restore_phone_status", json!({})).unwrap().is_none());
+        assert!(call::<Value>(&new, "restore_from_phone", json!({})).is_err());
+        let offer: Value = call(&new, "restore_phone_start", json!({})).unwrap();
+        assert!(offer["qr_svg"].as_str().unwrap().contains("<svg"));
+        assert!(Offer::parse(offer["code"].as_str().unwrap()).is_none(), "not a pairing code");
+        let offer = Offer::parse_restore(offer["code"].as_str().unwrap()).unwrap();
+        let link = rt.block_on(PhoneLink::from_offer(&phone.seed, &offer, LinkConnectivity::DirectOnly)).unwrap();
+        rt.block_on(link.restore_join(&offer, "My iPhone", &phone.public())).unwrap();
+        let progress: Value = call(&new, "restore_phone_status", json!({})).unwrap();
+        assert_eq!(progress["sas"].as_str().unwrap(), link.restore_sas(&offer, &phone.public()), "the same code on both screens");
+        assert_eq!(progress["received"], false);
+        // スマートフォンが送る前は、復元できない。
+        assert!(call::<Value>(&new, "restore_from_phone", json!({})).unwrap_err().contains("届いていません"));
+
+        // スマートフォンの断片が 1 個だけ（残りはクラウド）で、このパソコンがまだクラウドにつながっていない場合。
+        assert_eq!(rt.block_on(link.restore_send(&vault_id, &[&kept[0]], &backup)).unwrap(), RestoreState::Received);
+        let short = call::<Value>(&new, "restore_from_phone", json!({})).unwrap_err();
+        assert!(short.contains("足りません") && short.contains("クラウド"), "{short}");
+        assert_eq!(call::<Value>(&new, "status", json!({})).unwrap()["mode"], "none", "nothing was created");
+        // やり取りは続いていて、送り直せる。
+        let shares: Vec<&str> = kept.iter().map(String::as_str).collect();
+        assert_eq!(rt.block_on(link.restore_send(&vault_id, &shares, &backup)).unwrap(), RestoreState::Received);
+        assert_eq!(call::<Value>(&new, "restore_phone_status", json!({})).unwrap()["received"], true);
+        let info: Value = call(&new, "restore_from_phone", json!({})).unwrap();
+        assert_eq!(info["state"], "waiting_for_phone");
+        assert!(!info.to_string().contains("nhr1-"));
+
+        // 項目が戻り、そのスマートフォンが登録済みになっている（改めてペアリングしなくてよい）。
+        let status: Value = call(&new, "status", json!({})).unwrap();
+        assert_eq!((status["mode"].as_str(), status["unlocked"].as_bool(), status["link"]["devices"].as_u64()), (Some("standard"), Some(true), Some(1)));
+        assert_eq!(call::<Vec<Value>>(&new, "list_items", json!({})).unwrap().len(), 2);
+        let (password, notes): (String, String) = call(&new, "reveal_item", json!({ "id": id })).unwrap();
+        assert_eq!((password.as_str(), notes.as_str()), ("hunter2", "memo"));
+        assert_eq!(rt.block_on(link.restore_status()).unwrap(), RestoreState::Done);
+
+        // 復旧鍵は作り直され、スマートフォンは新しいパソコンから新しい断片を受け取る。
+        let renewed = rt.block_on(link.deposit()).unwrap().pending.unwrap();
+        assert!(renewed.generation > deposit.generation);
+        assert!(renewed.shares.iter().all(|s| !kept.contains(&s.as_str().to_owned())));
+        assert!(rt.block_on(link.deposit_ack(renewed.generation)).unwrap());
+        assert_eq!(recovery(&new)["state"], "ready");
+        assert!(matches!(rt.block_on(link.fetch_backup(Some(&hash))).unwrap(), BackupFetch::New { .. }), "the backup was re-made under the new keys");
+        // 既に Vault があるパソコンでは、もう始められない。
+        assert!(call::<Value>(&new, "restore_phone_start", json!({})).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

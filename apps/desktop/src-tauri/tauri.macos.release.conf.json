@@ -5,7 +5,8 @@
       "hardenedRuntime": true,
       "entitlements": "entitlements.release.plist",
       "files": {
-        "embedded.provisionprofile": "embedded.provisionprofile"
+        "embedded.provisionprofile": "embedded.provisionprofile",
+        "PlugIns/NoHackAutofill.appex": "plugins/NoHackAutofill.appex"
       }
     }
   }

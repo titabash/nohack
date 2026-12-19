@@ -41,6 +41,8 @@ pub enum Source {
     NordPass,
     /// どの製品か分からないが、名前・URL・ユーザー名・パスワードの列が読めた CSV。
     Csv,
+    /// OS の仕組み（FIDO Credential Exchange）で、ほかのアプリから直接受け取ったもの。
+    Exchange,
 }
 
 impl Source {
@@ -58,6 +60,7 @@ impl Source {
             Source::KeePassXc => "KeePassXC",
             Source::NordPass => "NordPass",
             Source::Csv => "CSV",
+            Source::Exchange => i18n::tr!("ほかのアプリ", "another app"),
         }
     }
 }
@@ -78,11 +81,25 @@ pub enum ImportError {
 /// 読んだ結果。
 pub struct Parsed {
     pub source: Source,
-    pub items: Vec<ItemInput>,
+    /// 画面に出す書き出し元の名前（直接受け取ったときは、書き出したアプリの名前）。
+    pub label: String,
+    pub items: Vec<Incoming>,
     /// 読み飛ばした行（カード・住所など、ログイン情報でもメモでもないもの、中身のない行）。
     pub skipped: usize,
     /// ファイルの中での重複（同じサイト・ユーザー名・パスワード）として、1 つにまとめた数。
     pub merged: usize,
+}
+
+/// 取り込む 1 件。パスキーは、直接受け取ったとき（CXF）や Bitwarden の JSON にだけある。
+pub struct Incoming {
+    pub item: ItemInput,
+    pub passkeys: Vec<passkey::Passkey>,
+}
+
+impl Incoming {
+    fn plain(items: Vec<ItemInput>) -> Vec<Incoming> {
+        items.into_iter().map(|item| Incoming { item, passkeys: Vec::new() }).collect()
+    }
 }
 
 /// 書き出しファイルを読む。`bytes` は呼び出し側で使い終わったら消すこと。
@@ -92,26 +109,32 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, ImportError> {
             i18n::tr!("ファイルが大きすぎます。書き出しファイルを選んでください。", "The file is too large. Choose an export file.").into(),
         ));
     }
+    let mut label = None;
     let (source, items, skipped) = if bytes.starts_with(b"PK\x03\x04") {
-        parse_zip(bytes)?
+        let (source, items, skipped) = parse_zip(bytes)?;
+        (source, Incoming::plain(items), skipped)
     } else {
         let text = text_of(bytes);
         let trimmed = text.trim_start();
         if trimmed.starts_with('{') || trimmed.starts_with('[') {
-            parse_json(&text)?
+            let (source, items, skipped, name) = parse_json_full(&text)?;
+            label = name;
+            (source, items, skipped)
         } else {
-            parse_csv(&unwrap_html(&text))?
+            let (source, items, skipped) = parse_csv(&unwrap_html(&text))?;
+            (source, Incoming::plain(items), skipped)
         }
     };
     let total = items.len();
     let items = dedup(items);
     let merged = total - items.len();
+    let label = label.filter(|l| !l.trim().is_empty()).unwrap_or_else(|| source.label().to_string());
     if items.is_empty() {
         return Err(ImportError::Unsupported(
             i18n::tr!("取り込める項目がありませんでした。", "There was nothing to import in this file.").into(),
         ));
     }
-    Ok(Parsed { source, items, skipped, merged })
+    Ok(Parsed { source, label, items, skipped, merged })
 }
 
 /// 既にある項目と同じものか判断するための鍵（サイトの名前とユーザー名）。
@@ -147,11 +170,15 @@ fn text_of(bytes: &[u8]) -> Zeroizing<String> {
 }
 
 /// 同じ内容（題名以外のすべて）の項目を 1 つにまとめる。
-fn dedup(items: Vec<ItemInput>) -> Vec<ItemInput> {
+fn dedup(items: Vec<Incoming>) -> Vec<Incoming> {
     let mut seen = BTreeSet::new();
     items
         .into_iter()
-        .filter(|item| {
+        .filter(|Incoming { item, passkeys }| {
+            // パスキーのある項目は、まとめない（どのパスキーも失わないため）。
+            if !passkeys.is_empty() {
+                return true;
+            }
             let mut key = Zeroizing::new(format!(
                 "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
                 site_key(&item.url, &item.username),
@@ -370,6 +397,21 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// JSON を読む。CXF（直接の受け取り）なら、書き出したアプリの名前も返す。
+fn parse_json_full(text: &str) -> Result<(Source, Vec<Incoming>, usize, Option<String>), ImportError> {
+    let broken = || ImportError::Broken(i18n::tr!("ファイルを読めません（JSON が壊れています）。", "Couldn't read the file (the JSON is damaged).").into());
+    let mut root: Value = serde_json::from_str(text).map_err(|_| broken())?;
+    if cxf::looks_like(&root) {
+        let name = cxf::exporter(&root);
+        let (items, skipped) = cxf::parse(&root);
+        wipe_json(&mut root);
+        return Ok((Source::Exchange, items, skipped, Some(name)));
+    }
+    wipe_json(&mut root);
+    let (source, items, skipped) = parse_json(text)?;
+    Ok((source, Incoming::plain(items), skipped, None))
+}
+
 fn parse_json(text: &str) -> Result<(Source, Vec<ItemInput>, usize), ImportError> {
     let broken = || ImportError::Broken(i18n::tr!("ファイルを読めません（JSON が壊れています）。", "Couldn't read the file (the JSON is damaged).").into());
     let mut root: Value = serde_json::from_str(text).map_err(|_| broken())?;
@@ -577,6 +619,9 @@ fn read_zip_entry(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> R
 fn read_zip_csv(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<(Source, Vec<ItemInput>, usize), ImportError> {
     parse_csv(&read_zip_entry(archive, name)?)
 }
+
+mod cxf;
+pub mod merge;
 
 #[cfg(test)]
 mod tests;

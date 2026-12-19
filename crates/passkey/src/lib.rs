@@ -120,6 +120,37 @@ impl Passkey {
         Ok((passkey, Registration { credential_id, attestation_object }))
     }
 
+    /// 他のパスワードマネージャーから受け取ったパスキー（FIDO の Credential Exchange）を作る。
+    /// 秘密鍵は PKCS#8（DER）の P-256 だけを受け付ける。
+    pub fn import(
+        credential_id: &[u8],
+        rp_id: &str,
+        user_handle: &[u8],
+        user_name: &str,
+        display_name: &str,
+        pkcs8_der: &[u8],
+        created_at: u64,
+    ) -> Result<Passkey, PasskeyError> {
+        use p256::pkcs8::DecodePrivateKey;
+        let rp_id = rp_id.trim().to_lowercase();
+        if rp_id.is_empty() {
+            return Err(PasskeyError::EmptyRelyingParty);
+        }
+        if credential_id.is_empty() {
+            return Err(PasskeyError::BadKey);
+        }
+        let key = SigningKey::from_pkcs8_der(pkcs8_der).map_err(|_| PasskeyError::BadKey)?;
+        Ok(Passkey {
+            credential_id: credential_id.to_vec(),
+            rp_id,
+            user_handle: user_handle.to_vec(),
+            user_name: user_name.to_owned(),
+            display_name: display_name.to_owned(),
+            created_at,
+            private_key: key.to_bytes().to_vec(),
+        })
+    }
+
     fn signing_key(&self) -> Result<SigningKey, PasskeyError> {
         SigningKey::from_slice(&self.private_key).map_err(|_| PasskeyError::BadKey)
     }

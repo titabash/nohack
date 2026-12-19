@@ -1,25 +1,19 @@
 //! 他のパスワードマネージャーからの移行。
 //!
-//! 画面がファイルを読み、中身をそのまま渡す（ファイルの場所は受け取らない）。ここで読んで
-//! 結果を見せ、利用者が確かめてから保存する。読んだ項目は、保存するか取りやめるまで、この
-//! プロセスのメモリーにだけ置く（ディスクにも外にも出さない）。
+//! 画面がファイルを読み、中身をそのまま渡す（ファイルの場所は受け取らない）。ここで読んで、
+//! Vault の今の項目と突き合わせ（[`importer::merge`]）、結果を見せ、利用者が確かめてから保存する。
+//! 読んだ項目は、保存するか取りやめるまで、このプロセスのメモリーにだけ置く（ディスクにも外にも出さない）。
 
-use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use i18n::tr;
-use importer::{host_of, site_key, ImportError, Source};
+use importer::merge::{self, Current, Planned, Summary};
+use importer::{ImportError, Source};
 use serde::Serialize;
-use vault_core::{ItemInput, ItemSummary};
 
-/// 確かめ待ちの項目。既にある項目と同じ（サイトとユーザー名が同じ）かどうかの印つき。
-struct Pending {
-    items: Vec<(ItemInput, bool)>,
-}
+static PENDING: Mutex<Option<Vec<Planned>>> = Mutex::new(None);
 
-static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
-
-fn pending() -> std::sync::MutexGuard<'static, Option<Pending>> {
+fn pending() -> std::sync::MutexGuard<'static, Option<Vec<Planned>>> {
     PENDING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -27,24 +21,13 @@ fn pending() -> std::sync::MutexGuard<'static, Option<Pending>> {
 #[derive(Serialize)]
 pub struct Preview {
     pub source: Source,
-    pub source_label: &'static str,
-    /// 取り込める項目の数（既にある項目を含む）。
-    pub total: usize,
-    /// 既にある項目と、サイトとユーザー名が同じもの。
-    pub duplicates: usize,
+    pub source_label: String,
     pub skipped: usize,
     pub merged: usize,
-    pub with_totp: usize,
-    /// 先頭から最大 200 件（題名・ユーザー名・サイト・既にあるか）。
-    pub samples: Vec<Sample>,
-}
-
-#[derive(Serialize)]
-pub struct Sample {
-    pub title: String,
-    pub username: String,
-    pub host: String,
-    pub duplicate: bool,
+    /// 取り込み先でパスキーを保存できない（パソコンと共有の Vault）。
+    pub passkeys_unsupported: bool,
+    #[serde(flatten)]
+    pub summary: Summary,
 }
 
 fn message(e: ImportError) -> String {
@@ -53,45 +36,30 @@ fn message(e: ImportError) -> String {
     }
 }
 
-/// ファイルの中身を読み、確かめ待ちにする。前の確かめ待ちは捨てる。
-pub fn preview(mut data: Vec<u8>, existing: &[ItemSummary]) -> Result<Preview, String> {
+/// ファイルの中身を読み、`current`（取り込み先の今の項目）と突き合わせて確かめ待ちにする。
+/// 前の確かめ待ちは捨てる。
+pub fn preview(mut data: Vec<u8>, current: &[Current], passkeys_supported: bool) -> Result<Preview, String> {
     let parsed = importer::parse(&data);
     zeroize::Zeroize::zeroize(&mut data);
     let parsed = parsed.map_err(message)?;
-    let known: BTreeSet<String> = existing.iter().map(|i| site_key(&i.url, &i.username)).collect();
-    let items: Vec<(ItemInput, bool)> = parsed
-        .items
-        .into_iter()
-        .map(|item| {
-            let duplicate = (!item.url.is_empty() || !item.username.is_empty()) && known.contains(&site_key(&item.url, &item.username));
-            (item, duplicate)
-        })
-        .collect();
+    let planned = merge::plan(current, parsed.items, &parsed.label);
     let preview = Preview {
         source: parsed.source,
-        source_label: parsed.source.label(),
-        total: items.len(),
-        duplicates: items.iter().filter(|(_, d)| *d).count(),
+        source_label: parsed.label,
         skipped: parsed.skipped,
         merged: parsed.merged,
-        with_totp: items.iter().filter(|(i, _)| !i.totp.is_empty()).count(),
-        samples: items
-            .iter()
-            .take(200)
-            .map(|(i, duplicate)| Sample { title: i.title.clone(), username: i.username.clone(), host: host_of(&i.url), duplicate: *duplicate })
-            .collect(),
+        passkeys_unsupported: !passkeys_supported && planned.iter().any(|p| !p.passkeys.is_empty()),
+        summary: merge::summarize(&planned),
     };
-    *pending() = Some(Pending { items });
+    *pending() = Some(planned);
     Ok(preview)
 }
 
-/// 確かめ待ちの項目を取り出す（取り出したら確かめ待ちは空になる）。`include_duplicates` が
-/// false なら、既にある項目と同じものは除く。
-pub fn take(include_duplicates: bool) -> Result<Vec<ItemInput>, String> {
-    let Some(pending) = pending().take() else {
-        return Err(tr!("取り込む項目がありません。もう一度ファイルを選んでください。", "Nothing to import. Choose the file again.").into());
-    };
-    Ok(pending.items.into_iter().filter(|(_, d)| include_duplicates || !d).map(|(i, _)| i).collect())
+/// 確かめ待ちを取り出す（取り出したら確かめ待ちは空になる）。
+pub fn take() -> Result<Vec<Planned>, String> {
+    pending()
+        .take()
+        .ok_or_else(|| tr!("取り込む項目がありません。もう一度ファイルを選んでください。", "Nothing to import. Choose the file again.").into())
 }
 
 /// 確かめ待ちを捨てる。

@@ -1,0 +1,42 @@
+# NoHack の Mac の自動入力の拡張（ほかのパスワードマネージャーからの直接の受け取りの書き出し先に出るため）。
+# scripts/build-mac-autofill.sh が xcodegen と xcodebuild で作り、アプリの Contents/PlugIns に入れる。
+name: NoHackMac
+options:
+  bundleIdPrefix: com.moontechnica
+  deploymentTarget:
+    macOS: "13.0"
+settings:
+  base:
+    MARKETING_VERSION: "0.0.0"
+    CURRENT_PROJECT_VERSION: "0"
+    SWIFT_VERSION: "6.0"
+targets:
+  NoHackAutofill:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: AutofillExtension
+        excludes: ["*.entitlements", "Info.plist"]
+    info:
+      path: AutofillExtension/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: ja
+        CFBundleDisplayName: NoHack
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.authentication-services-credential-provider-ui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).CredentialProviderViewController
+          NSExtensionAttributes:
+            ASCredentialProviderExtensionCapabilities:
+              SupportsCredentialExchange: true
+              SupportedCredentialExchangeVersions: ["1.0"]
+    entitlements:
+      path: AutofillExtension/AutofillExtension.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.moontechnica.nohack.autofill
+        PRODUCT_NAME: NoHackAutofill
+        ENABLE_HARDENED_RUNTIME: "YES"
+        GENERATE_INFOPLIST_FILE: "NO"
+        SWIFT_STRICT_CONCURRENCY: minimal

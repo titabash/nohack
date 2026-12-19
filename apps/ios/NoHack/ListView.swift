@@ -4,6 +4,7 @@ struct ListView: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var approval: ApprovalModel
     @EnvironmentObject var shared: SharedModel
+    @EnvironmentObject var inbox: TransferInbox
     @State private var query = ""
     @FocusState private var searching: Bool
     /// 開いている共有の項目（詳細の画面）。
@@ -114,6 +115,9 @@ struct ListView: View {
             .sheet(item: Binding(get: { model.draft }, set: { _ in })) { draft in EditView(draft: draft) }
             .navigationDestination(item: $openShared) { id in SharedItemView(id: id) }
             .sheet(isPresented: $importing) { importSheet }
+            // ほかのアプリから直接受け取るものが届いたら（解錠の前に届いたものも）、移行の画面で引き取る。
+            .onChange(of: inbox.pending) { _, pending in if pending != nil { importing = true } }
+            .onAppear { if inbox.pending != nil { importing = true } }
             .refreshable { await model.reload(); await shared.reloadIfChanged() }
             #if DEBUG
             .task {
@@ -132,7 +136,8 @@ struct ListView: View {
     private var importSheet: some View {
         #if DEBUG
         if let name = Preview.name, name.hasPrefix("import") {
-            ImportView(step: Preview.importStep, destination: Preview.importDestination, expanded: name == "import-steps" ? "chrome" : nil)
+            ImportView(step: Preview.importStep, destination: Preview.importDestination, expanded: name == "import-steps" ? "apple" : nil,
+                       choice: Preview.importChoice, incoming: Preview.importIncoming, direct: Preview.importDirectDone)
         } else {
             ImportView()
         }
@@ -141,14 +146,15 @@ struct ListView: View {
         #endif
     }
 
-    /// 復旧キットをまだ保存していないときの知らせ。押すと、新しい復旧キットを出す。
+    /// 復旧に使うデータを預け切れていないときの知らせ。押すと、預け先がそろったかを確かめ直す。
+    /// 利用者が保存するものはない。
     private var recoveryBanner: some View {
-        Button { Task { await model.renewRecovery() } } label: {
+        Button { Task { await model.retryRecovery() } } label: {
             HStack(spacing: 12) {
                 IconBox(systemName: "exclamationmark.triangle.fill", tint: Brand.warn, background: Brand.warnSoft, size: 32)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("復旧の備えがまだです").font(.subheadline.weight(.semibold)).foregroundStyle(Brand.warn)
-                    Text("いま端末を失うと、パスワードを取り戻せません。").font(.footnote).foregroundStyle(Brand.muted)
+                    Text("iCloud キーチェーンをオンにしてください。タップすると、確かめ直します。").font(.footnote).foregroundStyle(Brand.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -161,7 +167,7 @@ struct ListView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).disabled(model.busy)
-        .accessibilityHint("復旧キットを保存")
+        .accessibilityHint("確かめ直す")
     }
 
     /// 一覧のいちばん下の、移行の入り口。

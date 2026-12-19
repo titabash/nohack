@@ -13,6 +13,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
+import uniffi.mobile_core.installCloudStore
 import uniffi.mobile_core.installPlatformKeys
 import uniffi.mobile_core.setLanguage
 import java.lang.ref.WeakReference
@@ -22,6 +23,8 @@ class NoHackApp : Application() {
         super.onCreate()
         // コア（Rust）が鍵を使うときは、端末の鍵ストアに頼む。
         installPlatformKeys(KeystoreKeys(this))
+        // 復旧に使うデータの預け先（利用者の Google アカウントのバックアップ。Block Store）。
+        installCloudStore(BlockStoreCloud(this))
         syncCoreLanguage(this)
     }
 
@@ -78,6 +81,8 @@ class MainActivity : FragmentActivity() {
             // 検証用: 中継を使わずにつなぎ、この端末のコードを作っておく。
             if (intent?.getBooleanExtra("nohack_shared_direct", false) == true) shared.directOnly = true
             if (intent?.getBooleanExtra("nohack_shared_begin", false) == true) shared.begin()
+            // 検証用: 「ほかのアプリから直接受け取る」で、OS の代わりに見本の CXF（src/debug/assets）を受け取る。
+            intent?.getStringExtra("nohack_cxf_sample")?.let { DirectTransfer.debugSample = it }
             // 検証用: 相手がいないと出せない画面を、見本のデータで出す。
             intent?.getStringExtra(PREVIEW_EXTRA)?.let { name ->
                 when {

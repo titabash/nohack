@@ -30,7 +30,6 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 tauri-plugin-updater = "2"
 tauri-plugin-single-instance = "2"
-tauri-plugin-dialog = "2"
 hex.workspace = true
 serde_json.workspace = true
 rand_core.workspace = true
@@ -51,4 +50,5 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 [dev-dependencies]
 ciborium.workspace = true
 p256.workspace = true
+base64 = "0.22"
 tauri = { version = "2", features = ["test"] }

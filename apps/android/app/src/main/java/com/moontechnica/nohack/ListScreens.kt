@@ -153,14 +153,14 @@ private fun AutofillSetupCard() {
     }
 }
 
-/** 復旧キットをまだ保存していないときの知らせ。押すと、新しい復旧キットを出す。 */
+/** 復旧に使うデータを預け切れていないときの知らせ。押すと、預け先がそろったかを確かめ直す。利用者が保存するものはない。 */
 @Composable
 private fun RecoveryCard(model: AppModel) {
     val p = LocalPalette.current
     val shape = RoundedCornerShape(14.dp)
     Row(
         Modifier.padding(horizontal = 20.dp).padding(top = 8.dp).fillMaxWidth().clip(shape).background(p.warn.copy(alpha = 0.12f)).border(1.dp, p.warn.copy(alpha = 0.25f), shape)
-            .clickable(enabled = !model.busy, role = Role.Button) { model.renewRecovery() }
+            .clickable(enabled = !model.busy, role = Role.Button) { model.retryRecovery() }
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

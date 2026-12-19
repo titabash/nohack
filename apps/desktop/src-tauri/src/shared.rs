@@ -435,13 +435,22 @@ impl SharedMode {
         Ok(())
     }
 
-    /// 他のパスワードマネージャーから移した項目をまとめて保存し、他の端末には 1 回だけ知らせる。
-    pub fn import_items(&self, items: &[ItemInput]) -> Result<usize, String> {
+    /// 移行の計画を保存する。共有の Vault はパスキーを持てないので、パスキーは保存しない。
+    /// 足した・書き換えた項目の数を返し、他の端末には 1 回だけ知らせる。
+    pub fn import_planned(&self, planned: &[importer::merge::Planned], choice: importer::merge::Choice) -> Result<usize, String> {
+        use importer::merge::Step;
         let ctx = self.context()?;
         let mut saved = 0;
         let result = {
             let vault = lock(&self.vault);
-            items.iter().try_for_each(|item| vault.add(&ctx, item, &mut OsRng).map(|_| saved += 1)).map_err(message)
+            planned.iter().try_for_each(|p| {
+                match p.step(choice) {
+                    Step::Add(item, _) => vault.add(&ctx, item, &mut OsRng).map(|_| saved += 1),
+                    Step::Update(id, item, _) => vault.update(&ctx, id, item, &mut OsRng).map(|_| saved += 1),
+                    Step::AddPasskeys(..) | Step::Skip => Ok(()),
+                }
+            })
+            .map_err(message)
         };
         if saved > 0 {
             self.announce_change(ctx.peers);

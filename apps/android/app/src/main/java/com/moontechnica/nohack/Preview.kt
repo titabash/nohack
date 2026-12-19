@@ -8,7 +8,7 @@ import androidx.core.graphics.createBitmap
 import uniffi.mobile_core.DecryptRequest
 import uniffi.mobile_core.Item
 import uniffi.mobile_core.PendingApproval
-import uniffi.mobile_core.RecoveryInfo
+import uniffi.mobile_core.RecoveryGuardStatus
 import uniffi.mobile_core.TotpCode
 import uniffi.mobile_core.brandIcon
 
@@ -88,6 +88,19 @@ internal fun showPreview(context: Context, name: String, model: AppModel, approv
             shared.preview(SharedStage.Ready, open = true, sample = previewSharedItems(context))
             model.previewImport(ImportStep.Preview(previewImport(context)))
         }
+        "import-preview-shared" -> {
+            model.preview(Screen.List, previewItems(context))
+            shared.preview(SharedStage.Ready, open = true, sample = previewSharedItems(context))
+            model.previewImport(ImportStep.Preview(previewImport(context, shared = true)), toShared = true)
+        }
+        "import-preview-direct" -> {
+            model.preview(Screen.List, previewItems(context))
+            model.previewImport(ImportStep.Preview(previewImport(context, direct = true)))
+        }
+        "import-done-direct" -> {
+            model.preview(Screen.List, previewItems(context))
+            model.previewImport(ImportStep.Done(4, direct = true))
+        }
         "import-preview-phone" -> {
             model.preview(Screen.List, previewItems(context))
             model.previewImport(ImportStep.Preview(previewImport(context)))
@@ -101,17 +114,37 @@ internal fun showPreview(context: Context, name: String, model: AppModel, approv
         "recover" -> model.preview(Screen.Recover)
         "recovery-banner" -> model.preview(Screen.List, previewItems(context), pending = true)
         "loading" -> model.preview(Screen.Loading)
-        "shares" -> model.preview(
-            Screen.Shares(
-                RecoveryInfo(
-                    listOf(
-                        "nhr1-sample-7f3k-q9d2-m4xw-8hzt-c6vb-2nrp-5jya-w0eg-kd81-tq7s",
-                        "nhr1-sample-b2mx-4wqe-9r7c-h5ty-u8ip-3asd-6fgh-j1kl-z0xc-vb9n",
-                    ),
-                    emptyList(), "manual",
-                ),
-            ),
-        )
+        // 自動の復旧で見つからなかったあとの案内。
+        "recover-notfound" -> model.preview(Screen.Recover, notFound = true)
+        // パソコンの復旧の備え（預かっている・まだ）と、新しいパソコンへの復旧の各段階。通信はしない。
+        "guard-holding" -> {
+            approval.preview(PairState.Paired, held = previewGuard(true))
+            shared.preview(SharedStage.Off)
+        }
+        "guard-waiting" -> {
+            approval.preview(PairState.Paired, held = previewGuard(false))
+            shared.preview(SharedStage.Off)
+        }
+        "restore-confirm" -> {
+            approval.preview(PairState.Paired, restoring = RestoreStage.Confirm("482915"))
+            shared.preview(SharedStage.Off)
+        }
+        "restore-sending" -> {
+            approval.preview(PairState.Paired, restoring = RestoreStage.Sending("482915"))
+            shared.preview(SharedStage.Off)
+        }
+        "restore-waiting" -> {
+            approval.preview(PairState.Paired, restoring = RestoreStage.WaitingComputer)
+            shared.preview(SharedStage.Off)
+        }
+        "restore-done" -> {
+            approval.preview(PairState.Paired, restoring = RestoreStage.Done)
+            shared.preview(SharedStage.Off)
+        }
+        "restore-failed" -> {
+            approval.preview(PairState.Unpaired, restoring = RestoreStage.Failed(null))
+            shared.preview(SharedStage.Off)
+        }
         "approve-unpaired" -> {
             approval.preview(PairState.Unpaired)
             shared.preview(SharedStage.Off)
@@ -215,3 +248,10 @@ private fun sampleIcon(): ByteArray {
     bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
     return out.toByteArray()
 }
+
+/** 預かっている復旧の備えの見本。 */
+private fun previewGuard(holding: Boolean) = RecoveryGuardStatus(
+    holding = holding, currentComputer = holding, generation = if (holding) 3uL else 0uL, shares = if (holding) 1u else 0u,
+    place = if (holding) "cloud" else "", backup = holding,
+    updatedAtMs = if (holding) (System.currentTimeMillis() - 3_600_000L).toULong() else 0uL,
+)

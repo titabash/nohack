@@ -14,7 +14,7 @@ enum SelfTest {
             let vault = try MobileVault(dataDir: dir.path)
             log("opened, exists=\(vault.status().exists)")
             let info = try vault.create()
-            log("created tier=\(info.tier) manual=\(info.manual.count) storedIn=\(info.storedIn)")
+            log("created tier=\(info.tier) storedIn=\(info.storedIn) pending=\(vault.recoveryPending())")
             let id = try vault.add(form: ItemForm(title: "t", username: "u", url: "https://x.example", password: "p@ss", notes: "n", totp: ""))
             log("added")
             let secret = try vault.reveal(id: id)

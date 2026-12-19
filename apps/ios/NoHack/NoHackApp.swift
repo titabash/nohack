@@ -5,6 +5,8 @@ struct NoHackApp: App {
     @StateObject private var model = AppModel()
     @StateObject private var approval = ApprovalModel()
     @StateObject private var shared = SharedModel()
+    /// ほかのパスワードマネージャーから直接受け取るもの（iOS 26 以降）。
+    @StateObject private var inbox = TransferInbox()
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -39,11 +41,16 @@ struct NoHackApp: App {
                 .environmentObject(model)
                 .environmentObject(approval)
                 .environmentObject(shared)
+                .environmentObject(inbox)
+                // ほかのパスワードマネージャーの「ほかのアプリに書き出す」から開かれたとき。
+                .modifier(CredentialExchangeReceiver(inbox: inbox))
                 .task { approval.start(); shared.start() }
                 #if DEBUG
                 .task {
                     Preview.apply(model: model, approval: approval, shared: shared)
                     let args = CommandLine.arguments
+                    // 検証用: 見本の CXF を、OS から受け取ったときと同じ道筋で取り込む（`importCredentials` の後から同じ）。
+                    if let i = args.firstIndex(of: "-nohack-cxf-sample"), i + 1 < args.count { inbox.pending = .sample(args[i + 1]) }
                     if let i = args.firstIndex(of: "-nohack-pair-file"), i + 1 < args.count,
                        let code = try? String(contentsOfFile: args[i + 1], encoding: .utf8) {
                         approval.pair(code: code)

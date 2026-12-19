@@ -21,7 +21,7 @@ use recovery_engine::kit;
 use recovery_engine::placement::{self, ShareStore, Tier};
 use recovery_engine::RecoveryError;
 use vault_core::device_store::DeviceShareStore;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(not(test), any(target_os = "macos", target_os = "ios")))]
 use vault_core::keychain_store::KeychainShareStore;
 use vault_core::{ItemInput, Vault, VaultError};
 use zeroize::Zeroizing;
@@ -29,11 +29,16 @@ use zeroize::Zeroizing;
 #[cfg(target_os = "android")]
 mod android_keys;
 mod approval;
+#[cfg(any(test, target_os = "android"))]
+mod cloud_store;
+mod guard;
 mod import;
 mod shared;
 #[cfg(target_os = "android")]
 pub use android_keys::*;
 pub use approval::*;
+#[cfg(target_os = "android")]
+pub use cloud_store::*;
 pub use shared::*;
 
 uniffi::setup_scaffolding!();
@@ -88,8 +93,8 @@ impl hardware_security::HardwareKeyProvider for NoHardwareKeys {
 fn key_invalidated() -> Option<&'static str> {
     android_keys::take_invalidated().then(|| {
         i18n::tr!(
-            "画面ロックの設定が変わったため、この端末の鍵が使えなくなりました。Vault は復旧断片で復旧してください（パソコンの承認に使っていた場合は、登録し直してください）。",
-            "This device's key can no longer be used because the screen lock settings changed. Restore your vault with your recovery shares (if you approve actions for your computer, pair this device again)."
+            "画面ロックの設定が変わったため、この端末の鍵が使えなくなりました。解錠の画面の「復旧」から Vault を復旧してください（パソコンの承認に使っていた場合は、登録し直してください）。",
+            "This device's key can no longer be used because the screen lock settings changed. Use Recover on the unlock screen to restore your vault (if you approve actions for your computer, pair this device again)."
         )
     })
 }
@@ -114,6 +119,22 @@ fn key_store_unavailable() -> &'static str {
     i18n::tr!("この端末では Secure Enclave を使えません。ソフトウェアの鍵には切り替えません。", "The Secure Enclave is unavailable on this device. NoHack does not fall back to software keys.")
 }
 
+/// 復旧に使うデータ（断片）が、この端末にも OS のクラウドにも足りない。確かめることを伝える。
+#[cfg(target_os = "android")]
+fn recovery_data_missing() -> &'static str {
+    i18n::tr!(
+        "復旧に使うデータが見つかりません。この端末に、Vault を作ったときと同じ Google アカウントでサインインしていること、画面ロックを設定していることを確かめてください。",
+        "The recovery data was not found. Check that this device is signed in to the same Google account as when the vault was created, and that a screen lock is set."
+    )
+}
+#[cfg(not(target_os = "android"))]
+fn recovery_data_missing() -> &'static str {
+    i18n::tr!(
+        "復旧に使うデータが見つかりません。この iPhone に、Vault を作ったときと同じ Apple Account でサインインしていること、「設定 → 自分の名前 → iCloud → パスワード」（iCloud キーチェーン）がオンになっていることを確かめてください。",
+        "The recovery data was not found. Check that this iPhone is signed in to the same Apple Account as when the vault was created, and that iCloud Keychain is on (Settings → your name → iCloud → Passwords)."
+    )
+}
+
 fn platform() -> Result<Platform, MobileError> {
     #[cfg(any(test, all(target_os = "ios", target_abi = "sim")))]
     return Ok(Platform::default());
@@ -123,14 +144,19 @@ fn platform() -> Result<Platform, MobileError> {
     Platform::new().map_err(|_| MobileError::failed(key_store_unavailable()))
 }
 
-/// 端末の外の置き場所（復旧断片を預ける先）。iOS は iCloud キーチェーン。Android には、まだない。
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn clouds() -> Vec<Box<dyn ShareStore>> {
-    vec![Box::new(KeychainShareStore::icloud())]
+/// OS のクラウドの置き場所（復旧断片を預ける先）。利用者の OS のアカウントに載り、OAuth の登録は要らない。
+/// iOS は iCloud キーチェーン、Android は Google の Block Store（アプリの起動時に登録されたもの）。
+#[cfg(all(not(test), any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn os_cloud() -> Option<Box<dyn ShareStore>> {
+    Some(Box::new(KeychainShareStore::icloud()))
 }
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn clouds() -> Vec<Box<dyn ShareStore>> {
-    Vec::new()
+#[cfg(all(not(test), target_os = "android"))]
+pub(crate) fn os_cloud() -> Option<Box<dyn ShareStore>> {
+    cloud_store::installed().map(|store| Box::new(store) as Box<dyn ShareStore>)
+}
+#[cfg(all(not(test), not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+pub(crate) fn os_cloud() -> Option<Box<dyn ShareStore>> {
+    None
 }
 
 /// この端末と、端末の外の置き場所のすべて。
@@ -172,14 +198,14 @@ impl From<VaultError> for MobileError {
             VaultError::AlreadyExists => i18n::tr!("Vault は既に作成されています。", "A vault already exists."),
             VaultError::NoVault => i18n::tr!("Vault がまだありません。", "There is no vault yet."),
             VaultError::Unlock => key_invalidated()
-                .unwrap_or(i18n::tr!("この端末の鍵ではこの Vault を開けません。復旧断片で復旧してください。", "This device's key cannot open this vault. Restore it with your recovery shares.")),
+                .unwrap_or(i18n::tr!("この端末の鍵ではこの Vault を開けません。解錠の画面の「復旧」から復旧してください。", "This device's key cannot open this vault. Use Recover on the unlock screen.")),
             VaultError::NotFound => i18n::tr!("項目が見つかりません。", "Item not found."),
             VaultError::InvalidIcon => i18n::tr!("サイトのアイコンを読み込めませんでした。", "Could not load the site icon."),
             VaultError::Recovery(RecoveryError::MalformedShare) => {
-                i18n::tr!("復旧断片の形式が正しくありません。書き写しの誤りがないか確かめてください。", "The recovery share is not valid. Check it for copying mistakes.")
+                i18n::tr!("復旧キットの内容を読み取れません。貼り付けた文章に誤りがないか確かめてください。", "The recovery kit could not be read. Check the text you pasted.")
             }
-            VaultError::Recovery(RecoveryError::NotEnoughShares { .. }) => i18n::tr!("復旧断片が足りません。異なる断片が 2 個必要です。", "Not enough recovery shares. Two different shares are needed."),
-            VaultError::Recovery(_) => i18n::tr!("この断片ではこの Vault を復旧できません。", "These shares cannot restore this vault."),
+            VaultError::Recovery(RecoveryError::NotEnoughShares { .. }) => recovery_data_missing(),
+            VaultError::Recovery(_) => i18n::tr!("見つかった復旧用のデータでは、この Vault を復旧できません。", "The recovery data that was found cannot restore this vault."),
             VaultError::Corrupt(_) => i18n::tr!("Vault のデータを検証できません。", "The vault data could not be verified."),
             VaultError::Storage(_) => i18n::tr!("データベースの読み書きに失敗しました。", "Reading or writing the database failed."),
             VaultError::Hardware(_) => key_store_failed(),
@@ -325,14 +351,12 @@ pub struct TotpCode {
     pub period: u64,
 }
 
-/// 復旧断片をどこに預けたかと、利用者が控える必要がある断片。
+/// 復旧断片をどこに預けたか。断片そのものは、画面には渡さない（利用者に控えさせるものはない）。
 #[derive(uniffi::Record)]
 pub struct RecoveryInfo {
-    /// 利用者が控える断片。空なら何も控えなくてよい。
-    pub manual: Vec<String>,
     /// 自動で預けた先の名前。
     pub stored_in: Vec<String>,
-    /// "manual" | "single_cloud" | "two_clouds"
+    /// "incomplete"（預け先が足りない。端末を失うと復旧できない）| "single_cloud" | "two_clouds"
     pub tier: String,
 }
 
@@ -340,6 +364,9 @@ pub struct RecoveryInfo {
 pub struct MobileVault {
     dir: PathBuf,
     vault: Mutex<Option<Vault<Platform>>>,
+    /// テスト用の OS のクラウド（Block Store の代わり）。
+    #[cfg(test)]
+    cloud: Option<Arc<dyn cloud_store::PlatformCloudStore>>,
 }
 
 impl MobileVault {
@@ -357,24 +384,34 @@ impl MobileVault {
         f(vault).map_err(Into::into)
     }
 
-    /// 復旧断片を預ける。預けられなかった分だけを利用者に見せる。
+    /// 端末の外の置き場所（OS のクラウド）。テストでは、実物のキーチェーンにも Block Store にも触れない。
+    fn clouds(&self) -> Vec<Box<dyn ShareStore>> {
+        #[cfg(test)]
+        return self.cloud.iter().map(|c| Box::new(cloud_store::BlockStoreShareStore(Arc::clone(c))) as Box<dyn ShareStore>).collect();
+        #[cfg(not(test))]
+        os_cloud().into_iter().collect()
+    }
+
+    /// 復旧断片を預ける。預け先のない断片は、利用者に渡さずに捨て、「復旧の備えがまだ」と覚えておく。
     fn place_shares(&self, vault_id: &str, shares: Vec<Zeroizing<String>>) -> Result<RecoveryInfo, MobileError> {
         let device = DeviceShareStore::new(platform()?, &self.dir);
-        let clouds = clouds();
+        let clouds = self.clouds();
         let cloud_refs: Vec<&dyn ShareStore> = clouds.iter().map(|c| c.as_ref()).collect();
         // 先に新しい断片を書き、うまく書けたあとで古いものを片付ける（途中で止まっても、預け先が空にならないように）。
         let placed = placement::replace(vault_id, shares, &device, &cloud_refs, &everywhere(&device, &clouds));
-        // 控える断片が残っている間は、一覧で「復旧の備えがまだ」と知らせる。
+        // 置き切れなかった断片がある間は、一覧で「復旧の備えがまだ」と知らせる。預け先がそろったら、
+        // 復旧鍵を作り直して預け直す（`refresh_recovery`）。
         if placed.manual.is_empty() {
             kit::clear_pending(&self.dir);
         } else {
             kit::mark_pending(&self.dir);
         }
+        // 置き切れなかった断片は、ここで消える（`Zeroizing`。画面にも、ファイルにも出さない）。
+        drop(placed.manual);
         Ok(RecoveryInfo {
-            manual: placed.manual.iter().map(|s| s.to_string()).collect(),
             stored_in: placed.stored_in,
             tier: match placed.tier {
-                Tier::Manual => "manual",
+                Tier::Manual => "incomplete",
                 Tier::SingleCloud => "single_cloud",
                 Tier::TwoClouds => "two_clouds",
             }
@@ -402,7 +439,12 @@ impl MobileVault {
     pub fn new(data_dir: String) -> Result<Arc<Self>, MobileError> {
         let dir = Path::new(&data_dir).to_owned();
         std::fs::create_dir_all(&dir).map_err(|_| MobileError::failed(i18n::tr!("データ置き場を作れません。", "Could not create the data folder.")))?;
-        Ok(Arc::new(Self { dir, vault: Mutex::new(None) }))
+        Ok(Arc::new(Self {
+            dir,
+            vault: Mutex::new(None),
+            #[cfg(test)]
+            cloud: None,
+        }))
     }
 
     pub fn status(&self) -> VaultStatus {
@@ -460,14 +502,62 @@ impl MobileVault {
         self.with_vault(|v| v.add(&input, &mut OsRng))
     }
 
-    /// 移行の確かめ待ち（[`import::import_preview`]）を、この端末の Vault に保存する。保存した数を返す。
-    pub fn import_commit(&self, include_duplicates: bool) -> Result<u32, MobileError> {
-        let items = import::take(include_duplicates)?;
+    /// 移行: 書き出しファイル、または OS から直接受け取った CXF の JSON を読み、この端末の Vault の
+    /// 今の項目と突き合わせて、取り込む前の確認を返す。
+    pub fn import_preview(&self, data: Vec<u8>) -> Result<import::ImportPreview, MobileError> {
+        let current = self.with_vault(|v| {
+            v.list()?
+                .into_iter()
+                .map(|i| {
+                    let s = v.reveal(&i.id)?;
+                    Ok(importer::merge::Current {
+                        secret: Some(importer::merge::CurrentSecret {
+                            password: zeroize::Zeroizing::new(s.password.clone()),
+                            notes: zeroize::Zeroizing::new(s.notes.clone()),
+                            totp: zeroize::Zeroizing::new(s.totp.clone()),
+                            passkey_ids: s.passkeys.iter().map(|p| p.credential_id.clone()).collect(),
+                        }),
+                        id: i.id,
+                        url: i.url,
+                        username: i.username,
+                        title: i.title,
+                    })
+                })
+                .collect::<Result<Vec<_>, VaultError>>()
+        })?;
+        import::preview(data, &current, true)
+    }
+
+    /// 移行の確かめ待ちを、この端末の Vault に保存する。足した・書き換えた項目の数を返す。
+    pub fn import_commit(&self, conflicts: import::ImportChoice) -> Result<u32, MobileError> {
+        use importer::merge::Step;
+        let planned = import::take()?;
         self.with_vault(|v| {
-            for item in &items {
-                v.add(item, &mut OsRng)?;
+            let mut saved = 0u32;
+            for p in &planned {
+                match p.step(conflicts.into()) {
+                    Step::Add(item, passkeys) => {
+                        let id = v.add(item, &mut OsRng)?;
+                        for pk in passkeys {
+                            v.add_passkey(&id, pk.clone(), &mut OsRng)?;
+                        }
+                    }
+                    Step::Update(id, item, passkeys) => {
+                        v.update(id, item, &mut OsRng)?;
+                        for pk in passkeys {
+                            v.add_passkey(id, pk.clone(), &mut OsRng)?;
+                        }
+                    }
+                    Step::AddPasskeys(id, passkeys) => {
+                        for pk in passkeys {
+                            v.add_passkey(id, pk.clone(), &mut OsRng)?;
+                        }
+                    }
+                    Step::Skip => continue,
+                }
+                saved += 1;
             }
-            Ok(items.len() as u32)
+            Ok(saved)
         })
     }
 
@@ -552,16 +642,17 @@ impl MobileVault {
         }
         if let Some(vault_id) = Vault::<Platform>::stored_vault_id(&self.path()) {
             let device = DeviceShareStore::new(platform()?, &self.dir);
-            placement::clear(&vault_id, &everywhere(&device, &clouds()));
+            placement::clear(&vault_id, &everywhere(&device, &self.clouds()));
         }
         *self.lock_state() = None;
         std::fs::remove_dir_all(&self.dir).map_err(|_| MobileError::failed(i18n::tr!("データを消せません。", "Could not delete the data.")))
     }
 
-    /// 復旧断片で Vault を開き直し、この端末の新しい鍵に結び付ける。
-    /// この端末に預けてある断片があれば、それも使う（入力するのは残りだけでよい）。
+    /// Vault を開き直し、この端末の新しい鍵に結び付ける。
     ///
-    /// `shares` には、復旧キットの文章をそのまま入れてもよい（断片だけを拾う）。
+    /// 復旧断片は、この端末と OS のクラウド（iCloud キーチェーン / Block Store）から自動で集める。
+    /// アプリは `shares` を空で呼ぶ（利用者が入力するものはない）。`shares` は、以前の版で保存した
+    /// 復旧キットを持っている利用者のために残してある（キットの文章をそのまま入れてもよい。断片だけを拾う）。
     pub fn recover(&self, shares: Vec<String>) -> Result<RecoveryInfo, MobileError> {
         let mut inputs: Vec<Zeroizing<String>> = Vec::new();
         for raw in shares.into_iter().map(Zeroizing::new) {
@@ -580,7 +671,7 @@ impl MobileVault {
         let mut shares = inputs;
         let vault_id = Vault::<Platform>::stored_vault_id(&self.path()).ok_or(VaultError::NoVault)?;
         let device = DeviceShareStore::new(platform()?, &self.dir);
-        shares.extend(placement::collect(&vault_id, &everywhere(&device, &clouds())));
+        shares.extend(placement::collect(&vault_id, &everywhere(&device, &self.clouds())));
         // 復旧はファイルを開き直すので、開いている Vault を先に閉じる。
         *self.lock_state() = None;
         let refs: Vec<&str> = shares.iter().map(|s| s.as_str()).collect();
@@ -589,26 +680,18 @@ impl MobileVault {
         self.place_shares(&vault_id, new_shares)
     }
 
-    /// 利用者に渡した復旧断片が、まだ控えられていないか。真の間は、一覧で知らせる。
+    /// 復旧断片を置き切れていないか（預け先が足りない）。真の間は、端末を失うと復旧できないことを
+    /// 一覧で知らせる。
     pub fn recovery_pending(&self) -> bool {
         kit::is_pending(&self.dir)
     }
 
-    /// 利用者が復旧キットを保存した（控えた）。
-    pub fn confirm_recovery(&self) {
-        kit::clear_pending(&self.dir);
-    }
-
-    /// 復旧鍵を作り直し、断片を預け直す。控えるのを後回しにした利用者に、新しいキットを出すために使う。
-    /// これまでの断片（古いキット）は使えなくなる。解錠していること。
+    /// 復旧鍵を作り直し、断片を預け直す。預け先がそろったか（iCloud キーチェーンをオンにした・
+    /// 画面ロックを設定した）を確かめ直すために、一覧の知らせから呼ぶ。
+    /// これまでの断片は使えなくなる。解錠していること。
     pub fn refresh_recovery(&self) -> Result<RecoveryInfo, MobileError> {
         let (vault_id, shares) = self.with_vault(|v| Ok((v.vault_id().to_owned(), v.rotate_recovery(&mut OsRng)?)))?;
         self.place_shares(&vault_id, shares)
-    }
-
-    /// 復旧キットの文章（いまの表示言語）。ファイルに保存する・共有する・印刷するのに使う。
-    pub fn recovery_kit(&self, manual: Vec<String>, stored_in: Vec<String>) -> String {
-        kit::text(&manual, &stored_in, i18n::is_ja()).to_string()
     }
 }
 
@@ -640,17 +723,38 @@ mod tests {
         ItemForm { title: title.into(), username: "me".into(), url: "https://example.com".into(), password: password.into(), notes: "memo".into(), totp: String::new() }
     }
 
+    fn temp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("nohack-mobile-{name}-{}", generate_password(12).replace(|c: char| !c.is_ascii_alphanumeric(), "x")))
+    }
+
+    /// OS のクラウド（Block Store の代わりの見本）をつないだ Vault。
+    fn with_cloud(dir: &Path, cloud: &Arc<cloud_store::fake::FakeCloud>) -> MobileVault {
+        std::fs::create_dir_all(dir).unwrap();
+        MobileVault { dir: dir.to_owned(), vault: Mutex::new(None), cloud: Some(cloud.clone() as Arc<dyn cloud_store::PlatformCloudStore>) }
+    }
+
+    /// 以前の版と同じ形で Vault を作り、断片を返す（1 個目だけを端末に預ける。残りは「復旧キット」にあった分）。
+    fn create_like_an_old_version(vault: &MobileVault) -> Vec<Zeroizing<String>> {
+        let (opened, shares) = Vault::create(&vault.path(), platform().unwrap(), PROTECTION, &mut OsRng).unwrap();
+        let vault_id = opened.vault_id().to_owned();
+        *vault.lock_state() = Some(opened);
+        let info = vault.place_shares(&vault_id, shares.iter().map(|s| Zeroizing::new(s.to_string())).collect()).unwrap();
+        assert_eq!(info.stored_in.len(), 1);
+        shares
+    }
+
     #[test]
     fn create_use_lock_unlock_and_recover() {
-        let dir = std::env::temp_dir().join(format!("nohack-mobile-{}", generate_password(12).replace(|c: char| !c.is_ascii_alphanumeric(), "x")));
+        let dir = temp("vault");
         let vault = MobileVault::new(dir.to_string_lossy().into_owned()).unwrap();
         assert!(!vault.status().exists);
         assert!(matches!(vault.list(), Err(MobileError::Locked)));
 
         let info = vault.create().unwrap();
-        // 署名していないテストでは iCloud キーチェーンを使えないので、2 個を利用者に見せる
-        assert_eq!(info.tier, "manual");
-        assert_eq!(info.manual.len(), 2);
+        // テストには OS のクラウドがない。置けたのは端末の 1 個だけで、残りは捨てる（利用者には渡さない）。
+        assert_eq!(info.tier, "incomplete");
+        assert_eq!(info.stored_in.len(), 1);
+        assert!(vault.recovery_pending());
         assert!(vault.status().exists && vault.status().unlocked);
 
         let id = vault.add(form("GitHub", "s3cret")).unwrap();
@@ -695,59 +799,97 @@ mod tests {
         vault.unlock().unwrap();
         assert_eq!(vault.list().unwrap()[0].title, "GitHub");
 
-        // この端末に預けた 1 個と、控えた 1 個で復旧できる
-        let again = vault.recover(vec![info.manual[0].clone()]).unwrap();
-        assert_eq!(again.manual.len(), 2);
-        assert_eq!(vault.reveal(id.clone()).unwrap().password, "n3w");
-        // 古い断片は使えなくなる
-        assert!(vault.recover(vec![info.manual[1].clone()]).is_err());
+        // 端末の 1 個だけでは復旧できない。確かめることを伝える。
+        let missing = vault.recover(Vec::new()).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(missing.contains("Apple Account") || missing.contains("Google"), "{missing}");
         // 失敗した復旧の後は施錠されている。解錠すれば、データはそのまま残っている
         vault.unlock().unwrap();
+        assert_eq!(vault.reveal(id.clone()).unwrap().password, "n3w");
 
+        // 預け先がないままでは、作り直しても「まだ」のまま。施錠していると作り直せない
+        assert_eq!(vault.refresh_recovery().unwrap().tier, "incomplete");
+        assert!(vault.recovery_pending());
         vault.delete(id).unwrap();
         assert!(vault.list().unwrap().is_empty());
+        vault.lock();
+        assert!(matches!(vault.refresh_recovery(), Err(MobileError::Locked)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// 以前の版で保存した復旧キットは、いまも復旧に使える（画面からは、ほかに手がないときだけ入れる）。
     #[test]
-    fn recovery_kit_pending_refresh_and_paste() {
-        let dir = std::env::temp_dir().join(format!("nohack-mobile-kit-{}", generate_password(12).replace(|c: char| !c.is_ascii_alphanumeric(), "x")));
+    fn a_recovery_kit_from_an_old_version_still_recovers() {
+        let dir = temp("kit");
         let vault = MobileVault::new(dir.to_string_lossy().into_owned()).unwrap();
-        assert!(!vault.recovery_pending());
-
-        // 控える断片があるうちは「まだ」。控えたと答えると消える
-        let first = vault.create().unwrap();
-        assert_eq!(first.manual.len(), 2);
-        assert!(vault.recovery_pending());
-        vault.confirm_recovery();
-        assert!(!vault.recovery_pending());
+        let old = create_like_an_old_version(&vault);
         let id = vault.add(form("GitHub", "s3cret")).unwrap();
 
-        // 作り直すと新しい断片になり、また「まだ」に戻る
-        let fresh = vault.refresh_recovery().unwrap();
-        assert_eq!(fresh.manual.len(), 2);
-        assert!(fresh.manual.iter().all(|s| !first.manual.contains(s)));
-        assert!(vault.recovery_pending());
-        assert_eq!(vault.reveal(id.clone()).unwrap().password, "s3cret");
-
-        // 古い断片では復旧できない（古い 2 個をそろえても）
-        assert!(vault.recover(first.manual.clone()).is_err());
         // 断片として読めない入力は、形式の誤りとして断る
         assert!(vault.recover(vec!["  nhr1-not-a-share  ".into()]).is_err());
-
-        // キットの文章を 1 つの欄にそのまま貼り付けて復旧できる（どちらの言語でも拾える）
-        let text = vault.recovery_kit(fresh.manual.clone(), fresh.stored_in.clone());
-        for share in &fresh.manual {
-            assert!(text.contains(share.as_str()));
-        }
+        // キットの文章を、そのまま貼り付けて復旧できる（端末に預けた 1 個と合わせて 2 個）
+        let text = kit::text(&[old[1].to_string(), old[2].to_string()], &[], true).to_string();
         let again = vault.recover(vec![format!("\n{text}\n"), String::new()]).unwrap();
-        assert_eq!(again.manual.len(), 2);
-        assert!(vault.recovery_pending());
+        assert_eq!(again.tier, "incomplete");
+        assert_eq!(vault.reveal(id.clone()).unwrap().password, "s3cret");
+        // 復旧すると復旧鍵が作り直され、古い断片は使えなくなる（古い 2 個をそろえても）
+        assert!(vault.recover(vec![old[1].to_string(), old[2].to_string()]).is_err());
+        vault.unlock().unwrap();
         assert_eq!(vault.reveal(id).unwrap().password, "s3cret");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        // 施錠していると作り直せない
-        vault.lock();
-        assert!(matches!(vault.refresh_recovery(), Err(MobileError::Locked)));
+    /// Android を単独で使う場合: 画面ロックがあれば、端末に 1 個・Block Store に 2 個。
+    /// 端末の断片（端末の鍵）を失っても、Block Store の分だけで復旧できる。
+    #[test]
+    fn a_phone_on_its_own_recovers_from_the_os_cloud_alone() {
+        let dir = temp("cloud");
+        let cloud = cloud_store::fake::FakeCloud::new(true);
+        let vault = with_cloud(&dir, &cloud);
+        let info = vault.create().unwrap();
+        assert_eq!(info.tier, "single_cloud");
+        assert_eq!(info.stored_in.len(), 3);
+        assert!(!vault.recovery_pending(), "nothing is left for the user to keep");
+        assert_eq!(cloud.len(), 2);
+        let id = vault.add(form("GitHub", "s3cret")).unwrap();
+
+        // 端末の断片を失う（鍵ストアの鍵が無効になった、と同じ）。
+        let device_share = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("recovery-")));
+        std::fs::remove_file(device_share.expect("the device holds one share")).unwrap();
+        let again = vault.recover(Vec::new()).unwrap();
+        assert_eq!(again.tier, "single_cloud");
+        assert!(!vault.recovery_pending());
+        assert_eq!(vault.reveal(id.clone()).unwrap().password, "s3cret");
+        // 預け直しても、Block Store に残るのは新しい 2 個だけ
+        assert_eq!(cloud.len(), 2);
+
+        // クラウドが使えなければ、端末の 1 個では足りない
+        cloud.available.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(vault.recover(Vec::new()).is_err());
+        cloud.available.store(true, std::sync::atomic::Ordering::SeqCst);
+        vault.unlock().unwrap();
+        assert_eq!(vault.reveal(id).unwrap().password, "s3cret");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 画面ロックがない Android: Block Store は Google から中身が見えるので、1 個しか預けない。
+    /// 復旧の備えは「まだ」のまま。画面ロックを設定して確かめ直すと、そろう。
+    #[test]
+    fn without_a_screen_lock_recovery_stays_incomplete_until_one_is_set() {
+        let dir = temp("nolock");
+        let cloud = cloud_store::fake::FakeCloud::new(false);
+        let vault = with_cloud(&dir, &cloud);
+        let info = vault.create().unwrap();
+        assert_eq!(info.tier, "incomplete");
+        assert_eq!(cloud.len(), 1, "a store its provider can read gets one share only");
+        assert!(vault.recovery_pending());
+        assert!(vault.recover(Vec::new()).is_ok(), "the device share and the single cloud share still recover while both exist");
+        assert!(vault.recovery_pending());
+
+        cloud.screen_lock.store(true, std::sync::atomic::Ordering::SeqCst);
+        let info = vault.refresh_recovery().unwrap();
+        assert_eq!(info.tier, "single_cloud");
+        assert!(!vault.recovery_pending());
+        assert_eq!(cloud.len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

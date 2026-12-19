@@ -435,15 +435,35 @@ impl SharedDevice {
         Ok(())
     }
 
+    /// 移行: 中身を読み、共有の Vault の今の項目と突き合わせる。共有の Vault は他の端末に頼まないと
+    /// 中身を読めないので、サイトとユーザー名だけで比べる（一致は食い違いとして扱いを選んでもらう）。
+    pub fn import_preview(&self, data: Vec<u8>) -> Result<crate::import::ImportPreview, MobileError> {
+        let current: Vec<_> = self
+            .list()?
+            .into_iter()
+            .map(|i| importer::merge::Current { id: i.id, url: i.url, username: i.username, title: i.title, secret: None })
+            .collect();
+        crate::import::preview(data, &current, false)
+    }
+
     /// 移行の確かめ待ちを、パソコンと共有の Vault に保存し、他の端末には 1 回だけ知らせる。
-    pub fn import_commit(&self, include_duplicates: bool) -> Result<u32, MobileError> {
+    /// 共有の Vault はパスキーを持てないので、パスキーは保存しない。
+    pub fn import_commit(&self, conflicts: crate::import::ImportChoice) -> Result<u32, MobileError> {
+        use importer::merge::Step;
         let running = self.running()?;
         let ctx = self.context(&running)?;
-        let items = crate::import::take(include_duplicates)?;
+        let planned = crate::import::take()?;
         let mut saved = 0u32;
         let result = {
             let vault = lock(&running.vault);
-            items.iter().try_for_each(|item| vault.add(&ctx, item, &mut OsRng).map(|_| saved += 1)).map_err(sync_error)
+            planned
+                .iter()
+                .try_for_each(|p| match p.step(conflicts.into()) {
+                    Step::Add(item, _) => vault.add(&ctx, item, &mut OsRng).map(|_| saved += 1),
+                    Step::Update(id, item, _) => vault.update(&ctx, id, item, &mut OsRng).map(|_| saved += 1),
+                    Step::AddPasskeys(..) | Step::Skip => Ok(()),
+                })
+                .map_err(sync_error)
         };
         if saved > 0 {
             self.announce_change(&running, ctx.peers);

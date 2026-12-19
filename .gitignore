@@ -15,3 +15,4 @@ apps/desktop/src-tauri/embedded.provisionprofile
 apps/desktop/src-tauri/entitlements.release.plist
 apps/android/version.properties
 __pycache__/
+apps/desktop/src-tauri/plugins/

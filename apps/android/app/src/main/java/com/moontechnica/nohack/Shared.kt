@@ -56,6 +56,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.mobile_core.siteName
 import uniffi.mobile_core.DecryptRequest
+import uniffi.mobile_core.ImportChoice
+import uniffi.mobile_core.ImportPreview
 import uniffi.mobile_core.Item
 import uniffi.mobile_core.ItemForm
 import uniffi.mobile_core.ItemSecret
@@ -400,9 +402,12 @@ class SharedModel(app: Application) : AndroidViewModel(app) {
         return ok
     }
 
-    /** 移行の確かめ待ちを、パソコンと共有の Vault に保存する。保存した数を返す。 */
-    suspend fun importCommit(includeDuplicates: Boolean): Result<UInt> {
-        val result = attempt("import") { it.importCommit(includeDuplicates) }
+    /** 移行の中身を読み、パソコンと共有の Vault の今の項目と比べる（サイトとユーザー名で。パスキーは保存できない）。 */
+    suspend fun importPreview(data: ByteArray): Result<ImportPreview> = attempt("import-read") { it.importPreview(data) }
+
+    /** 移行の確かめ待ちを、パソコンと共有の Vault に保存する。保存（追加・変更）した数を返す。 */
+    suspend fun importCommit(conflicts: ImportChoice): Result<UInt> {
+        val result = attempt("import") { it.importCommit(conflicts) }
         if (result.isSuccess) syncItems()
         return result
     }

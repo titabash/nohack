@@ -11,6 +11,14 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
+    <!-- 直接の移行で書き出したアプリの名前を出すため、書き出しに応じるアプリだけを見えるようにする。 -->
+    <queries>
+        <intent>
+            <action android:name="androidx.identitycredentials.action.IMPORT_CREDENTIALS" />
+            <data android:scheme="content" />
+        </intent>
+    </queries>
+
     <!-- 鍵は端末の鍵ストアにあり、他の端末へは移せない。データだけを写しても開けないので、バックアップしない。 -->
     <application
         android:name=".NoHackApp"

@@ -6,6 +6,11 @@
 //! 通信（Iroh）は、使うまで始めない。端末が 1 台も登録されておらず、利用者がペアリングも始めていなければ、
 //! 外部のリレーに接続しない。
 //!
+//! 登録した端末は、復旧断片の置き場所の 1 つにもなる（[`PhoneShareStore`]）。端末宛ての断片は、端末が
+//! 取りに来るまで預かり箱（`approval_link::Outbox`）に置き、端末が保存したと答えたら消す。預かり箱も
+//! Secure Enclave で封印して置く。あわせて、暗号化済みのバックアップを端末に写す（このパソコンを
+//! 失ったときに、Vault のデータを端末から戻せるように）。
+//!
 //! 端末名簿と接続鍵は Secure Enclave で封印してデータ置き場に置く。持ち出しても、この Mac 以外では
 //! 開けない。ただし、この Mac 上で同じ利用者として動くプログラムがファイルを差し替えることまでは防げない。
 
@@ -13,18 +18,113 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use approval_link::{Connectivity, Host, LinkedDevice};
+use approval_link::{Connectivity, Host, LinkedDevice, Outbox, SealedSlot};
 use i18n::tr;
 use hardware_security::PlatformKeys;
 use rand_core::{OsRng, RngCore};
-use recovery_engine::placement::ShareStore;
+use recovery_engine::placement::{Provider, ShareStore, StoreError};
 use serde::{Deserialize, Serialize};
 use signed_approval::{DeviceRec, Operation};
 use vault_core::device_store::DeviceShareStore;
+use zeroize::Zeroizing;
 
 const SEED: &str = "approvallinkseed";
 const DEVICES: &str = "approvallinkdevices";
 const MODE: &str = "approvallinkmode";
+/// 端末へ渡す復旧断片の預かり箱。
+const OUTBOX: &str = "approvallinkoutbox";
+/// 端末に写すバックアップ（暗号化済み）。起動し直した後、解錠の前でも端末が取りに来られるように置いておく。
+const PHONE_BACKUP: &str = "phone-backup.nhbackup";
+
+/// 預かり箱の保存先。名簿と同じく、このパソコンの鍵で封印して置く。
+struct OutboxFile(std::path::PathBuf);
+
+impl SealedSlot for OutboxFile {
+    fn load(&self) -> Option<Zeroizing<Vec<u8>>> {
+        let text = store(&self.0).ok()?.get(OUTBOX, 0).ok().flatten()?;
+        Some(Zeroizing::new(text.as_bytes().to_vec()))
+    }
+
+    fn save(&self, bytes: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(bytes) else { return false };
+        store(&self.0).is_ok_and(|store| store.put(OUTBOX, 0, text).is_ok())
+    }
+}
+
+/// 登録したスマートフォンを、復旧断片の置き場所として扱う。
+///
+/// 預けた断片は、いったん預かり箱に集まる。置き終えたら [`PhoneShareStore::publish`] を呼ぶと、
+/// 端末が次に問い合わせてきたときに渡る。端末が受け取った断片は、もうここからは読めない
+/// （`get` は、まだこのパソコンに残っている分だけを返す）。
+pub struct PhoneShareStore {
+    outbox: Arc<Outbox>,
+    available: bool,
+}
+
+impl PhoneShareStore {
+    /// 集めた断片を、新しい預け入れとして端末に見せる。
+    pub fn publish(&self) {
+        self.outbox.publish();
+    }
+}
+
+impl ShareStore for PhoneShareStore {
+    fn label(&self) -> &str {
+        "登録したスマートフォン"
+    }
+
+    fn provider(&self) -> Provider {
+        Provider::Phone
+    }
+
+    fn is_available(&self) -> bool {
+        self.available
+    }
+
+    /// 認証された直接の通信路で渡し、端末の鍵で封印して置く。途中のどの提供元にも中身は見えない。
+    fn is_end_to_end_encrypted(&self) -> bool {
+        true
+    }
+
+    fn put(&self, vault_id: &str, slot: u8, share: &str) -> Result<(), StoreError> {
+        if !self.available {
+            return Err(StoreError::Unavailable);
+        }
+        self.outbox.stage(vault_id, slot, share).then_some(()).ok_or_else(|| StoreError::Failed("the outbox could not be saved".into()))
+    }
+
+    fn get(&self, vault_id: &str, slot: u8) -> Result<Option<Zeroizing<String>>, StoreError> {
+        Ok(self.outbox.get(vault_id, slot))
+    }
+
+    fn remove(&self, vault_id: &str, slot: u8) -> Result<(), StoreError> {
+        self.outbox.remove(vault_id, slot);
+        Ok(())
+    }
+}
+
+/// 本人だけが読めるファイルとして、置き換えで書く。
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&temp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&temp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    let replaced = written.and_then(|()| std::fs::rename(&temp, path));
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    replaced
+}
 
 /// 通信を伴う処理を、非同期ランタイムの外のスレッドで実行する。
 fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
@@ -87,6 +187,8 @@ fn save_devices(dir: &Path, devices: &[LinkedDevice]) {
 pub struct Link {
     runtime: Option<tokio::runtime::Runtime>,
     host: Host,
+    /// 端末へ渡す復旧断片の預かり箱。
+    outbox: Arc<Outbox>,
     /// ブラウザ拡張への入力に、端末の署名を求めるか（既定は求める）。
     fill_needs_device: AtomicBool,
     dir: std::path::PathBuf,
@@ -110,7 +212,66 @@ impl Link {
             runtime.block_on(Host::spawn(&seed, connectivity, load_devices(dir), move |devices| save_devices(&save_dir, devices)))
         })
         .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self { runtime: Some(runtime), host, fill_needs_device: AtomicBool::new(fill_needs_device), dir: dir.to_owned() }))
+        let outbox = Arc::new(Outbox::open(Box::new(OutboxFile(dir.to_owned()))));
+        host.attach_outbox(Arc::clone(&outbox));
+        let link = Self { runtime: Some(runtime), host, outbox, fill_needs_device: AtomicBool::new(fill_needs_device), dir: dir.to_owned() };
+        // 以前の版で登録した端末がある場合や、預かる端末が失効していた場合に、預かる端末を決め直す。
+        if link.recovery_phone().is_none() {
+            link.designate_latest();
+        }
+        // 前回までに作ったバックアップを、端末が取りに来られるようにする。
+        if link.recovery_phone().is_some() {
+            if let Ok(bytes) = std::fs::read(dir.join(PHONE_BACKUP)) {
+                if let Some((vault_id, _)) = vault_core::backup::peek(&bytes) {
+                    link.host.set_backup(Some((vault_id, bytes)));
+                }
+            }
+        }
+        Ok(Arc::new(link))
+    }
+
+    pub fn outbox(&self) -> &Outbox {
+        &self.outbox
+    }
+
+    /// 復旧断片を預かる端末（名簿にあって、失効していないもの）。
+    pub fn recovery_phone(&self) -> Option<DeviceRec> {
+        let id = self.outbox.designated()?;
+        self.host.devices().into_iter().map(|d| d.rec).find(|rec| rec.id == id && rec.revoked_at.is_none())
+    }
+
+    /// 復旧断片を預かる端末を決める。呼び出し側は、続けて復旧鍵を作り直して預け直すこと
+    /// （前の端末が持っている断片を無効にする）。
+    pub fn designate(&self, device_id: &str) {
+        self.outbox.designate(Some(device_id));
+    }
+
+    /// いちばん最近に登録した有効な端末を、復旧断片を預かる端末にする。端末がなければ、預けない
+    /// ことにして、端末向けのバックアップも捨てる。替わったら真。
+    pub fn designate_latest(&self) -> bool {
+        let latest = self.host.devices().into_iter().map(|d| d.rec).filter(|rec| rec.revoked_at.is_none()).max_by_key(|rec| rec.enrolled_at);
+        let changed = self.outbox.designate(latest.as_ref().map(|rec| rec.id.as_str()));
+        if latest.is_none() {
+            self.host.set_backup(None);
+            let _ = std::fs::remove_file(self.dir.join(PHONE_BACKUP));
+        }
+        changed
+    }
+
+    /// 登録したスマートフォンの置き場所。預かる端末がなければ「使えない」置き場所になる。
+    pub fn phone_store(&self) -> PhoneShareStore {
+        PhoneShareStore { outbox: Arc::clone(&self.outbox), available: self.recovery_phone().is_some() }
+    }
+
+    /// 端末に写すバックアップ（暗号化済み）を差し替える。預かる端末がなければ何もしない。
+    pub fn set_phone_backup(&self, vault_id: &str, bytes: &[u8]) {
+        if self.recovery_phone().is_none() {
+            return;
+        }
+        if write_private(&self.dir.join(PHONE_BACKUP), bytes).is_err() {
+            eprintln!("could not save the backup for the phone");
+        }
+        self.host.set_backup(Some((vault_id.to_owned(), bytes.to_vec())));
     }
 
     pub fn host(&self) -> &Host {

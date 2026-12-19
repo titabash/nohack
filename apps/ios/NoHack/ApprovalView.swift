@@ -11,7 +11,42 @@ final class ApprovalModel: ObservableObject {
         case paired
     }
 
+    /// 新しいパソコンへの復旧（このスマートフォンが預かっている復旧の備えを送る）の段階。
+    enum Restore: Equatable {
+        case none
+        /// 新しいパソコンに接続している。
+        case joining
+        /// パソコンの画面と見比べる 6 桁を出している。まだ何も送っていない。
+        case confirm(sas: String)
+        /// 本人確認を通して、送っている。
+        case sending(sas: String)
+        /// 送り終えた。パソコンでの復元を待っている。
+        case waitingComputer
+        case done
+        /// 失敗。`message` はコアの知らせ（なければ決まった文を出す）。
+        case failed(message: String?)
+
+        /// パソコンに進み具合を尋ねる段階か。
+        var polling: Bool {
+            switch self {
+            case .confirm, .waitingComputer: return true
+            default: return false
+            }
+        }
+
+        /// 進んでいる途中か（ふだんの問い合わせを止める）。
+        var active: Bool {
+            switch self {
+            case .none, .done, .failed: return false
+            default: return true
+            }
+        }
+    }
+
     @Published var state: State = .unpaired
+    @Published var restore: Restore = .none
+    /// このスマートフォンが預かっている、パソコンの復旧の備え（まだ調べていなければ nil）。
+    @Published var guardStatus: RecoveryGuardStatus?
     @Published var pending: [PendingApproval] = []
     @Published var message: String?
     @Published var busy = false
@@ -24,10 +59,18 @@ final class ApprovalModel: ObservableObject {
 
     private let device: ApprovalDevice?
     private var poller: Task<Void, Never>?
+    /// 復旧の備えの受け取り（預け入れ・バックアップ）を走らせているか。
+    private var guardSyncing = false
+    /// 次に復旧の備えを確かめる時刻。
+    private var guardDue = Date.distantPast
+    /// 復旧の備えを確かめる間隔（預け入れそのものは、承認の問い合わせのたびに見ている）。
+    private static let guardEvery: TimeInterval = 20
 
     init() {
         let dir = VaultLocation.dataDirectory().appendingPathComponent("approval", isDirectory: true)
         device = try? ApprovalDevice(dataDir: dir.path)
+        // 預かった復旧の備え（封印した断片・暗号化済みのバックアップ）も、端末のパスコードを入力するまで読めないファイルにする。
+        try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: dir.path)
         if device?.isPaired() == true { state = .pairing(sas: nil) } // 確認済みかは、問い合わせて決める
     }
 
@@ -41,6 +84,8 @@ final class ApprovalModel: ObservableObject {
         if Preview.active { return }
         #endif
         guard poller == nil, device != nil else { return }
+        // 前面に来たら、復旧の備えをすぐ確かめる。
+        guardDue = .distantPast
         poller = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.tick()
@@ -62,8 +107,54 @@ final class ApprovalModel: ObservableObject {
         }
     }
 
+    /// 復旧の備えを受け取る（預け入れ・置き場所の手入れ・バックアップ）。本人確認は求めない。
+    /// バックアップは大きいことがあるので、承認の問い合わせとは別に走らせる。
+    private func syncGuard(force: Bool = false) {
+        guard let device, !guardSyncing, !restore.active, force || Date() >= guardDue else { return }
+        guardSyncing = true
+        guardDue = Date().addingTimeInterval(Self.guardEvery)
+        let paired = state == .paired
+        Task {
+            let status = await Task.detached { () -> RecoveryGuardStatus in
+                if paired { try? device.syncRecoveryGuard() }
+                return device.recoveryGuardStatus()
+            }.value
+            guardStatus = status
+            guardSyncing = false
+        }
+    }
+
+    /// 新しいパソコンへの復旧の進み具合を確かめる。
+    private func tickRestore() async {
+        guard let device else { return }
+        switch restore {
+        case .confirm, .waitingComputer:
+            guard let phase = try? await Task.detached(operation: { try device.restorePhase() }).value else { return }
+            // 確かめている間に、利用者が進めた・やめた。
+            guard restore.polling else { return }
+            switch phase {
+            case .done:
+                restore = .done
+                state = .paired
+                pending = []
+                message = nil
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                syncGuard(force: true)
+            case .failed: restore = .failed(message: nil)
+            case .unknown: restore = .failed(message: String(localized: "この復旧は期限切れです。パソコンで、もう一度やり直してください。"))
+            case .waiting, .sending, .received: break
+            }
+        default: break
+        }
+    }
+
     private func tick() async {
         guard let device else { return }
+        if restore.active {
+            await tickRestore()
+            return
+        }
+        syncGuard()
         switch state {
         case .unpaired:
             return
@@ -74,6 +165,8 @@ final class ApprovalModel: ObservableObject {
                 case .confirmed:
                     state = .paired
                     message = String(localized: "パソコンとの登録が完了しました。")
+                    // 登録の直後に、パソコンが復旧の備えを預けてくる。
+                    syncGuard(force: true)
                 case .rejected:
                     state = .unpaired
                     message = String(localized: "パソコンで登録が拒否されました。")
@@ -127,6 +220,58 @@ final class ApprovalModel: ObservableObject {
         }
     }
 
+    /// 読み取ったパソコンの QR を、種類で振り分ける（登録か、新しいパソコンへの復旧か）。
+    func scanned(code: String) {
+        switch scanKind(code: code) {
+        case .restore: beginRestore(code: code)
+        case .pairing, .unknown: pair(code: code)
+        }
+    }
+
+    // MARK: 新しいパソコンへの復旧
+
+    func beginRestore(code: String) {
+        guard let device, !busy, !restore.active else { return }
+        busy = true
+        message = nil
+        restore = .joining
+        let name = UIDevice.current.name
+        Task {
+            defer { busy = false }
+            do {
+                let sas = try await Task.detached { try device.beginRestore(code: code, deviceName: name) }.value
+                restore = .confirm(sas: sas)
+            } catch {
+                restore = .failed(message: text(error))
+            }
+        }
+    }
+
+    /// 利用者が、番号がパソコンの画面と同じだと確かめた。本人確認（Face ID）はコアが求める。
+    func confirmRestore() {
+        guard let device, !busy, case .confirm(let sas) = restore else { return }
+        busy = true
+        restore = .sending(sas: sas)
+        Task {
+            defer { busy = false }
+            do {
+                try await Task.detached { try device.confirmRestore() }.value
+                restore = .waitingComputer
+            } catch {
+                // 本人確認を取り消しただけなら、番号の確認に戻る。
+                if case .Cancelled? = error as? MobileError { restore = .confirm(sas: sas) } else { restore = .failed(message: text(error)) }
+            }
+        }
+    }
+
+    /// 復旧をやめる・結果の表示を閉じる。
+    func endRestore() {
+        let wasActive = restore.active
+        restore = .none
+        guard let device, wasActive else { return }
+        Task { await Task.detached { device.cancelRestore() }.value }
+    }
+
     func approve(_ item: PendingApproval) {
         guard let device, !busy else { return }
         busy = true
@@ -167,6 +312,7 @@ final class ApprovalModel: ObservableObject {
             state = .unpaired
             pending = []
             message = nil
+            syncGuard(force: true)
         }
     }
 }
@@ -216,13 +362,17 @@ struct ApprovalSheet: View {
                     }
                     if proposing { SharedSections() }
 
-                    // 2. いまの状態
-                    switch approval.state {
-                    case .unpaired: unpairedSection
-                    case .pairing(let sas): pairingSection(sas)
-                    case .paired:
-                        if nothingWaiting {
-                            hero(nil, "承認待ちはありません", "パソコンで操作すると、ここに依頼が届きます。")
+                    // 2. いまの状態（新しいパソコンへの復旧の途中は、それだけを出す）
+                    if approval.restore != .none {
+                        RestoreSection()
+                    } else {
+                        switch approval.state {
+                        case .unpaired: unpairedSection
+                        case .pairing(let sas): pairingSection(sas)
+                        case .paired:
+                            if nothingWaiting {
+                                hero(nil, "承認待ちはありません", "パソコンで操作すると、ここに依頼が届きます。")
+                            }
                         }
                     }
                     if let message = approval.message {
@@ -230,8 +380,13 @@ struct ApprovalSheet: View {
                     }
                     if !proposing { SharedSections() }
 
-                    // 3. 解除
-                    if approval.state == .paired {
+                    // 3. パソコンの復旧の備え（預かっているもの）と、新しいパソコンへの復旧の入り口
+                    if approval.restore == .none, approval.state == .paired || approval.guardStatus?.holding == true {
+                        GuardSection { scanning = true }
+                    }
+
+                    // 4. 解除
+                    if approval.state == .paired, approval.restore == .none {
                         VaultSection(footer: "このスマートフォンは、パソコンの承認に使う端末として登録されています。") {
                             Button(role: .destructive) { confirmUnpair = true } label: {
                                 Text("ペアリングを解除").font(.body.weight(.semibold)).foregroundStyle(Brand.danger)
@@ -274,13 +429,14 @@ struct ApprovalSheet: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { CloseButton(bare: true) { dismiss() } } }
             .fullScreenCover(isPresented: $scanning) {
                 QRScannerView(
-                    onScan: { approval.pair(code: $0); scanning = false },
+                    // 登録の QR と、「スマートフォンから復旧」の QR のどちらも読める。種類はコアが見分ける。
+                    onScan: { approval.scanned(code: $0); scanning = false },
                     cancel: { scanning = false },
                     // 版の違う QR（nhq1- など）もここでは通す。共通コアが「両方のアプリを更新する」案内を返す。
-                    accepts: { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("nhq") },
+                    accepts: { scanKind(code: $0) != .unknown },
                     title: "パソコンの QR を読み取る",
-                    hint: "パソコンの NoHack「設定 → スマートフォンによる承認」の QR を枠に入れてください",
-                    wrongHint: "これは NoHack のペアリングの QR ではありません",
+                    hint: "パソコンの NoHack に出ている QR（スマートフォンの登録、またはスマートフォンから復旧）を枠に入れてください",
+                    wrongHint: "これは NoHack のパソコンの QR ではありません",
                     deniedHint: "設定アプリの NoHack でカメラを許可してください。"
                 )
             }
@@ -331,6 +487,116 @@ struct ApprovalSheet: View {
                     .buttonStyle(SecondaryButtonStyle(danger: true))
             }
             .padding(16)
+        }
+    }
+}
+
+// MARK: パソコンの復旧
+
+/// このスマートフォンが預かっている、パソコンの復旧の備え。新しいパソコンへの復旧の入り口も、ここに置く。
+/// 利用者が保存するもの・書き写すものはない。
+struct GuardSection: View {
+    @EnvironmentObject var approval: ApprovalModel
+    let scan: () -> Void
+
+    /// いまのパソコンの分を預かっているか（登録していないときは、預かっているものがあれば真）。
+    private var holding: Bool {
+        guard let status = approval.guardStatus, status.holding else { return false }
+        return status.currentComputer || approval.state != .paired
+    }
+
+    private var detail: String {
+        guard let status = approval.guardStatus, holding else {
+            return String(localized: "パソコンで NoHack を開いている間に、自動で受け取ります。")
+        }
+        var parts = [status.place == "cloud"
+            ? String(localized: "保存先: iCloud キーチェーン（機種変更しても引き継がれます）")
+            : String(localized: "保存先: この iPhone の中")]
+        if status.updatedAtMs > 0 {
+            let date = Date(timeIntervalSince1970: TimeInterval(status.updatedAtMs) / 1000)
+            parts.append(String(localized: "最後の更新: \(date.formatted(date: .abbreviated, time: .shortened))"))
+        }
+        if !status.backup { parts.append(String(localized: "Vault のバックアップは、まだ受け取っていません。")) }
+        return parts.joined(separator: "\n")
+    }
+
+    var body: some View {
+        VaultSection(header: "パソコンの復旧の備え", footer: "パソコンを失ったときは、新しいパソコンの NoHack で「スマートフォンから復旧」を選び、出てきた QR をここから読み取ります。") {
+            HStack(alignment: .top, spacing: 12) {
+                IconBox(systemName: holding ? "checkmark.shield.fill" : "hourglass",
+                        tint: holding ? Brand.brandText : Brand.muted, background: holding ? Brand.brandSoft : Brand.surface3, size: 32)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(holding ? "このスマートフォンが、パソコンの復旧の備えを預かっています" : "まだ受け取っていません")
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Brand.text).fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: detail).font(.footnote).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .accessibilityElement(children: .combine)
+            Rectangle().fill(Color.white.opacity(0.06)).frame(height: 1)
+            Button(action: scan) {
+                Label("新しいパソコンに復旧する", systemImage: "qrcode.viewfinder").font(.body.weight(.semibold))
+                    .foregroundStyle(Brand.brandText).frame(maxWidth: .infinity, minHeight: 50).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).disabled(approval.busy || !approval.available)
+        }
+    }
+}
+
+/// 新しいパソコンへの復旧。番号を見比べ、本人確認をして、預かっている復旧の備えを送る。
+struct RestoreSection: View {
+    @EnvironmentObject var approval: ApprovalModel
+
+    var body: some View {
+        VaultSection(header: "パソコンを復旧") {
+            VStack(alignment: .leading, spacing: 14) {
+                switch approval.restore {
+                case .none: EmptyView()
+                case .joining:
+                    WaitingRow(text: "パソコンに接続しています")
+                case .confirm(let sas), .sending(let sas):
+                    Text("パソコンの画面と同じ番号ですか？").font(.headline).foregroundStyle(Brand.text)
+                    CodeDisplay(text: sas, size: 40).accessibilityLabel("確認の番号 \(sas)")
+                    Text("同じ番号のときだけ進めてください。このスマートフォンが預かっている復旧の備えを、このパソコンへ送ります。")
+                        .font(.footnote).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                    if !approval.restore.polling {
+                        WaitingRow(text: "パソコンへ送っています")
+                    } else {
+                        Button { approval.confirmRestore() } label: { Label("同じです。復旧する", systemImage: "faceid") }
+                            .buttonStyle(PrimaryButtonStyle()).disabled(approval.busy)
+                        Button { approval.endRestore() } label: { Text("ちがう・やめる") }
+                            .buttonStyle(SecondaryButtonStyle(danger: true)).disabled(approval.busy)
+                    }
+                case .waitingComputer:
+                    Text("パソコンに届きました").font(.headline).foregroundStyle(Brand.text)
+                    StepRow(number: 1, text: "パソコンの画面で、番号が同じことを確かめて「復元する」を押す")
+                    StepRow(number: 2, text: "復元が終わるまで、この画面を開いたままにする")
+                    WaitingRow(text: "パソコンでの復元を待っています")
+                    Button { approval.endRestore() } label: { Text("やめる") }
+                        .buttonStyle(SecondaryButtonStyle(danger: true))
+                case .done:
+                    result("checkmark.circle.fill", Brand.brandText, "パソコンを復旧しました",
+                           String(localized: "このスマートフォンは、新しいパソコンに登録されました。これまでどおり、ここで承認できます。"))
+                case .failed(let message):
+                    result("exclamationmark.triangle.fill", Brand.warn, "復旧できませんでした",
+                           message ?? String(localized: "パソコンで、もう一度「スマートフォンから復旧」を始めて、QR を読み取り直してください。"))
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private func result(_ icon: String, _ tint: Color, _ title: LocalizedStringKey, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: icon).foregroundStyle(tint).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.headline).foregroundStyle(Brand.text)
+                    Text(verbatim: text).font(.footnote).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Button { approval.endRestore() } label: { Text("閉じる") }.buttonStyle(SecondaryButtonStyle())
         }
     }
 }

@@ -83,18 +83,34 @@ enum Preview {
         )
     }
 
+    /// 預かっている復旧の備えの見本。
+    static func guardStatus(holding: Bool) -> RecoveryGuardStatus {
+        RecoveryGuardStatus(holding: holding, currentComputer: holding, generation: holding ? 3 : 0, shares: holding ? 1 : 0,
+                            place: holding ? "cloud" : "", backup: holding,
+                            updatedAtMs: holding ? UInt64(Date().timeIntervalSince1970 * 1000) - 3_600_000 : 0)
+    }
+
     @MainActor
     static func apply(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
         guard let name else { return }
         switch name {
         case "setup": model.screen = .setup
-        case "shares":
-            model.screen = .shares(RecoveryInfo(manual: ["nhr1-2-1-k7m2q9x4c8v5b3n6-w1e0r8t7y5u3i2o9-p4a6s8d1f3g5h7j9", "nhr1-2-2-z8x6c4v2b0n9m7k5-j3h1g9f7d5s3a1p0-o8i6u4y2t0r8e6w4"], storedIn: [], tier: "manual"))
-        case "shares-cloud":
-            model.screen = .shares(RecoveryInfo(manual: ["nhr1-2-2-z8x6c4v2b0n9m7k5-j3h1g9f7d5s3a1p0-o8i6u4y2t0r8e6w4"], storedIn: ["iCloud"], tier: "single_cloud"))
         case "recovery-banner": model.screen = .list; model.items = items; model.recoveryPending = true
         case "locked": model.screen = .locked
-        case "recover": model.screen = .recover
+        // recover-notfound は、自動の復旧で見つからなかったあとの案内（RootView が見分ける）。
+        case "recover", "recover-notfound": model.screen = .recover
+        // パソコンの復旧の備え（預かっている・まだ）と、新しいパソコンへの復旧の各段階。通信はしない。
+        case "guard-holding":
+            model.screen = .locked; approval.state = .paired; approval.sheet = true
+            approval.guardStatus = guardStatus(holding: true)
+        case "guard-waiting":
+            model.screen = .locked; approval.state = .paired; approval.sheet = true
+            approval.guardStatus = guardStatus(holding: false)
+        case "restore-confirm": model.screen = .locked; approval.state = .paired; approval.restore = .confirm(sas: "482 915"); approval.sheet = true
+        case "restore-sending": model.screen = .locked; approval.state = .paired; approval.restore = .sending(sas: "482 915"); approval.sheet = true
+        case "restore-waiting": model.screen = .locked; approval.state = .paired; approval.restore = .waitingComputer; approval.sheet = true
+        case "restore-done": model.screen = .locked; approval.state = .paired; approval.restore = .done; approval.sheet = true
+        case "restore-failed": model.screen = .locked; approval.state = .unpaired; approval.restore = .failed(message: nil); approval.sheet = true
         case "list-empty": model.screen = .list
         case "toast":
             model.screen = .list; model.items = items
@@ -122,7 +138,8 @@ enum Preview {
             model.screen = .list; model.items = Array(items.prefix(3)); approval.state = .paired
             shared.stage = .ready; shared.unlocked = true; shared.items = sharedItems; shared.itemCount = sharedItems.count
         // 移行の画面（ファイルは読まない）。import / import-preview / import-done はパソコンと共有ありで、取り込み先を選べる。
-        case "import", "import-steps", "import-preview", "import-done":
+        case "import", "import-steps", "import-preview", "import-done", "import-preview-keep", "import-direct", "import-shared",
+             "import-receive", "import-done-direct":
             model.screen = .list; model.items = items; approval.state = .paired
             shared.stage = .ready; shared.unlocked = true; shared.items = sharedItems; shared.itemCount = sharedItems.count
         // 取り込み先を選ばない（パソコンと共有なし）。
@@ -136,30 +153,48 @@ enum Preview {
     }
 
     /// 移行の画面の、始める段階。
+    /// import-preview: ファイルから・この iPhone（違いの各種類）。import-direct: 直接受け取った（パスキーあり）。
+    /// import-shared: パソコンと共有へ（パスキーは保存できない）。import-receive: 直接受け取る前に取り込み先を選ぶ。
     static var importStep: ImportView.Step {
         switch name {
-        case "import-preview": return .preview(importPreview)
-        case "import-done": return .done(38)
+        case "import-preview", "import-preview-keep": return .preview(importPreview(direct: false, shared: false))
+        case "import-direct": return .preview(importPreview(direct: true, shared: false))
+        case "import-shared": return .preview(importPreview(direct: true, shared: true))
+        case "import-receive", "import-receive-failed": return .receive
+        case "import-done", "import-done-direct": return .done(38)
         default: return .pick
         }
     }
 
-    static var importDestination: ImportView.Destination { .phone }
+    static var importDestination: ImportView.Destination { name == "import-shared" ? .shared : .phone }
+
+    static var importChoice: ImportChoice { name == "import-preview-keep" ? .keepCurrent : .keepBoth }
+
+    static var importIncoming: TransferInbox.Incoming? {
+        name == "import-receive" ? .token(UUID(uuid: (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))) : nil
+    }
+
+    static var importDirectDone: Bool { name == "import-done-direct" }
 
     /// 取り込む前の確認の見本（架空の書き出し）。GitHub と Notion は、見本の一覧にすでにある。
-    static let importPreview: ImportPreview = {
+    static func importPreview(direct: Bool, shared: Bool) -> ImportPreview {
         let samples: [ImportSample] = [
-            ImportSample(title: "GitHub", username: "octo-dev", host: "github.com", duplicate: true),
-            ImportSample(title: "Amazon", username: "sample.user@example.com", host: "amazon.com", duplicate: false),
-            ImportSample(title: "Notion", username: "sample.user@example.com", host: "notion.so", duplicate: true),
-            ImportSample(title: "Dropbox", username: "sample.user@example.com", host: "dropbox.com", duplicate: false),
-            ImportSample(title: "社内ポータル（経費精算・勤怠・ワークフロー申請システム）", username: "a-very-long-user-name-for-truncation-check@corp.example.co.jp", host: "portal.example.co.jp", duplicate: false),
-            ImportSample(title: "Netflix", username: "octo-dev", host: "netflix.com", duplicate: false),
-            ImportSample(title: String(localized: "銀行の暗証番号のメモ"), username: "", host: "", duplicate: false),
-            ImportSample(title: "Discord", username: "octo_dev", host: "discord.com", duplicate: false),
+            ImportSample(title: "GitHub", username: "octo-dev", host: "github.com", status: .conflict, passkey: false),
+            ImportSample(title: "Amazon", username: "sample.user@example.com", host: "amazon.com", status: .new, passkey: direct),
+            ImportSample(title: "Notion", username: "sample.user@example.com", host: "notion.so", status: shared ? .conflict : .update, passkey: false),
+            ImportSample(title: "Google", username: "sample.user@gmail.com", host: "accounts.google.com", status: .same, passkey: false),
+            ImportSample(title: "社内ポータル（経費精算・勤怠・ワークフロー申請システム）", username: "a-very-long-user-name-for-truncation-check@corp.example.co.jp", host: "portal.example.co.jp", status: .new, passkey: false),
+            ImportSample(title: "Netflix", username: "octo-dev", host: "netflix.com", status: .new, passkey: false),
+            ImportSample(title: String(localized: "銀行の暗証番号のメモ"), username: "", host: "", status: .new, passkey: false),
+            ImportSample(title: "Discord", username: "octo_dev", host: "discord.com", status: .new, passkey: direct),
         ]
-        return ImportPreview(source: "1Password", total: 42, duplicates: 2, skipped: 3, merged: 1, withTotp: 7, samples: samples)
-    }()
+        if shared {
+            return ImportPreview(source: "Apple Passwords", direct: true, total: 42, newItems: 38, same: 1, update: 0, conflict: 3,
+                                 passkeys: 2, withTotp: 7, passkeysUnsupported: true, skipped: 0, merged: 0, samples: samples)
+        }
+        return ImportPreview(source: direct ? "Apple Passwords" : "1Password", direct: direct, total: 42, newItems: 36, same: 2, update: 3, conflict: 1,
+                             passkeys: direct ? 2 : 0, withTotp: 7, passkeysUnsupported: false, skipped: direct ? 0 : 3, merged: direct ? 0 : 1, samples: samples)
+    }
 
     /// アプリの画面の代わりに出す、拡張の画面（拡張はシミュレーターで単独では開けないため）。
     @MainActor @ViewBuilder

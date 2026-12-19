@@ -8,7 +8,7 @@ fn ok(bytes: &[u8]) -> Parsed {
 }
 
 fn first(p: &Parsed) -> &ItemInput {
-    &p.items[0]
+    &p.items[0].item
 }
 
 #[test]
@@ -19,7 +19,7 @@ fn chrome() {
     assert_eq!((first(&p).title.as_str(), first(&p).username.as_str(), first(&p).password.as_str()), ("example.com", "alice", "pw1"));
     assert_eq!(first(&p).notes, "line1\nline2");
     // 名前がなければ、URL のホスト名を題名にする。
-    assert_eq!(p.items[1].title, "other.test");
+    assert_eq!(p.items[1].item.title, "other.test");
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn bitwarden_csv_skips_cards_and_keeps_notes() {
     assert_eq!(p.skipped, 1);
     assert_eq!(first(&p).notes, "pin: 1234");
     assert_eq!(first(&p).totp, "JBSWY3DPEHPK3PXP");
-    assert_eq!(p.items[1].notes, "ssid home");
+    assert_eq!(p.items[1].item.notes, "ssid home");
 }
 
 #[test]
@@ -57,8 +57,8 @@ fn lastpass_secure_notes() {
     let p = ok(b"url,username,password,totp,extra,name,grouping,fav\nhttps://a.example,frank,pw,,,A,Work,0\nhttp://sn,,,,secret note body,Note,Personal,0\n");
     assert_eq!(p.source, Source::LastPass);
     assert_eq!(p.items.len(), 2);
-    assert_eq!(p.items[1].url, "");
-    assert_eq!(p.items[1].notes, "secret note body");
+    assert_eq!(p.items[1].item.url, "");
+    assert_eq!(p.items[1].item.notes, "secret note body");
 }
 
 #[test]
@@ -196,5 +196,164 @@ fn dashlane_zip_with_secure_notes() {
     let p = ok(&out.into_inner());
     assert_eq!(p.source, Source::Dashlane);
     assert_eq!(p.items.len(), 2);
-    assert_eq!(p.items[1].notes, "1234");
+    assert_eq!(p.items[1].item.notes, "1234");
+}
+
+// ---- 直接の受け取り（CXF）とマージ ----
+
+/// テスト用の P-256 の秘密鍵（PKCS#8 DER）を base64url で。
+fn pkcs8_b64() -> String {
+    use base64::Engine;
+    use p256::pkcs8::EncodePrivateKey;
+    let key = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.to_pkcs8_der().unwrap().as_bytes())
+}
+
+fn cxf_sample() -> String {
+    format!(
+        r#"{{"version":{{"major":1,"minor":0}},"exporterRpId":"com.example.pm","exporterDisplayName":"Example PM","timestamp":1700000000,
+        "accounts":[{{"id":"AQID","username":"u","email":"e","collections":[],"items":[
+          {{"id":"AQ","creationAt":1700000000,"title":"Example","scope":{{"urls":["https://example.com/login","https://alt.example.com"],"androidApps":[]}},
+            "credentials":[
+              {{"type":"basic-auth","username":{{"fieldType":"string","value":"alice"}},"password":{{"fieldType":"concealed-string","value":"pw1"}}}},
+              {{"type":"passkey","credentialId":"CQk","rpId":"example.com","username":"alice","userDisplayName":"Alice","userHandle":"Bw","key":"{key}"}},
+              {{"type":"totp","secret":"JBSWY3DPEHPK3PXP","period":30,"digits":6,"algorithm":"sha1","issuer":"Example"}},
+              {{"type":"note","content":{{"fieldType":"string","value":"hello"}}}}]}},
+          {{"id":"Ag","title":"","credentials":[
+              {{"type":"passkey","credentialId":"Cgo","rpId":"passkey-only.example","username":"bob","userDisplayName":"Bob","userHandle":"CA","key":"{key}"}}]}},
+          {{"id":"Aw","title":"Card","credentials":[{{"type":"credit-card","number":{{"fieldType":"string","value":"4111"}}}}]}}
+        ]}}]}}"#,
+        key = pkcs8_b64()
+    )
+}
+
+#[test]
+fn credential_exchange_brings_passwords_passkeys_and_2fa() {
+    let p = ok(cxf_sample().as_bytes());
+    assert_eq!(p.source, Source::Exchange);
+    assert_eq!(p.label, "Example PM");
+    assert_eq!((p.items.len(), p.skipped), (2, 1));
+    let first = &p.items[0];
+    assert_eq!((first.item.username.as_str(), first.item.password.as_str()), ("alice", "pw1"));
+    assert_eq!(first.item.url, "https://example.com/login");
+    assert!(first.item.totp.starts_with("otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP"));
+    assert!(totp::Totp::parse(&first.item.totp).is_ok());
+    assert!(first.item.notes.contains("hello") && first.item.notes.contains("https://alt.example.com"));
+    assert_eq!(first.passkeys.len(), 1);
+    assert_eq!(first.passkeys[0].rp_id, "example.com");
+    // 受け取った鍵で署名できる。
+    assert!(first.passkeys[0].public_key_cose().is_ok());
+    let second = &p.items[1];
+    assert_eq!((second.item.title.as_str(), second.item.url.as_str()), ("passkey-only.example", "https://passkey-only.example"));
+    assert_eq!(second.passkeys.len(), 1);
+}
+
+#[test]
+fn a_broken_passkey_key_is_dropped_but_the_password_stays() {
+    let json = cxf_sample().replace(&pkcs8_b64(), "AAAA");
+    let p = ok(json.as_bytes());
+    assert_eq!(p.items.len(), 1);
+    assert!(p.items[0].passkeys.is_empty());
+    assert_eq!(p.items[0].item.password, "pw1");
+}
+
+mod merging {
+    use super::*;
+    use crate::merge::{plan, Choice, Current, CurrentSecret, Status, Step};
+    use zeroize::Zeroizing;
+
+    fn current(id: &str, url: &str, user: &str, password: &str, totp: &str) -> Current {
+        Current {
+            id: id.into(),
+            url: url.into(),
+            username: user.into(),
+            title: format!("Saved {id}"),
+            secret: Some(CurrentSecret {
+                password: Zeroizing::new(password.into()),
+                notes: Zeroizing::new(String::new()),
+                totp: Zeroizing::new(totp.into()),
+                passkey_ids: Vec::new(),
+            }),
+        }
+    }
+
+    fn incoming(csv: &str) -> Vec<crate::Incoming> {
+        ok(format!("name,url,username,password,note\n{csv}").as_bytes()).items
+    }
+
+    #[test]
+    fn same_update_conflict_and_new_are_told_apart() {
+        let now = vec![
+            current("a", "https://a.example", "u", "pw", ""),
+            current("b", "https://b.example", "u", "pw", ""),
+            current("c", "https://c.example", "u", "old", ""),
+        ];
+        let items = incoming("A,https://www.a.example/x,U,pw,\nB,https://b.example,u,pw,new note\nC,https://c.example,u,newer,\nD,https://d.example,u,pw,\n");
+        let planned = plan(&now, items, "Example");
+        let status: Vec<_> = planned.iter().map(|p| p.status).collect();
+        assert_eq!(status, [Status::Same, Status::Update, Status::Conflict, Status::New]);
+
+        // 足りない情報を足す: 今の題名とパスワードはそのまま、メモだけ増える。
+        let update = planned[1].replace.as_ref().unwrap();
+        assert_eq!((update.title.as_str(), update.password.as_str()), ("Saved b", "pw"));
+        assert_eq!(update.notes, "Example から: new note");
+
+        // 食い違い: 選び方で手順が変わる。取り込んだ方を使うときは、前のパスワードをメモに残す。
+        let c = &planned[2];
+        assert!(matches!(c.step(Choice::KeepBoth), Step::Add(i, _) if i.password == "newer"));
+        assert!(matches!(c.step(Choice::KeepCurrent), Step::Skip));
+        match c.step(Choice::UseImported) {
+            Step::Update(id, i, _) => {
+                assert_eq!((id, i.password.as_str()), ("c", "newer"));
+                assert!(i.notes.contains("以前のパスワード: old"));
+            }
+            _ => panic!("expected an update"),
+        }
+        assert!(matches!(planned[0].step(Choice::KeepBoth), Step::Skip));
+    }
+
+    #[test]
+    fn missing_2fa_is_added_and_a_different_one_goes_to_notes() {
+        let now = vec![current("a", "https://a.example", "u", "pw", ""), current("b", "https://b.example", "u", "pw", "JBSWY3DPEHPK3PXP")];
+        let p = ok(b"Title,URL,Username,Password,Notes,OTPAuth\nA,https://a.example,u,pw,,otpauth://totp/A?secret=KRSXG5A\nB,https://b.example,u,pw,,otpauth://totp/B?secret=KRSXG5A\n");
+        let planned = plan(&now, p.items, "Apple");
+        assert_eq!(planned[0].status, Status::Update);
+        assert_eq!(planned[0].replace.as_ref().unwrap().totp, "otpauth://totp/A?secret=KRSXG5A");
+        let b = planned[1].replace.as_ref().unwrap();
+        assert_eq!(b.totp, "JBSWY3DPEHPK3PXP");
+        assert!(b.notes.contains("otpauth://totp/B?secret=KRSXG5A"));
+    }
+
+    #[test]
+    fn passkeys_join_the_matching_item_and_known_ones_are_not_added_twice() {
+        let mut now = vec![current("a", "https://example.com", "alice", "pw1", "")];
+        let p = ok(cxf_sample().as_bytes());
+        let planned = plan(&now, p.items, "Example PM");
+        assert_eq!(planned[0].status, Status::Update);
+        assert_eq!(planned[0].passkeys.len(), 1);
+        assert_eq!(planned[1].status, Status::New);
+
+        now[0].secret.as_mut().unwrap().passkey_ids.push(vec![9, 9]);
+        now[0].secret.as_mut().unwrap().totp = Zeroizing::new("otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP&period=30&digits=6&algorithm=SHA1&issuer=Example".into());
+        now[0].secret.as_mut().unwrap().notes = Zeroizing::new("hello\nほかの URL: https://alt.example.com".into());
+        let again = plan(&now, ok(cxf_sample().as_bytes()).items, "Example PM");
+        assert_eq!(again[0].status, Status::Same);
+    }
+
+    #[test]
+    fn a_vault_whose_secrets_cannot_be_read_marks_matches_as_duplicates() {
+        let now = vec![Current { id: "a".into(), url: "https://a.example".into(), username: "u".into(), title: "A".into(), secret: None }];
+        let planned = plan(&now, incoming("A,https://a.example,u,pw,\n"), "Chrome");
+        assert_eq!(planned[0].status, Status::Duplicate);
+        assert!(matches!(planned[0].step(Choice::KeepCurrent), Step::Skip));
+        assert!(matches!(planned[0].step(Choice::UseImported), Step::Update("a", _, _)));
+    }
+
+    #[test]
+    fn one_saved_item_is_matched_only_once() {
+        let now = vec![current("a", "https://a.example", "u", "pw", "")];
+        let planned = plan(&now, incoming("A,https://a.example,u,pw,\nA2,https://a.example,u,other,\n"), "Chrome");
+        assert_eq!(planned[0].status, Status::Same);
+        assert_eq!(planned[1].status, Status::New);
+    }
 }

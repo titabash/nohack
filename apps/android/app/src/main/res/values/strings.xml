@@ -41,40 +41,62 @@
     <string name="feature_device_title">Keys never leave this device</string>
     <string name="feature_device_text">Protected by the device keystore and never exported.</string>
     <string name="feature_recovery_title">Ready for a new phone</string>
-    <string name="feature_recovery_text">Save a recovery kit so you can get back in on a new device.</string>
+    <string name="feature_recovery_text">Your recovery data is kept for you automatically. There\'s nothing to save or write down.</string>
     <string name="preparing">Setting up…</string>
     <string name="get_started">Get started</string>
 
     <!-- 復旧キット -->
-    <string name="kit_title">Save your recovery kit</string>
-    <string name="kit_text">You\'ll need it to reopen your vault if you lose this device. Save it as a file or print it, and keep it where nobody else can see it.</string>
-    <string name="kit_stored_in">Part of your recovery data is saved in %1$s. This recovery kit is the rest.</string>
-    <string name="kit_save">Save recovery kit</string>
-    <string name="kit_show">Show on screen and write it down</string>
     <string name="copy">Copy</string>
-    <string name="kit_written">I\'ve written it down</string>
-    <string name="later">Later</string>
-    <string name="kit_saved">Recovery kit saved.</string>
-    <string name="kit_save_failed">Couldn\'t save the recovery kit. Try a different place.</string>
-    <string name="label_recovery_share">Recovery share</string>
     <string name="recovery_pending_title">Recovery isn\'t set up yet</string>
-    <string name="recovery_pending_text">If you lose this device now, you can\'t get your passwords back.</string>
-    <string name="share_n_of">Share %1$d of %2$d</string>
+    <string name="recovery_pending_text">Set a screen lock and sign in to your Google account. Tap to check again.</string>
 
     <!-- ロック・復旧 -->
     <string name="waiting_verification">Waiting for verification…</string>
-    <string name="recover_link">Can\'t unlock? Use your recovery kit</string>
+    <string name="recover_link">Can\'t unlock? Recover</string>
     <string name="recover_title">Recover</string>
-    <string name="recover_text">Reopen this device\'s vault with the recovery kit you saved.</string>
-    <string name="recover_bullet_old">Your old recovery kit will stop working.</string>
-    <string name="recover_bullet_new">You\'ll get a new one instead.</string>
-    <string name="share_first">First share</string>
-    <string name="share_first_note">You can paste the whole recovery kit as it is.</string>
-    <string name="share_second">Second share</string>
-    <string name="share_second_hint">Not needed if it\'s still on this device</string>
     <string name="recovering">Recovering…</string>
     <string name="recover_action">Recover</string>
-    <string name="recovery_ready">Recovery is set up (stored in: %1$s). Nothing to write down.</string>
+    <string name="recovery_ready">Recovery is set up (stored in: %1$s).</string>
+    <string name="recovery_still_pending">Recovery still isn\'t set up. Set a screen lock and sign in to your Google account, then try again.</string>
+    <string name="recover_auto_title">Recovery from your Google account is automatic</string>
+    <string name="recover_auto_where">Your recovery data is kept on this device and in your Google account\'s backup. There is nothing to type.</string>
+    <string name="recover_auto_rebind">The vault is reopened and tied to a new key on this device.</string>
+    <string name="recover_auto_renew">When it\'s done, new recovery data is made and stored again.</string>
+    <string name="recover_check_title">If it isn\'t found</string>
+    <string name="recover_check_account">Are you signed in to the same Google account as when you created the vault?</string>
+    <string name="recover_check_lock">Is a screen lock (PIN, pattern or password) set on this device?</string>
+    <string name="recover_check_wait">Right after setup, it can take a few minutes to arrive. Wait a little, then try again.</string>
+    <string name="recover_again">Check again</string>
+    <string name="recover_old_kit">I have a recovery kit from an older version</string>
+    <string name="recover_old_kit_field">Recovery kit</string>
+    <string name="recover_old_kit_hint">Paste the text of your recovery kit</string>
+    <string name="recover_old_kit_action">Recover with the kit</string>
+    <string name="guard_section">Your computer\'s recovery</string>
+    <string name="guard_holding">This phone is holding your computer\'s recovery data</string>
+    <string name="guard_waiting">Not received yet</string>
+    <string name="guard_waiting_text">It arrives automatically while NoHack is open on your computer.</string>
+    <string name="guard_place_cloud">Stored in: your Google account\'s backup (it carries over to a new phone)</string>
+    <string name="guard_place_device">Stored on: this device</string>
+    <string name="guard_updated">Last updated: %1$s</string>
+    <string name="guard_no_backup">The vault backup hasn\'t arrived yet.</string>
+    <string name="restore_entry">Restore to a new computer</string>
+    <string name="restore_entry_text">If you lose your computer, choose \"Restore from phone\" in NoHack on the new computer and scan the QR code it shows from here.</string>
+    <string name="restore_title">Restore your computer</string>
+    <string name="restore_joining">Connecting to your computer</string>
+    <string name="restore_same_number">Is this the same number as on your computer\'s screen?</string>
+    <string name="restore_same_number_text">Continue only if the numbers match. The recovery data this phone is holding will be sent to that computer.</string>
+    <string name="restore_confirm">They match. Restore</string>
+    <string name="restore_cancel_mismatch">They don\'t match / Cancel</string>
+    <string name="restore_sending">Sending to your computer</string>
+    <string name="restore_arrived">Your computer has it</string>
+    <string name="restore_step1">On your computer, check that the number matches and press Restore</string>
+    <string name="restore_step2">Keep this screen open until the restore finishes</string>
+    <string name="restore_waiting_pc">Waiting for your computer to restore</string>
+    <string name="restore_done">Your computer is restored</string>
+    <string name="restore_done_text">This phone is now registered with the new computer. You can approve here as before.</string>
+    <string name="restore_failed">Couldn\'t restore</string>
+    <string name="restore_failed_text">Start \"Restore from phone\" again on your computer and scan the new QR code.</string>
+    <string name="restore_expired">This restore has expired. Start it again on your computer.</string>
 
     <!-- 一覧 -->
     <string name="autofill_setup_title">Turn on autofill</string>
@@ -138,8 +160,8 @@
     <!-- パソコンの承認 -->
     <string name="approvals_title">Computer approvals</string>
     <string name="scan_pc_qr">Scan your computer\'s QR code</string>
-    <string name="scan_pc_qr_hint">Fit the QR code from NoHack on your computer (Settings → Phone approval) in the frame</string>
-    <string name="wrong_pair_qr">This isn\'t a NoHack pairing QR code</string>
+    <string name="scan_pc_qr_hint">Fit the QR code shown by NoHack on your computer (register a phone, or restore from a phone) inside the frame</string>
+    <string name="wrong_pair_qr">This isn\'t a QR code from NoHack on a computer</string>
     <string name="pending_count">Pending · %1$d</string>
     <string name="unpaired_title">Approve computer actions\non this device</string>
     <string name="unpaired_text">Approve sign-ins and more with your fingerprint or face.</string>
@@ -341,8 +363,6 @@
         <item quantity="other">Read %2$d items from %1$s</item>
     </plurals>
     <string name="import_stat_new">New</string>
-    <string name="import_stat_existing">Already here</string>
-    <string name="import_stat_totp">With 2FA</string>
     <plurals name="import_skipped">
         <item quantity="one">%1$d entry that isn\'t a login or note (card, address, …) won\'t be imported.</item>
         <item quantity="other">%1$d entries that aren\'t logins or notes (cards, addresses, …) won\'t be imported.</item>
@@ -351,14 +371,12 @@
         <item quantity="one">%1$d duplicate within the file was merged.</item>
         <item quantity="other">%1$d duplicates within the file were merged.</item>
     </plurals>
-    <string name="import_include_duplicates">Also import items that already exist (same site and username) as separate items</string>
     <string name="import_destination">Import to</string>
     <string name="import_dest_phone">This phone</string>
     <string name="import_dest_phone_text">Only on this phone</string>
     <string name="import_dest_shared">Shared with your computer</string>
     <string name="import_dest_shared_text">Visible on this phone and your computer</string>
     <string name="import_dest_shared_locked">Locked. Open it in the list first.</string>
-    <string name="import_exists">Already here</string>
     <string name="import_note">Note</string>
     <plurals name="import_more">
         <item quantity="one">and %1$d more</item>
@@ -375,4 +393,60 @@
     </plurals>
     <string name="import_done_warning">The exported file contains your passwords in plain text. Delete it from Downloads (or wherever you saved it), and from the trash too. Keep your old password manager\'s data until you\'ve checked everything works in NoHack.</string>
     <string name="import_go_to_items">Go to items</string>
+    <string name="import_text_direct">Receive everything directly from the password manager you use now, or choose a file you exported from it.</string>
+    <string name="import_on_device_direct">Everything is read only on this phone. Nothing is sent anywhere, and no copy is left behind.</string>
+    <string name="import_direct_title">Receive directly from another app</string>
+    <string name="import_direct_text">Passwords, passkeys and 2FA move over without a file.</string>
+    <string name="import_direct_receiving">Receiving…</string>
+    <string name="import_direct_none">No app that can send passwords was found. Update your password manager, or use a file.</string>
+    <string name="import_direct_unsupported">This phone can\'t receive directly. Use a file instead.</string>
+    <string name="import_direct_failed">Couldn\'t receive. Try again, or use a file.</string>
+    <plurals name="import_received_title">
+        <item quantity="one">Received %2$d item from %1$s</item>
+        <item quantity="other">Received %2$d items from %1$s</item>
+    </plurals>
+    <string name="import_direct_from_app">Received from %1$s without a file.</string>
+    <string name="import_direct_from_os">Received without a file.</string>
+    <plurals name="import_merged_direct">
+        <item quantity="one">%1$d duplicate was merged.</item>
+        <item quantity="other">%1$d duplicates were merged.</item>
+    </plurals>
+    <string name="import_stat_update">Info to add</string>
+    <string name="import_stat_same">Unchanged</string>
+    <string name="import_stat_conflict">Different password</string>
+    <string name="import_stat_conflict_shared">Same site and username</string>
+    <plurals name="import_passkeys">
+        <item quantity="one">%1$d passkey</item>
+        <item quantity="other">%1$d passkeys</item>
+    </plurals>
+    <plurals name="import_totp">
+        <item quantity="one">%1$d with 2FA</item>
+        <item quantity="other">%1$d with 2FA</item>
+    </plurals>
+    <plurals name="import_passkeys_unsupported">
+        <item quantity="one">Passkeys can\'t be stored in the vault shared with your computer, so %1$d passkey won\'t be imported. Choose This phone to bring it over too.</item>
+        <item quantity="other">Passkeys can\'t be stored in the vault shared with your computer, so %1$d passkeys won\'t be imported. Choose This phone to bring them over too.</item>
+    </plurals>
+    <plurals name="import_conflict_label">
+        <item quantity="one">%1$d item with a different password</item>
+        <item quantity="other">%1$d items with a different password</item>
+    </plurals>
+    <plurals name="import_conflict_label_shared">
+        <item quantity="one">%1$d item with the same site and username</item>
+        <item quantity="other">%1$d items with the same site and username</item>
+    </plurals>
+    <string name="import_choice_both">Keep both</string>
+    <string name="import_choice_both_text">Add the imported one as a separate item.</string>
+    <string name="import_choice_imported">Use the imported one</string>
+    <string name="import_choice_imported_text">Replace the current item. Its old password is kept in the notes.</string>
+    <string name="import_choice_current">Keep the current one</string>
+    <string name="import_choice_current_text">Leave the current item as it is.</string>
+    <string name="import_choice_current_passkeys_text">Leave the current item as it is. Passkeys are still added.</string>
+    <string name="import_pill_update">Adds info</string>
+    <string name="import_pill_same">Unchanged</string>
+    <string name="import_pill_conflict">Different password</string>
+    <string name="import_pill_conflict_shared">Already here</string>
+    <string name="import_nothing">Everything is already here</string>
+    <string name="import_start_over">Choose another way</string>
+    <string name="import_done_direct_warning">Keep your old password manager\'s data until you\'ve checked everything works in NoHack.</string>
 </resources>

@@ -41,8 +41,6 @@ final class AppModel: ObservableObject {
     enum Screen: Equatable {
         case loading
         case setup
-        /// 復旧キット（利用者が保存する復旧断片）。保存は後回しにもできる。
-        case shares(RecoveryInfo)
         case locked
         case recover
         case list
@@ -53,7 +51,7 @@ final class AppModel: ObservableObject {
     @Published var error: String?
     @Published var notice: String?
     @Published var busy = false
-    /// 復旧キットをまだ保存していない（一覧の上で知らせる）。
+    /// 復旧に使うデータを預け切れていない（一覧の上で知らせる）。利用者が保存するものはない。
     @Published var recoveryPending = false
     /// 書きかけの追加・編集。あれば、一覧の上に編集画面を出す。
     @Published private(set) var draft: Draft?
@@ -230,9 +228,18 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func recover(_ shares: [String]) async {
-        guard let info = await run({ try $0.recover(shares: shares) }) else { return }
+    /// Vault を復旧する。復旧に使うデータは、この iPhone と iCloud キーチェーンから自動で集める。
+    /// `kit` は、以前の版で保存した復旧キットの文章（持っている人だけ。ふつうは空）。
+    /// 偽を返すのは、復旧に使うデータが見つからないなどで失敗したとき（画面が、確かめることを出す）。
+    @discardableResult
+    func recover(kit: String = "") async -> Bool {
+        let typed = kit.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let info = await run({ try $0.recover(shares: typed.isEmpty ? [] : [typed]) }) else {
+            // 本人確認の取り消しではなく、失敗したときだけ「見つからなかった」と伝える。
+            return error == nil
+        }
         showRecovery(info)
+        return true
     }
 
     func save(id: String?, form: ItemForm) async -> Bool {
@@ -250,20 +257,36 @@ final class AppModel: ObservableObject {
         return ok == true
     }
 
-    /// 移行の確かめ待ち（`importPreview`）を、この iPhone の Vault に保存する。保存した数を返す。
+    /// 移行: 書き出したファイル、または直接受け取った CXF の JSON を読み、この iPhone の Vault の今の項目と
+    /// 突き合わせる（パスワードまで比べる）。読んだ中身はコアが確かめ待ちとして持つ。
+    /// `data` は、呼んだ側が返ってきたあと 0 で塗りつぶす。
+    func importPreview(data: Data) async -> Result<ImportPreview, SharedModel.Failure> {
+        await importCall { try $0.importPreview(data: data) }
+    }
+
+    /// 移行の確かめ待ち（`importPreview`）を、この iPhone の Vault に保存する。足した・書き換えた数を返す。
+    /// `conflicts` は、パスワードが違う項目の扱い。
     /// 失敗は一覧の知らせではなく、取り込みの画面に出す（`message` が nil なら取り消し）。
-    func importCommit(includeDuplicates: Bool) async -> Result<UInt32, SharedModel.Failure> {
+    func importCommit(conflicts: ImportChoice) async -> Result<UInt32, SharedModel.Failure> {
+        let result = await importCall { try $0.importCommit(conflicts: conflicts) }
+        if case .success = result {
+            await reload()
+            fetchIcons()
+        }
+        return result
+    }
+
+    /// 移行の呼び出し。画面を止めずに実行し、失敗は移行の画面に返す。
+    private func importCall<T: Sendable>(_ work: @escaping @Sendable (MobileVault) throws -> T) async -> Result<T, SharedModel.Failure> {
         guard let vault else { return .failure(SharedModel.Failure(message: String(localized: "操作に失敗しました。"))) }
         // 解錠の直後の読み込みなど、ほかの処理が終わるのを待つ。
         while busy { try? await Task.sleep(nanoseconds: 40_000_000) }
         busy = true
-        let result = await Task.detached { Result { try vault.importCommit(includeDuplicates: includeDuplicates) } }.value
+        let result = await Task.detached { Result { try work(vault) } }.value
         busy = false
         switch result {
-        case .success(let count):
-            await reload()
-            fetchIcons()
-            return .success(count)
+        case .success(let value):
+            return .success(value)
         case .failure(let error):
             switch error as? MobileError {
             case .Locked?: items = []; screen = .locked; return .failure(SharedModel.Failure(message: nil))
@@ -300,54 +323,31 @@ final class AppModel: ObservableObject {
 
     func generate() -> String { generatePassword(length: 20) }
 
-    // MARK: 復旧キット
+    // MARK: 復旧の備え
 
-    /// 復旧キットの文章（保存・共有・印刷する中身）。
-    func recoveryKit(_ info: RecoveryInfo) -> String {
-        vault?.recoveryKit(manual: info.manual, storedIn: info.storedIn) ?? ""
-    }
-
-    /// 復旧キットの画面を閉じる。`saved` なら、保存した（控えた）ことを覚える。
-    func finishRecovery(saved: Bool) {
-        if saved {
-            vault?.confirmRecovery()
-            recoveryPending = false
-        } else {
-            recoveryPending = vault?.recoveryPending() ?? false
-        }
-        error = nil
-        // 保存先の画面へ移っている間に施錠されていたら、解錠から。
-        if vault?.status().unlocked == true {
-            screen = .list
-            Task { await reload() }
-        } else {
-            items = []
-            screen = .locked
-        }
-        if saved { flash(String(localized: "復旧キットを保存しました。")) }
-    }
-
-    /// 一覧の知らせから。復旧鍵を作り直して、新しい復旧キットの画面を出す（古い断片は使えなくなる）。
-    func renewRecovery() async {
+    /// 一覧の知らせから。預け先がそろったかを確かめ直す（復旧鍵を作り直して、預け直す）。
+    func retryRecovery() async {
         guard let info = await run({ try $0.refreshRecovery() }) else { return }
-        if info.manual.isEmpty {
-            // 預け先がそろい、控えるものがなくなった。
-            recoveryPending = false
+        recoveryPending = vault?.recoveryPending() ?? false
+        if recoveryPending {
+            error = String(localized: "まだ預け先がそろっていません。iCloud キーチェーンをオンにしてから、もう一度お試しください。")
         } else {
-            screen = .shares(info)
+            flashReady(info)
         }
     }
 
+    /// Vault を作った・復旧したあと。利用者が保存するものはないので、そのまま一覧へ進む。
+    /// 預け先が足りないときは、一覧の上で知らせる。
     private func showRecovery(_ info: RecoveryInfo) {
-        if info.manual.isEmpty {
-            screen = .list
-            var places: [String] = []
-            for name in info.storedIn where !places.contains(name) { places.append(name) }
-            flash(String(localized: "復旧の準備ができました（保存先: \(places.formatted(.list(type: .and)))）。控えるものはありません。"))
-            Task { await reload() }
-        } else {
-            screen = .shares(info)
-        }
+        screen = .list
+        if info.tier != "incomplete" { flashReady(info) }
+        Task { await reload(); fetchIcons() }
+    }
+
+    private func flashReady(_ info: RecoveryInfo) {
+        var places: [String] = []
+        for name in info.storedIn where !places.contains(name) { places.append(name) }
+        flash(String(localized: "復旧の準備ができました（保存先: \(places.formatted(.list(type: .and)))）。"))
     }
 
     // MARK: コピー
