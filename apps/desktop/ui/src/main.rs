@@ -136,6 +136,9 @@ fn icon(name: &'static str) -> impl IntoView {
 struct Status {
     unlocked: bool,
     approval: Option<Approval>,
+    /// AI エージェントのログインで、確認コードの入力を待っている。
+    #[serde(default)]
+    code_request: Option<CodeRequest>,
     /// "none" | "standard" | "pairing" | "shared"
     mode: String,
     pairing: Option<Pairing>,
@@ -180,6 +183,28 @@ struct RecoveryInfo {
     /// "ready" | "waiting_for_phone" | "incomplete"
     #[serde(default)]
     state: String,
+}
+
+/// AI エージェントのログインで、届いている確認コードの入力を頼む内容。
+#[derive(Clone, PartialEq, Deserialize)]
+struct CodeRequest {
+    id: u64,
+    origin: String,
+    #[serde(default)]
+    site: String,
+    title: String,
+    username: String,
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    purpose: String,
+}
+
+/// 確認コードの形式を確かめる（窓口と同じ規則: 空白とハイフンを除き、英数字 4〜10 文字）。
+fn clean_code(input: &str) -> Option<String> {
+    let code: String = input.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    let ok = (4..=10).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric());
+    ok.then_some(code)
 }
 
 /// ブラウザ拡張への入力の確認待ち。
@@ -257,6 +282,7 @@ struct Ctx {
     notice: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
     approval: RwSignal<Option<Approval>>,
+    code_request: RwSignal<Option<CodeRequest>>,
     pairing: RwSignal<Option<Pairing>>,
     /// 複数端末で共有する Vault を使っているか。
     shared: RwSignal<bool>,
@@ -2364,6 +2390,107 @@ fn Edit(item: Option<Item>) -> impl IntoView {
     }
 }
 
+/// AI エージェントのログインで届いている確認コードを、利用者が入力する。
+/// 入力したコードは、窓口に 1 回だけ渡り、この画面にも保存にも残らない。
+/// 遠隔の画面共有でも、Mac の前で入力しても同じ。ブラウザで直接入力するなら「ブラウザで入力する」を押す。
+#[component]
+fn EnterCode(request: CodeRequest) -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let id = request.id;
+    let value = RwSignal::new(String::new());
+    let send = move |code: Option<String>| {
+        #[derive(Serialize)]
+        struct Args {
+            id: u64,
+            code: Option<String>,
+        }
+        value.set(String::new());
+        ctx.code_request.set(None);
+        spawn_local(async move {
+            if let Err(e) = invoke::<bool>("answer_code", &Args { id, code }).await {
+                ctx.fail(e);
+            }
+        });
+    };
+    let submit = move || {
+        if let Some(code) = clean_code(&value.get_untracked()) {
+            send(Some(code));
+        }
+    };
+    let on_key = move |ev: leptos::ev::KeyboardEvent| match ev.key().as_str() {
+        "Escape" => send(None),
+        "Enter" => submit(),
+        _ => {}
+    };
+    let valid = move || clean_code(&value.get()).is_some();
+    let agent = request.agent.clone();
+    let has_agent = !agent.is_empty();
+    let purpose = request.purpose.clone();
+    let has_purpose = has_agent && !purpose.is_empty();
+    let site = if request.site.is_empty() { request.origin.clone() } else { request.site.clone() };
+    let username = if request.username.is_empty() { tr!("ユーザー名なし", "No username").to_string() } else { request.username.clone() };
+    view! {
+        <div class="overlay" role="dialog" aria-modal="true" aria-labelledby="code-title" on:keydown=on_key>
+            <div class="dialog">
+                <div class="dialog-body">
+                    <div class="dialog-head">
+                        <span class="tag ai">{icon("bot")}{tr!("AI エージェントからの依頼", "Request from an AI agent")}</span>
+                        <h1 id="code-title">{tr!("確認コードを入力してください", "Enter the one-time code")}</h1>
+                        <p class="hint">{tr!("SMS やメールに届いたコードを入れてください。このコードは 1 回だけ使い、保存しません。", "Enter the code from the SMS or email. It is used once and not stored.")}</p>
+                    </div>
+                    <Show when=move || has_purpose>
+                        <figure class="purpose">
+                            <figcaption>{icon("bot")}<span>{tr!("AI の説明", "AI's note")}</span><em>{tr!("AI の申告です", "Reported by the AI")}</em></figcaption>
+                            <blockquote>{purpose.clone()}</blockquote>
+                        </figure>
+                    </Show>
+                    <dl class="request">
+                        <div>
+                            <dt>{tr!("サイト", "Site")}</dt>
+                            <dd><span class="row-text"><strong>{site}</strong></span></dd>
+                        </div>
+                        <div>
+                            <dt>{tr!("項目", "Item")}</dt>
+                            <dd><span class="row-text"><strong>{request.title}</strong><span>{username}</span></span></dd>
+                        </div>
+                        <Show when=move || has_agent>
+                            <div>
+                                <dt>{tr!("依頼元", "Requested by")}</dt>
+                                <dd>
+                                    <span class="chip">{icon("bot")}</span>
+                                    <span class="row-text"><strong>{agent.clone()}</strong><span>{tr!("AI が名乗った名前です", "Name given by the AI")}</span></span>
+                                </dd>
+                            </div>
+                        </Show>
+                    </dl>
+                    <label class="field">
+                        <span>{tr!("確認コード", "One-time code")}</span>
+                        <input
+                            type="text"
+                            inputmode="text"
+                            autocomplete="one-time-code"
+                            autocapitalize="off"
+                            spellcheck="false"
+                            maxlength="12"
+                            autofocus=true
+                            prop:value=move || value.get()
+                            on:input=move |ev| value.set(event_target_value(&ev))
+                        />
+                    </label>
+                </div>
+                <p class="timer">
+                    {icon("clock")}
+                    <span>{tr!("2 分以内に入力してください。過ぎると、ブラウザで入力する形になります。", "Enter it within 2 minutes. After that, enter it in the browser.")}</span>
+                </p>
+                <div class="inline">
+                    <button on:click=move |_| send(None)>{tr!("ブラウザで入力する", "Enter in browser")}</button>
+                    <button class="primary" disabled=move || !valid() on:click=move |_| submit()>{tr!("入力する", "Submit")}</button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
 /// ブラウザ拡張への入力の確認。開いている画面の上に重ねて出す。
 #[component]
 fn Approve(approval: Approval) -> impl IntoView {
@@ -2530,6 +2657,7 @@ fn App() -> impl IntoView {
         notice: RwSignal::new(None),
         busy: RwSignal::new(false),
         approval: RwSignal::new(None),
+        code_request: RwSignal::new(None),
         pairing: RwSignal::new(None),
         shared: RwSignal::new(false),
         backup: RwSignal::new(String::new()),
@@ -2548,6 +2676,9 @@ fn App() -> impl IntoView {
                 Ok(status) => {
                     if ctx.approval.get_untracked() != status.approval {
                         ctx.approval.set(status.approval);
+                    }
+                    if ctx.code_request.get_untracked() != status.code_request {
+                        ctx.code_request.set(status.code_request);
                     }
                     if ctx.pairing.get_untracked() != status.pairing {
                         ctx.pairing.set(status.pairing);
@@ -2652,7 +2783,7 @@ fn App() -> impl IntoView {
     window_event_listener(leptos::ev::pointerdown, move |_| touch());
     // Esc で、ひとつ前の画面（または通知）に戻る。編集中の内容を失わないよう、編集画面では使わない。
     window_event_listener(leptos::ev::keydown, move |ev| {
-        if ev.key() != "Escape" || ctx.approval.get_untracked().is_some() {
+        if ev.key() != "Escape" || ctx.approval.get_untracked().is_some() || ctx.code_request.get_untracked().is_some() {
             return;
         }
         if ctx.error.get_untracked().is_some() {
@@ -2682,7 +2813,7 @@ fn App() -> impl IntoView {
     view! {
         <main>
             // 確認を出している間は、背後の画面をキーボードや読み上げから操作できないようにする。
-            <div class="content" inert=move || ctx.approval.get().is_some()>
+            <div class="content" inert=move || ctx.approval.get().is_some() || ctx.code_request.get().is_some()>
             {move || match ctx.screen.get() {
                 Screen::Loading => view! { <div class="spinner"></div> }.into_any(),
                 Screen::Setup => view! { <Setup /> }.into_any(),
@@ -2714,6 +2845,7 @@ fn App() -> impl IntoView {
                 </Show>
             </div>
             {move || ctx.approval.get().map(|approval| view! { <Approve approval /> })}
+            {move || ctx.code_request.get().map(|request| view! { <EnterCode request /> })}
             <footer>{tr!("開発版・未監査。実際の認証情報は入れないでください。", "Development build, not audited. Don't store real credentials.")}</footer>
         </main>
     }

@@ -186,7 +186,7 @@ debugging address, pass it as cdp_endpoint.",
             "fix_and_retry",
         ),
         ErrorCode::NoCode => (
-            "The page asks for a one-time code, but this account has no 2FA setup saved in NoHack. Ask the user to enter the code themselves.",
+            "The page asks for a one-time code. NoHack has no 2FA setup for this account, and the user did not enter the code in the NoHack window. Ask the user to enter the code in the browser, or to enter it in the NoHack window and then call again.",
             "ask_user_first",
         ),
         ErrorCode::Navigated => ("The page changed while waiting for approval. Go back to the sign-in form and call again.", "fix_and_retry"),
@@ -322,7 +322,7 @@ fn describe(response: &Response) -> (Value, bool) {
                 ),
                 "needs_code" => (
                     "needs_code",
-                    "The site now asks for a one-time code, and this account has no 2FA setup saved in NoHack. Your page was moved to that step. Ask the user to enter the code themselves.",
+                    "The site now asks for a one-time code. NoHack has no 2FA setup for this account, and the user did not enter the code in the NoHack window. Your page was moved to that step. Ask the user to enter the code in the browser, or to enter it in the NoHack window and then call again.",
                     true,
                 ),
                 _ => (
