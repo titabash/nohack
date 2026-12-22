@@ -140,6 +140,12 @@ pub trait Host: Send + Sync {
     fn password(&self, item: &Item) -> Option<String>;
     /// 許可のあとに、いまの確認コードを作る。設定がなければ None。
     fn code(&self, item: &Item) -> Option<String>;
+    /// 確認コードの設定がない項目のために、いま届いているコード（SMS・メールなど）を利用者に入力してもらう。
+    /// 入力されたコードは、そのまま 1 回だけ使う（保存も、AI への返信もしない）。入力されなかったら None。
+    /// 利用者がブラウザで直接入力するときも None を返す（窓口は、利用者が入力するまでページを止める）。
+    fn ask_code(&self, _agent: &str, _purpose: &str, _origin: &str, _item: &Item) -> Option<String> {
+        None
+    }
     /// パスキーの作成・ログイン（`request` は PasskeyCreate / PasskeyGet。オリジンは窓口がブラウザの報告から入れた）。
     /// 利用者の許可を取り、署名までここで行う。
     fn passkey(&self, agent: &str, purpose: &str, request: &Request) -> Response;
@@ -277,7 +283,12 @@ enum Apart {
 
 /// 同じログイン画面を別のタブで開いて、求められるものを順に入力していく。
 /// どの道を通っても、別のタブは閉じてから返る。
-fn sign_in_apart(host: &dyn Host, page: &mut dyn Page, origin: &str, item: &Item, asked: Step) -> Result<Apart, ErrorCode> {
+/// 確認コードを用意する。保存した設定があればそれで作り、なければ利用者に入力してもらう。
+fn code_for(host: &dyn Host, agent: &str, purpose: &str, origin: &str, item: &Item) -> Option<String> {
+    if item.has_totp { host.code(item) } else { host.ask_code(agent, purpose, origin, item) }
+}
+
+fn sign_in_apart(host: &dyn Host, page: &mut dyn Page, agent: &str, purpose: &str, origin: &str, item: &Item, asked: Step) -> Result<Apart, ErrorCode> {
     let Ok((mut at, mut asks)) = page.isolate(origin) else {
         page.finish(false);
         return Ok(Apart::InPlace(asked));
@@ -307,7 +318,7 @@ fn sign_in_apart(host: &dyn Host, page: &mut dyn Page, origin: &str, item: &Item
                 }
                 None => break End::Interrupted,
             },
-            Step::Code => match host.code(item) {
+            Step::Code => match code_for(host, agent, purpose, origin, item) {
                 Some(code) => Some(code),
                 None => break End::NeedsCode,
             },
@@ -594,10 +605,6 @@ impl Gateway {
         };
         record.title = Some(item.title.clone());
         record.username = Some(item.username.clone());
-        // 確認コードの設定がなければ、許可を求める前に断る。
-        if step == Step::Code && !item.has_totp {
-            return Err(ErrorCode::NoCode);
-        }
         if granted.is_none() {
             match host.approve(agent, purpose, &origin, &item) {
                 Answer::Allowed => {}
@@ -610,7 +617,7 @@ impl Gateway {
         }
         // 許可をもらったばかりで、送信まで任されているなら、エージェントが見ていない別のタブで最後まで進める。
         if submit && granted.is_none() {
-            let apart = sign_in_apart(host, page.as_mut(), &origin, &item, step);
+            let apart = sign_in_apart(host, page.as_mut(), agent, purpose, &origin, &item, step);
             if apart.is_err() {
                 // 途中で止まった許可を、残さない（続きを頼まれたら、もう一度利用者に聞く）。
                 *self.grant.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -632,7 +639,7 @@ impl Gateway {
         let secret = match step {
             Step::Username => None,
             Step::Password => Some(host.password(&item).ok_or_else(|| gone(host))?),
-            Step::Code => Some(host.code(&item).ok_or(ErrorCode::NoCode)?),
+            Step::Code => Some(code_for(host, agent, purpose, &origin, &item).ok_or(ErrorCode::NoCode)?),
         };
         let outcome = page.fill(&origin, step, &item.username, secret.as_deref(), submit)?;
         // 同じものを、同じ許可で 2 度は入れない。
@@ -718,12 +725,19 @@ mod tests {
         /// 解錠を頼まれたら、開けるか。
         unlocks: bool,
         allow: bool,
+        /// 利用者が確認コードの入力欄に入れる値。None なら入力しない。
+        typed: Option<&'static str>,
         asked: Mutex<Vec<String>>,
         records: Mutex<Vec<Record>>,
     }
 
     fn fake(allow: bool) -> (Arc<FakeHost>, Arc<dyn Host>) {
-        let host = Arc::new(FakeHost { state: Mutex::new(VaultState::Unlocked), unlocks: false, allow, asked: Mutex::default(), records: Mutex::default() });
+        let host = Arc::new(FakeHost { state: Mutex::new(VaultState::Unlocked), unlocks: false, allow, typed: None, asked: Mutex::default(), records: Mutex::default() });
+        (Arc::clone(&host), host)
+    }
+
+    fn fake_typing(allow: bool, code: &'static str) -> (Arc<FakeHost>, Arc<dyn Host>) {
+        let host = Arc::new(FakeHost { state: Mutex::new(VaultState::Unlocked), unlocks: false, allow, typed: Some(code), asked: Mutex::default(), records: Mutex::default() });
         (Arc::clone(&host), host)
     }
 
@@ -761,6 +775,10 @@ mod tests {
         }
         fn code(&self, item: &Item) -> Option<String> {
             item.has_totp.then(|| "123456".to_owned())
+        }
+        fn ask_code(&self, agent: &str, _purpose: &str, origin: &str, item: &Item) -> Option<String> {
+            self.asked.lock().unwrap().push(format!("code {agent} {origin} {}", item.title));
+            self.typed.map(str::to_owned)
         }
         fn passkey(&self, _agent: &str, _purpose: &str, _request: &Request) -> Response {
             Response::error(ErrorCode::Denied)
@@ -1032,13 +1050,27 @@ mod tests {
     }
 
     #[test]
-    fn a_code_is_refused_without_asking_when_the_item_has_none() {
+    fn a_code_the_user_does_not_enter_stops_the_fill_with_no_code() {
         let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        // 利用者は、アプリで入力しなかった（ブラウザで直接入力する）。
         let (fake, host) = fake(true);
         let ext = extension(&gateway, "https://bank.example", &["code"]);
         assert_eq!(gateway.handle(&host, &fill_request(Some("2"))), Some(Response::error(ErrorCode::NoCode)));
         assert!(ext.join().unwrap().is_empty());
-        assert!(fake.asked.lock().unwrap().is_empty());
+        // 許可のあとに、コードを頼んだ。
+        assert_eq!(fake.asked.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_code_typed_by_the_user_is_used_once_and_never_returned() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (fake, host) = fake_typing(true, "654321");
+        let ext = extension(&gateway, "https://bank.example", &["code"]);
+        let response = gateway.handle(&host, &fill_request(Some("2"))).unwrap();
+        assert!(matches!(response, Response::AgentFilled { ref step, .. } if step == "code"));
+        assert!(!serde_json::to_string(&response).unwrap().contains("654321"));
+        assert!(!serde_json::to_string(&*fake.records.lock().unwrap()).unwrap().contains("654321"));
+        assert!(ext.join().unwrap().iter().any(|filled| filled.2.as_deref() == Some("654321")));
     }
 
     #[test]
@@ -1118,7 +1150,7 @@ mod tests {
         let passkey = envelope("agent:test", Request::AgentPasskey { via: AgentBrowser::Extension, purpose: String::new() });
         assert_eq!(gateway.handle(&host, &passkey), Some(Response::error(ErrorCode::NoBrowser)));
         let none: Arc<dyn Host> =
-            Arc::new(FakeHost { state: Mutex::new(VaultState::NoVault), unlocks: false, allow: true, asked: Mutex::default(), records: Mutex::default() });
+            Arc::new(FakeHost { state: Mutex::new(VaultState::NoVault), unlocks: false, allow: true, typed: None, asked: Mutex::default(), records: Mutex::default() });
         assert_eq!(gateway.handle(&none, &fill_request(None)), Some(Response::error(ErrorCode::NoVault)));
         // この端末の外のデバッグ接続では、パスキーも受け付けない。
         let far = AgentBrowser::Cdp { endpoint: Some("http://192.168.1.5:9222".into()), target: None };
@@ -1127,7 +1159,7 @@ mod tests {
 
     fn locked(unlocks: bool) -> (Arc<FakeHost>, Arc<dyn Host>) {
         let host =
-            Arc::new(FakeHost { state: Mutex::new(VaultState::Locked), unlocks, allow: true, asked: Mutex::default(), records: Mutex::default() });
+            Arc::new(FakeHost { state: Mutex::new(VaultState::Locked), unlocks, allow: true, typed: None, asked: Mutex::default(), records: Mutex::default() });
         (Arc::clone(&host), host)
     }
 

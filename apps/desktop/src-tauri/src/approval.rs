@@ -50,15 +50,111 @@ struct Pending {
     reply: Sender<bool>,
 }
 
+/// 確認コードの入力を頼む画面に出す内容。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CodeView {
+    pub id: u64,
+    pub origin: String,
+    pub site: String,
+    pub title: String,
+    pub username: String,
+    /// AI エージェントが名乗った名前。
+    pub agent: String,
+    /// AI エージェントが申告した作業の説明。
+    pub purpose: String,
+}
+
+struct CodePending {
+    view: CodeView,
+    /// 入力された確認コード。None は、入力しない（ブラウザで直接入力する・時間切れ・施錠）。
+    reply: Sender<Option<String>>,
+}
+
+/// 入力された確認コードを確かめて整える。空白とハイフンは取り除く。英数字 4〜10 文字だけを受け付ける。
+pub fn clean_code(input: &str) -> Option<String> {
+    let code: String = input.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    let ok = (4..=10).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric());
+    ok.then_some(code)
+}
+
 #[derive(Default)]
 pub struct Approvals {
     next_id: AtomicU64,
     pending: Mutex<Option<Pending>>,
+    code: Mutex<Option<CodePending>>,
 }
 
 impl Approvals {
     fn pending(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn code_pending(&self) -> std::sync::MutexGuard<'_, Option<CodePending>> {
+        self.code.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// いま確認コードの入力を待っているもの。
+    pub fn code_view(&self) -> Option<CodeView> {
+        self.code_pending().as_ref().map(|p| p.view.clone())
+    }
+
+    /// 確認コードを利用者に入力してもらい、答えが出るまで待つ。入力されたコードを返す（形式が違えば None）。
+    /// 確認の画面とは別の枠で、同時に 1 件だけ。確認の画面が出ている間は出さない（Busy 相当で None）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_code(
+        &self,
+        agent: &str,
+        purpose: &str,
+        origin: &str,
+        title: &str,
+        username: &str,
+        timeout: Duration,
+        notify: impl FnOnce(),
+    ) -> Option<String> {
+        let (reply, answer) = mpsc::channel();
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            // 確認の画面と順に確かめる（ロックの順序は、どちらの経路でも同じ）。
+            let pending = self.pending();
+            let mut code = self.code_pending();
+            if pending.is_some() || code.is_some() {
+                return None;
+            }
+            let view = CodeView { id, origin: origin.to_owned(), site: site_icon::site_name(origin), title: title.to_owned(), username: username.to_owned(), agent: agent.to_owned(), purpose: purpose.to_owned() };
+            *code = Some(CodePending { view, reply });
+        }
+        notify();
+        let typed = match answer.recv_timeout(timeout) {
+            Ok(value) => value,
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+        };
+        let mut code = self.code_pending();
+        if code.as_ref().is_some_and(|p| p.view.id == id) {
+            *code = None;
+        }
+        typed.and_then(|value| clean_code(&value))
+    }
+
+    /// 利用者が入力した確認コードを届ける。`None` は入力しないこと。`id` が今の入力待ちと一致しなければ何もしない。
+    pub fn answer_code(&self, id: u64, code: Option<String>) -> bool {
+        // 形式の違うコードは届けず、入力待ちのまま（打ち間違いで、そのログインを諦めさせない）。
+        let code = match code {
+            Some(value) => match clean_code(&value) {
+                Some(valid) => Some(valid),
+                None => return false,
+            },
+            None => None,
+        };
+        let mut pending = self.code_pending();
+        if pending.as_ref().is_some_and(|p| p.view.id == id) {
+            if let Some(p) = pending.take() {
+                let _ = p.reply.send(code);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// いま確認待ちのもの。
@@ -118,7 +214,7 @@ impl Approvals {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         {
             let mut pending = self.pending();
-            if pending.is_some() {
+            if pending.is_some() || self.code_pending().is_some() {
                 return Outcome::Busy;
             }
             let view = ApprovalView { id, origin: origin.to_owned(), site: site_icon::site_name(origin), title: title.to_owned(), username: username.to_owned(), kind, agent: agent.to_owned(), purpose: purpose.to_owned() };
@@ -155,6 +251,9 @@ impl Approvals {
     pub fn cancel(&self) {
         if let Some(p) = self.pending().take() {
             let _ = p.reply.send(false);
+        }
+        if let Some(p) = self.code_pending().take() {
+            let _ = p.reply.send(None);
         }
     }
 }
@@ -234,5 +333,75 @@ mod tests {
         approvals.cancel();
         assert!(!handle.join().unwrap());
         assert_eq!(approvals.view(), None);
+    }
+
+    #[test]
+    fn clean_code_accepts_only_short_alphanumeric_codes() {
+        assert_eq!(clean_code("123 456"), Some("123456".into()));
+        assert_eq!(clean_code(" ab-cd-12 "), Some("abcd12".into()));
+        assert_eq!(clean_code("123"), None);
+        assert_eq!(clean_code("12345678901"), None);
+        assert_eq!(clean_code("12\n34;rm"), None);
+        assert_eq!(clean_code(""), None);
+    }
+
+    /// 別スレッドでコードを求め、入力待ちが登録されるまで待つ。
+    fn ask_code(approvals: &Arc<Approvals>, timeout: Duration) -> (std::thread::JoinHandle<Option<String>>, CodeView) {
+        let (ready, registered) = mpsc::channel();
+        let a = Arc::clone(approvals);
+        let handle = std::thread::spawn(move || a.request_code("agent:test", "", "https://bank.example", "Bank", "tester", timeout, move || ready.send(()).unwrap()));
+        registered.recv_timeout(LONG).unwrap();
+        (handle, approvals.code_view().unwrap())
+    }
+
+    #[test]
+    fn typed_code_is_delivered_once_and_then_cleared() {
+        let approvals = Arc::new(Approvals::default());
+        let (handle, view) = ask_code(&approvals, LONG);
+        assert_eq!((view.origin.as_str(), view.agent.as_str()), ("https://bank.example", "agent:test"));
+        // 形式が違うものは届けず、入力待ちのまま。
+        assert!(!approvals.answer_code(view.id, Some("1".into())));
+        assert_eq!(approvals.code_view(), Some(view.clone()));
+        assert!(approvals.answer_code(view.id, Some("123 456".into())));
+        assert_eq!(handle.join().unwrap(), Some("123456".into()));
+        assert_eq!(approvals.code_view(), None);
+        // 答えは 1 回だけ。
+        assert!(!approvals.answer_code(view.id, Some("123456".into())));
+    }
+
+    #[test]
+    fn declining_or_timing_out_gives_no_code() {
+        let approvals = Arc::new(Approvals::default());
+        let (handle, view) = ask_code(&approvals, LONG);
+        assert!(approvals.answer_code(view.id, None));
+        assert_eq!(handle.join().unwrap(), None);
+
+        assert_eq!(approvals.request_code("a", "", "https://bank.example", "Bank", "u", Duration::from_millis(50), || {}), None);
+        assert_eq!(approvals.code_view(), None);
+    }
+
+    #[test]
+    fn code_request_waits_for_an_open_approval_and_lock_cancels_it() {
+        let approvals = Arc::new(Approvals::default());
+        let (handle, approval) = ask(&approvals, LONG);
+        // 確認の画面が出ている間は、コードの入力を重ねない。
+        assert_eq!(approvals.request_code("a", "", "https://bank.example", "Bank", "u", LONG, || panic!("must not show")), None);
+        assert!(approvals.answer(approval.id, false));
+        assert!(!handle.join().unwrap());
+
+        let (handle, _) = ask_code(&approvals, LONG);
+        // 施錠で入力待ちも取り消す。
+        approvals.cancel();
+        assert_eq!(handle.join().unwrap(), None);
+        assert_eq!(approvals.code_view(), None);
+    }
+
+    #[test]
+    fn approval_is_busy_while_a_code_is_requested() {
+        let approvals = Arc::new(Approvals::default());
+        let (handle, view) = ask_code(&approvals, LONG);
+        assert_eq!(approvals.request_outcome("fill", "", "", "https://a.example", "x", "y", LONG, || {}), Outcome::Busy);
+        assert!(approvals.answer_code(view.id, None));
+        handle.join().unwrap();
     }
 }

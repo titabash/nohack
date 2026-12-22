@@ -183,6 +183,9 @@ struct Status {
     pairing: Option<PairingStatus>,
     /// ブラウザ拡張への入力の確認待ち。あれば画面は確認を最優先で出す。
     approval: Option<approval::ApprovalView>,
+    /// AI エージェントのログインで、届いている確認コードを利用者に入力してもらう待ち。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_request: Option<approval::CodeView>,
     /// 端末（iPhone）による承認の状態。
     link: LinkBrief,
     /// 施錠中に、AI エージェントがログインを頼んで解錠を待っている。エージェントが名乗った名前。
@@ -251,6 +254,7 @@ fn status(state: State<'_, AppState>) -> Status {
             exists: ready,
             unlocked: ready && shared.is_unlocked(),
             approval: state.approvals.view(),
+            code_request: state.approvals.code_view(),
             link: link_brief(&state),
             unlock_wanted: state.unlock_wanted.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             mode: if ready { "shared" } else { "pairing" },
@@ -272,6 +276,7 @@ fn status(state: State<'_, AppState>) -> Status {
         exists,
         unlocked: inner.vault.as_ref().is_some_and(DeviceVault::is_unlocked),
         approval: state.approvals.view(),
+        code_request: state.approvals.code_view(),
         link: link_brief(&state),
         unlock_wanted: state.unlock_wanted.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         mode: if exists { "standard" } else { "none" },
@@ -375,6 +380,14 @@ fn touch(state: State<'_, AppState>) {
 fn answer_approval(state: State<'_, AppState>, id: u64, allow: bool) {
     drop(state.lock()); // 利用者の操作として数える
     state.approvals.answer(id, allow);
+}
+
+/// 確認コードの入力。`code` が空（None）なら入力しない（ブラウザで直接入力する）。
+/// コードは窓口に 1 回だけ渡り、ここでは保存しない。
+#[tauri::command(async, rename_all = "snake_case")]
+fn answer_code(state: State<'_, AppState>, id: u64, code: Option<String>) -> bool {
+    drop(state.lock()); // 利用者の操作として数える
+    state.approvals.answer_code(id, code)
 }
 
 #[derive(Serialize)]
@@ -1815,6 +1828,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         status,
         touch,
         answer_approval,
+        answer_code,
         cloud_status,
         recovery_state,
         delete_damaged,

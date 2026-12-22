@@ -20,6 +20,9 @@ const LOG_NAME: &str = "agent-log.jsonl";
 /// 施錠中に依頼が来たとき、利用者が解錠するのを待つ時間。
 const UNLOCK_WAIT: Duration = Duration::from_secs(60);
 
+/// 確認コードの入力を待つ時間。届いたコードは数分で切れるので、窓口の許可（3 分）より短くする。
+const CODE_WAIT: Duration = Duration::from_secs(120);
+
 /// 利用者が端末で認めて開いた秘密を、そのログインの続きのために預かる時間。窓口の許可の長さと同じ。
 const HOLD: Duration = Duration::from_secs(180);
 
@@ -181,6 +184,14 @@ impl<R: Runtime> Host for AppHost<R> {
             return Some(totp.at(now()).code);
         }
         Some(code.code)
+    }
+
+    fn ask_code(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> Option<String> {
+        let state = self.app.state::<AppState>();
+        let app = self.app.clone();
+        // 利用者がこの画面で入力する（遠隔の画面共有でも、Mac の前で入力しても同じ）。
+        // ブラウザで直接入力するときは、ここでキャンセルしてもらう。
+        state.approvals.request_code(agent, purpose, origin, &item.title, &item.username, CODE_WAIT, move || show_main(&app))
     }
 
     fn passkey(&self, agent: &str, purpose: &str, request: &Request) -> Response {
