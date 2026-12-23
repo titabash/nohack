@@ -232,6 +232,8 @@ jobs:
             python3 -c "import json,sys; p=sys.argv[1]; c=json.load(open(p)); c['bundle']['macOS']['files'].pop('PlugIns/NoHackAutofill.appex',None); json.dump(c,open(p,'w'),indent=2)" apps/desktop/src-tauri/tauri.macos.release.conf.json
           else
             echo "$APPLE_AUTOFILL_PROVISIONING_PROFILE" | base64 --decode > "$RUNNER_TEMP/autofill.provisionprofile"
+            # Intel の実行機には xcodegen が入っていない。
+            command -v xcodegen >/dev/null || brew install xcodegen
             scripts/build-mac-autofill.sh "${{ needs.meta.outputs.version }}" "$APPLE_SIGNING_IDENTITY" "$RUNNER_TEMP/autofill.provisionprofile" "$APPLE_TEAM_ID"
           fi
           # tauri は自分のキーチェーンに同じ証明書を入れて署名する。同じ名前が 2 つあると署名に失敗するので消す。
