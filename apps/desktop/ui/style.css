@@ -46,7 +46,8 @@ body {
   /* 日本語を文節で折り返す（対応するエンジンだけ）。 */
   word-break: auto-phrase;
 }
-main { display: flex; flex-direction: column; height: 100vh; position: relative; isolation: isolate; }
+/* にじみ（::before）は左右にはみ出して描くので、ここで切る。切らないと窓が横にスクロールする。 */
+main { display: flex; flex-direction: column; height: 100vh; position: relative; isolation: isolate; overflow: clip; }
 /* 画面上部の、淡い緑のにじみ。 */
 main::before {
   content: ""; position: absolute; left: -30%; right: -30%; top: -260px; height: 520px; z-index: -1; pointer-events: none;
