@@ -502,6 +502,16 @@ fn create_vault(socket: &Path) -> (Value, i32) {
         Ok(Response::Error { code: ErrorCode::BadRequest }) => {
             (failure("unsupported", "The running NoHack app is too old for this command. Update it and try again.", "no").0, 1)
         }
+        // アプリには届いている。「動いていない」と言わない。
+        Ok(Response::Error { code: ErrorCode::Unavailable }) => (
+            failure(
+                "create_failed",
+                "NoHack is running but could not create the vault. If the Mac's screen is locked, unlock it and run the command again. The reason is in the app's log.",
+                "ask_user_first",
+            )
+            .0,
+            1,
+        ),
         Ok(Response::Error { code }) => (refused(code).0, 1),
         Ok(_) => (troubled(Trouble::Broken).0, 1),
         Err(Trouble::NotRunning) => (refused(ErrorCode::Unavailable).0, 1),
@@ -667,6 +677,28 @@ mod tests {
         let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
         // 答えがなかったことは、断られたこととは別の理由として届く。
         assert_eq!((last["id"].as_i64(), last["result"]["structuredContent"]["error"].as_str()), (Some(7), Some("no_answer")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_vault_that_could_not_be_created_is_not_reported_as_a_stopped_app() {
+        use local_ipc::Listener;
+        let dir = std::env::temp_dir().join(format!("nh-mcp-create-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("b.sock");
+        let listener = Listener::bind(&socket).unwrap();
+        let app = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            read_line_message(&mut BufReader::new(stream)).unwrap();
+            write_line_message(&mut writer, &Response::error(ErrorCode::Unavailable)).unwrap();
+        });
+        let (answer, code) = create_vault(&socket);
+        app.join().unwrap();
+        assert_eq!((answer["error"].as_str(), code), (Some("create_failed"), 1));
+        // つながらないときは、これまでどおり「動いていない」。
+        let (answer, _) = create_vault(Path::new("/nonexistent/nohack.sock"));
+        assert_eq!(answer["error"], "unavailable");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
