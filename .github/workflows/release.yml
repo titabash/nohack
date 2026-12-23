@@ -210,15 +210,8 @@ jobs:
           <key>keychain-access-groups</key><array><string>${APPLE_TEAM_ID}.com.moontechnica.nohack</string></array>
           </dict></plist>
           PLIST
-          # 自動入力の拡張（ほかのパスワードマネージャーからの直接の受け取りの書き出し先）。
-          # アプリより先に署名し、アプリの Contents/PlugIns に入れる（tauri.macos.release.conf.json）。
-          # 証明書は、tauri の前に一時のキーチェーンへ入れて使う。
-          if [ -z "$APPLE_AUTOFILL_PROVISIONING_PROFILE" ]; then
-            # 拡張のプロファイルがなければ、拡張なしで作る（直接の受け取りの書き出し先に出ないだけ）。
-            echo "::warning::自動入力の拡張のプロファイルがないので、拡張なしで作ります。"
-            python3 -c "import json,sys; p=sys.argv[1]; c=json.load(open(p)); c['bundle']['macOS']['files'].pop('PlugIns/NoHackAutofill.appex',None); json.dump(c,open(p,'w'),indent=2)" apps/desktop/src-tauri/tauri.macos.release.conf.json
-          else
-          KC="$RUNNER_TEMP/autofill.keychain-db"; KCPW="$(openssl rand -hex 16)"
+          # 同梱するプログラムと自動入力の拡張は、アプリより先に署名する。証明書を一時のキーチェーンに入れて使う。
+          KC="$RUNNER_TEMP/presign.keychain-db"; KCPW="$(openssl rand -hex 16)"
           security create-keychain -p "$KCPW" "$KC"
           security set-keychain-settings -lut 3600 "$KC"
           security unlock-keychain -p "$KCPW" "$KC"
@@ -227,11 +220,20 @@ jobs:
           /bin/rm -f "$RUNNER_TEMP/cert.p12"
           security set-key-partition-list -S apple-tool:,apple: -k "$KCPW" "$KC" >/dev/null
           security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
-          echo "$APPLE_AUTOFILL_PROVISIONING_PROFILE" | base64 --decode > "$RUNNER_TEMP/autofill.provisionprofile"
-          scripts/build-mac-autofill.sh "${{ needs.meta.outputs.version }}" "$APPLE_SIGNING_IDENTITY" "$RUNNER_TEMP/autofill.provisionprofile" "$APPLE_TEAM_ID"
+          # 同梱するプログラム（AI の窓口・拡張の中継）は、アプリの権限なしで署名する。
+          scripts/sign-mac-helpers.sh "$APPLE_SIGNING_IDENTITY"
+          # 自動入力の拡張（ほかのパスワードマネージャーからの直接の受け取りの書き出し先）。
+          # アプリの Contents/PlugIns に入れる（tauri.macos.release.conf.json）。
+          if [ -z "$APPLE_AUTOFILL_PROVISIONING_PROFILE" ]; then
+            # 拡張のプロファイルがなければ、拡張なしで作る（直接の受け取りの書き出し先に出ないだけ）。
+            echo "::warning::自動入力の拡張のプロファイルがないので、拡張なしで作ります。"
+            python3 -c "import json,sys; p=sys.argv[1]; c=json.load(open(p)); c['bundle']['macOS']['files'].pop('PlugIns/NoHackAutofill.appex',None); json.dump(c,open(p,'w'),indent=2)" apps/desktop/src-tauri/tauri.macos.release.conf.json
+          else
+            echo "$APPLE_AUTOFILL_PROVISIONING_PROFILE" | base64 --decode > "$RUNNER_TEMP/autofill.provisionprofile"
+            scripts/build-mac-autofill.sh "${{ needs.meta.outputs.version }}" "$APPLE_SIGNING_IDENTITY" "$RUNNER_TEMP/autofill.provisionprofile" "$APPLE_TEAM_ID"
+          fi
           # tauri は自分のキーチェーンに同じ証明書を入れて署名する。同じ名前が 2 つあると署名に失敗するので消す。
           security delete-keychain "$KC"
-          fi
           mkdir -p ~/private_keys
           echo "$APPLE_API_KEY_P8" > ~/private_keys/AuthKey_${APPLE_API_KEY}.p8
           echo "APPLE_API_KEY_PATH=$HOME/private_keys/AuthKey_${APPLE_API_KEY}.p8" >> "$GITHUB_ENV"
@@ -253,6 +255,11 @@ jobs:
           cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
           --config tauri.release.conf.json
           ${{ matrix.os == 'macos-latest' && '--config tauri.macos.release.conf.json' || '' }}
+
+      - if: steps.skip.outputs.skip != 'true' && matrix.os == 'macos-latest'
+        name: 同梱するプログラムが起動できることを確かめる
+        shell: bash
+        run: scripts/check-mac-app.sh "target/${{ matrix.target }}/release/bundle/macos/NoHack.app"
 
       - if: steps.skip.outputs.skip != 'true'
         name: 配布物を集める

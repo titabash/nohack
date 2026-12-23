@@ -1,10 +1,13 @@
 {
   "bundle": {
+    "externalBin": [],
     "macOS": {
       "minimumSystemVersion": "13.0",
       "hardenedRuntime": true,
       "entitlements": "entitlements.release.plist",
       "files": {
+        "MacOS/nohack-mcp": "binaries/nohack-mcp-universal-apple-darwin",
+        "MacOS/nohack-native-host": "binaries/nohack-native-host-universal-apple-darwin",
         "embedded.provisionprofile": "embedded.provisionprofile",
         "PlugIns/NoHackAutofill.appex": "plugins/NoHackAutofill.appex"
       }
