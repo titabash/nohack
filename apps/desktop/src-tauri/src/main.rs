@@ -1299,6 +1299,32 @@ fn unlock_reason() -> &'static str {
 
 #[tauri::command(async)]
 fn create_vault(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
+    create_vault_now(&state)
+}
+
+/// `nohack-mcp create-vault` からの依頼。Vault がなければ、画面の「作る」と同じことをする。
+/// あるときは何もしない。
+fn handle_create_vault(state: &AppState, envelope: &browser_protocol::Envelope) -> browser_protocol::Response {
+    use browser_protocol::{ErrorCode, Response};
+    if envelope.caller != browser_protocol::CLI_CALLER {
+        return Response::error(ErrorCode::NotAllowed);
+    }
+    let kept = || Response::VaultCreated { created: false, stored_in: Vec::new(), recovery: String::new() };
+    if state.shared().is_some() || DeviceVault::exists(&state.vault_path) {
+        return kept();
+    }
+    match create_vault_now(state) {
+        Ok(info) => Response::VaultCreated { created: true, stored_in: info.stored_in, recovery: info.state.to_owned() },
+        // 画面の操作と重なって、先に作られた。
+        Err(_) if DeviceVault::exists(&state.vault_path) => kept(),
+        Err(e) => {
+            eprintln!("create-vault: {e}");
+            Response::error(ErrorCode::Unavailable)
+        }
+    }
+}
+
+fn create_vault_now(state: &AppState) -> Result<RecoveryInfo, String> {
     if state.shared().is_some() {
         return Err(tr!("分散モードの準備中です。先に取りやめてください。", "Multi-device setup is in progress. Cancel it first.").into());
     }
@@ -1308,8 +1334,8 @@ fn create_vault(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
     let vault_id = vault.vault_id().to_owned();
     inner.vault = Some(vault);
     drop(inner);
-    let info = place_shares(&state, &vault_id, shares)?;
-    backup_now(&state);
+    let info = place_shares(state, &vault_id, shares)?;
+    backup_now(state);
     Ok(info)
 }
 
@@ -2058,6 +2084,16 @@ fn main() {
             let agent_host: Arc<dyn agent_gateway::Host> = Arc::new(agent::AppHost::new(handle.clone()));
             let listening = bridge::listen(&socket, move |envelope| {
                 let state = handle.state::<AppState>();
+                if matches!(envelope.request, browser_protocol::Request::CreateVault) {
+                    let response = handle_create_vault(&state, &envelope);
+                    // 画面が「作る」の案内のままにならないように、読み直す。
+                    if matches!(response, browser_protocol::Response::VaultCreated { created: true, .. }) {
+                        if let Some(window) = handle.get_webview_window("main") {
+                            let _ = window.eval("location.reload()");
+                        }
+                    }
+                    return response;
+                }
                 // AI エージェントの依頼と、拡張がその作業を受け取るやり取り。
                 if let Some(response) = gateway.handle(&agent_host, &envelope) {
                     return response;
@@ -2212,12 +2248,25 @@ mod tests {
         let status: Value = call(&w, "status", json!({})).unwrap();
         assert_eq!(status, json!({ "exists": false, "unlocked": false, "approval": null, "link": { "strict": false, "devices": 0 }, "mode": "none", "pairing": null, "backup": "off", "backup_found": false, "items_rev": 0 }));
 
+        // コマンドからの作成は、コマンドの呼び出し元だけ。拡張やエージェントからは作れない。
+        let ask = |caller: &str| {
+            let envelope = browser_protocol::Envelope { caller: caller.into(), request: browser_protocol::Request::CreateVault };
+            handle_create_vault(&app.state::<AppState>(), &envelope)
+        };
+        let refused = browser_protocol::Response::error(browser_protocol::ErrorCode::NotAllowed);
+        assert_eq!(ask("agent:test"), refused);
+        assert_eq!(ask(&browser_protocol::extension_origin(browser_protocol::DEV_EXTENSION_ID)), refused);
+        assert!(!DeviceVault::exists(&app.state::<AppState>().vault_path));
+
         // 作成すると、復旧断片 3 個のうち 1 個はこの端末に預けられる。残りの 2 個は置き場所がまだないが、
         // 利用者には渡さない（画面への応答に、断片は入っていない）。
         let info: Value = call(&w, "create_vault", json!({})).unwrap();
         assert_eq!(info, json!({ "stored_in": ["この端末"], "tier": "manual", "state": "incomplete" }));
         let shares = dropped(&dir);
         assert_eq!(shares.len(), 2);
+        // すでにあるときは、何もしない（上書きしない）。
+        assert_eq!(ask(browser_protocol::CLI_CALLER), browser_protocol::Response::VaultCreated { created: false, stored_in: Vec::new(), recovery: String::new() });
+        assert_eq!(dropped(&dir).len(), 2);
         // 置き場所が足りない間は「復旧の備えがまだ」で、足りないのはスマートフォンの登録。
         let cloud: Value = call(&w, "cloud_status", json!({})).unwrap();
         assert_eq!((cloud["recovery"]["state"].as_str(), cloud["recovery"]["missing"].as_str()), (Some("incomplete"), Some("phone")));

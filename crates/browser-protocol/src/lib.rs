@@ -28,6 +28,9 @@ pub const APP_IDENTIFIER: &str = match option_env!("NOHACK_APP_IDENTIFIER") {
 /// 開発用の拡張の識別子（`extension/manifest.json` の `key` から決まる）。
 pub const DEV_EXTENSION_ID: &str = "hegckmhilbokehmpffklegbddlknokfo";
 const SOCKET_NAME: &str = "bridge.sock";
+/// 利用者がコマンドを直接実行したときの呼び出し元の名前。拡張の中継は拡張のオリジンを、
+/// MCP の窓口はエージェントの名前を付けるので、この名前にはならない。
+pub const CLI_CALLER: &str = "cli";
 /// 1 メッセージの上限。Chrome 側の上限（ホスト→拡張 1MB）より十分小さくする。
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
@@ -36,6 +39,9 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     Status,
+    /// この端末の利用者のコマンド（`nohack-mcp create-vault`）からの依頼: Vault がなければ作る。
+    /// 呼び出し元が [`CLI_CALLER`] のときだけ受ける。あるときは何もしない（上書きしない）。
+    CreateVault,
     /// このオリジンに一致する項目の一覧（パスワードは含まない）。
     Query { origin: String },
     /// 1 項目の認証情報。項目のオリジンが `origin` と一致するときだけ返る。
@@ -253,6 +259,9 @@ pub enum ErrorCode {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
     Status { exists: bool, unlocked: bool },
+    /// Vault を作った（`created` が偽なら、すでにあったので何もしていない）。
+    /// `stored_in` は復旧断片の預け先の名前、`recovery` は復旧の備えの状態。断片そのものは含まない。
+    VaultCreated { created: bool, stored_in: Vec<String>, recovery: String },
     Items { items: Vec<MatchedItem> },
     Credentials { username: String, password: String },
     /// パスキーを作った。ページに返す値（すべて base64url）。

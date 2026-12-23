@@ -72,6 +72,7 @@ cargo run -p desktop
 ```
 
 - Vault は `~/Library/Application Support/com.moontechnica.nohack.dev/vault.db` に保存します。`NOHACK_DATA_DIR` で置き場所を変えられます。
+- Vault は画面の「作る」のほか、コマンドでも作れます（アプリを起動した状態で）。`/Applications/NoHack.app/Contents/MacOS/nohack-mcp create-vault`。Vault がすでにあれば何もしません。作るだけで、解錠には画面での本人確認が要ります。AI の道具には入っていませんが、この端末でコマンドを実行できるプログラム（AI エージェントを含む）は実行できます。
 - アプリ専用のパスワードはありません。ロック解除は端末の本人確認（Touch ID、使えないときは Mac のログインパスワード）で行います。パスキーと同じ考え方で、本人確認の条件は Secure Enclave の鍵そのものに結び付いています。
 - Vault 秘密鍵は Secure Enclave でしか取り出せません。データベースのファイルを持ち出しても開けません。Mac を失ったときは復旧断片で復旧します。
 - 2 つ目を起動すると、新しく立ち上げずに、動いているほうのウィンドウを前に出します。

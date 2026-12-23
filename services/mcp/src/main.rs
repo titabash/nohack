@@ -16,7 +16,7 @@ use local_ipc::Stream;
 
 use browser_protocol::{
     read_line_message, socket_path, write_line_message, AgentBrowser, Envelope, ErrorCode, FrameError, Request, Response,
-    AGENT_CALLER_PREFIX, tidy_purpose,
+    AGENT_CALLER_PREFIX, CLI_CALLER, tidy_purpose,
 };
 use serde_json::{json, Value};
 
@@ -486,11 +486,39 @@ impl Server {
     }
 }
 
+/// `nohack-mcp create-vault`: 動いているアプリに、Vault がなければ作らせる。結果の JSON と、終了コード。
+/// MCP の道具にはしない（エージェントが道具として呼ぶものではないので）。
+fn create_vault(socket: &Path) -> (Value, i32) {
+    match forward(socket, CLI_CALLER, Request::CreateVault, Duration::from_secs(180)) {
+        Ok(Response::VaultCreated { created, stored_in, recovery }) => {
+            let next = if created {
+                "The vault was created. Add logins in the NoHack app. Unlocking it needs Touch ID or the Mac login password."
+            } else {
+                "A vault already exists. Nothing was changed."
+            };
+            (json!({ "result": if created { "created" } else { "exists" }, "stored_in": stored_in, "recovery": recovery, "next": next }), 0)
+        }
+        // 古いアプリは、この依頼を読めない。
+        Ok(Response::Error { code: ErrorCode::BadRequest }) => {
+            (failure("unsupported", "The running NoHack app is too old for this command. Update it and try again.", "no").0, 1)
+        }
+        Ok(Response::Error { code }) => (refused(code).0, 1),
+        Ok(_) => (troubled(Trouble::Broken).0, 1),
+        Err(Trouble::NotRunning) => (refused(ErrorCode::Unavailable).0, 1),
+        Err(_) => (failure("no_reply", "NoHack did not answer. Run the command again: it never overwrites a vault.", "wait_and_retry").0, 1),
+    }
+}
+
 fn main() -> io::Result<()> {
     let Some(socket) = socket_path() else {
         eprintln!("HOME is not set");
         std::process::exit(1);
     };
+    if std::env::args().nth(1).as_deref() == Some("create-vault") {
+        let (answer, code) = create_vault(&socket);
+        println!("{answer}");
+        std::process::exit(code);
+    }
     let mut server = Server { socket, agent: "unknown".into() };
     let output: Output = Arc::new(Mutex::new(Box::new(io::stdout())));
     let mut waiting = Vec::new();

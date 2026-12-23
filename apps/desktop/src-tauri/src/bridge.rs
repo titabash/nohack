@@ -80,6 +80,8 @@ pub fn plan(
         Request::Fill { id, origin } => (Some(id), origin),
         // パスキーは `passkey_bridge` が扱う。ここには来ない。
         Request::PasskeyCreate { .. } | Request::PasskeyGet { .. } => return error(ErrorCode::BadRequest),
+        // Vault の作成はアプリが直接扱う。ここには来ない。
+        Request::CreateVault => return error(ErrorCode::BadRequest),
         // エージェントの依頼は `agent` が扱う。ここには来ない。
         Request::AgentFill { .. } | Request::AgentPasskey { .. } | Request::AgentWait | Request::AgentResult { .. } => {
             return error(ErrorCode::BadRequest);
