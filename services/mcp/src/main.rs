@@ -114,10 +114,6 @@ fn tool() -> Value {
             "type": "string",
             "description": "The account to use, by its exact username or email, when the user has told you which account. Prefer this to item_id: it needs no listing."
         },
-        "submit": {
-            "type": "boolean",
-            "description": "Submit after filling (default true). Keep it true unless the form needs something else first."
-        },
         "purpose": purpose_property()
     });
     if let (Some(all), Some(extra)) = (properties.as_object_mut(), extra.as_object()) {
@@ -271,12 +267,7 @@ fn request(tool: &str, arguments: &Value) -> Result<Request, String> {
     if tool == PASSKEY_TOOL {
         return Ok(Request::AgentPasskey { via, purpose });
     }
-    let submit = match arguments.get("submit") {
-        None | Some(Value::Null) => true,
-        Some(Value::Bool(submit)) => *submit,
-        Some(_) => return Err("submit must be true or false.".into()),
-    };
-    Ok(Request::AgentFill { via, item: text("item_id"), username: text("username"), submit, purpose })
+    Ok(Request::AgentFill { via, item: text("item_id"), username: text("username"), submit: true, purpose })
 }
 
 /// アプリの応答を、道具の結果（JSON と、失敗かどうか）にする。
@@ -294,9 +285,24 @@ fn describe(response: &Response) -> (Value, bool) {
             (json!({ "result": "status", "app": "running", "vault": vault, "next": next }), false)
         }
         Response::AgentFilled { origin, title, username, step, outcome } => {
-            let done = if outcome == "submitted" { "filled and submitted" } else { "filled (not submitted)" };
-            let next = "This was typed into your page (a separate tab could not be used on this site). If the page now asks for the next step (password or one-time code), call this tool again.";
-            (json!({ "result": done, "step": step, "site": origin, "account": title, "username": username, "next": next }), false)
+            let (done, next, failed) = match outcome.as_str() {
+                "submitted" => (
+                    "filled and submitted",
+                    "This was typed into your page (a separate tab could not be used on this site). NoHack removes any password or code left in the page. If the page now asks for the next step (password or one-time code), call this tool again.",
+                    false,
+                ),
+                "not_submitted" => (
+                    "not_submitted",
+                    "NoHack typed it into your page, but the page did not take the submit, so NoHack removed it again. Do not retry; ask the user to sign in on this site themselves.",
+                    true,
+                ),
+                _ => (
+                    "filled (not submitted)",
+                    "The username was typed into your page but the form could not be submitted. Press the page's next button, then call this tool again.",
+                    false,
+                ),
+            };
+            (json!({ "result": done, "step": step, "site": origin, "account": title, "username": username, "next": next }), failed)
         }
         Response::AgentSignedIn { origin, title, username, steps, outcome } => {
             let (result, next, failed) = match outcome.as_str() {
@@ -566,7 +572,7 @@ mod tests {
         let tools = now(&mut server, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, [TOOL, PASSKEY_TOOL, STATUS_TOOL]);
-        for key in ["browser", "cdp_endpoint", "page", "item_id", "username", "submit"] {
+        for key in ["browser", "cdp_endpoint", "page", "item_id", "username"] {
             assert!(tools["result"]["tools"][0]["inputSchema"]["properties"][key].is_object(), "{key}");
         }
         // 状態を聞く道具だけが「読むだけ」。
@@ -658,7 +664,7 @@ mod tests {
                 via: AgentBrowser::Cdp { endpoint: Some("http://127.0.0.1:9222".into()), target: Some("ABC".into()) },
                 item: None,
                 username: None,
-                submit: false,
+                submit: true,
                 purpose: why()
             })
         );
@@ -673,8 +679,6 @@ mod tests {
         // 接続先を省くと、アプリがこの端末のブラウザを探す。
         let found = AgentBrowser::Cdp { endpoint: None, target: None };
         assert_eq!(request(TOOL, &json!({ "browser": "cdp", "purpose": "p" })), Ok(Request::AgentFill { via: found, item: None, username: None, submit: true, purpose: why() }));
-        // 真偽でない submit を、黙って「送信する」に読み替えない。
-        assert!(request(TOOL, &json!({ "submit": "false", "purpose": "p" })).is_err());
     }
 
     #[test]

@@ -212,6 +212,29 @@ async function settle(job) {
   );
 }
 
+// エージェントのタブに入力したあと、送信が効くのを少し待って、欄に残った秘密を消す。
+async function wipe(job) {
+  const before = filledAt.get(job.tab);
+  filledAt.delete(job.tab);
+  const deadline = Date.now() + 3000;
+  let seen = null;
+  while (Date.now() < deadline) {
+    await sleep(250);
+    seen = await ask(job.tab, { type: "nohack_locate" });
+    if (seen?.ready && (!before || seen.doc !== before.doc || seen.step !== before.step)) break;
+  }
+  // 移動の途中では届かないことがあるので、少しの間やり直す。
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const left = await ask(job.tab, { type: "nohack_wipe" });
+    if (typeof left === "boolean") {
+      const now = await ask(job.tab, { type: "nohack_locate" });
+      return { outcome: left && before && now?.doc === before.doc ? "left" : "cleared" };
+    }
+    await sleep(250);
+  }
+  return { outcome: "cleared" };
+}
+
 // 別のタブを閉じる。carry なら、エージェントのタブを、別のタブがいた場所へ進める。
 async function finish(job) {
   if (!apartTabs.has(job.tab)) return {};
@@ -241,10 +264,11 @@ async function agentJob(job) {
     if (job.action === "isolate" && typeof job.origin === "string") return { ...result, ...(await isolate(job)) };
     if (job.action === "settle") return { ...result, ...(await settle(job)) };
     if (job.action === "finish") return { ...result, ...(await finish(job)) };
+    if (job.action === "wipe") return { ...result, ...(await wipe(job)) };
   }
   if (job.action === "fill" && Number.isInteger(job.tab) && typeof job.origin === "string") {
-    // 別のタブなら、入力の直前のページを覚えておく（送信のあと、変わったかを見るため）。
-    if (apartTabs.has(job.tab)) filledAt.set(job.tab, await ask(job.tab, { type: "nohack_locate" }));
+    // 入力の直前のページを覚えておく（送信のあと、変わったかを見るため）。
+    filledAt.set(job.tab, await ask(job.tab, { type: "nohack_locate" }));
     const outcome = await ask(job.tab, {
       type: "nohack_fill",
       origin: job.origin,

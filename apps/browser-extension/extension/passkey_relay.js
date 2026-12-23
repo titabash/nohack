@@ -41,6 +41,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     });
   } else if (message?.type === "nohack_where") sendResponse({ origin: location.origin, href: location.href });
   else if (message?.type === "nohack_fill") sendResponse(fillStep(message));
+  else if (message?.type === "nohack_wipe") sendResponse(nohackPage.wipe());
   return false;
 });
 

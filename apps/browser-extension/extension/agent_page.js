@@ -81,8 +81,25 @@ const nohackPage = (() => {
   };
   const mismatch = (found) => (found.step === "no_field" ? "no_field" : "changed");
 
+  // 入力した秘密（パスワード・確認コード）を欄から消す。見えている欄に残っていたら真（送信できていない）。
+  const wipe = () => {
+    let left = false;
+    for (const el of inputs(document)) {
+      const secret = kind(el) === "password" || el.autocomplete === "current-password" || el.maxLength === 1 || isCode(el);
+      if (!secret) continue;
+      if (el.value) {
+        if (visible(el)) left = true;
+        set(el, "");
+      }
+      // フレームワークが属性にも値を写すことがある。
+      el.removeAttribute("value");
+    }
+    return left;
+  };
+
   return {
     locate: () => find().step,
+    wipe,
 
     // 拡張が使う。すべてここで入力して、送信まで行う。
     fill: (step, values, submit) => {

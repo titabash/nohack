@@ -67,7 +67,8 @@ pub enum Request {
         /// ユーザー名が一致するものを使う。エージェントが項目の一覧を見なくても選べるようにするため。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
-        /// 入力のあと、そのまま送信（Enter）まで行う。
+        /// 古いアプリのための欄で、常に真を送る（欄がないと、古いアプリは「送信しない」と読み、秘密をページに残す）。
+        /// いまのアプリは読まず、必ず送信する。
         #[serde(default)]
         submit: bool,
         /// エージェントが申告した、このログインで何をするか（承認画面に出す）。整えてから使う: `tidy_purpose`。

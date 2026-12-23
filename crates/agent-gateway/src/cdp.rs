@@ -23,6 +23,8 @@ const TIMEOUT: Duration = Duration::from_secs(8);
 /// ページが落ち着くのを待つ、いちばん長い時間。
 const ARRIVE: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(250);
+/// エージェントのページに入力したあと、送信が効くのを待つ、いちばん長い時間。過ぎたら、欄の中身を消す。
+const BEFORE_WIPE: Duration = Duration::from_secs(3);
 /// 欄が見えているページを、落ち着いたと見なすまでの時間。
 const SETTLED: Duration = Duration::from_millis(600);
 /// 欄のないページを、ログインが済んだと見なすまでの時間。読み込み直したページと、同じ読み込みのままのページ。
@@ -647,19 +649,40 @@ impl super::Page for CdpPage {
         Ok((origin, step))
     }
 
-    fn fill(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>, submit: bool) -> Result<String, ErrorCode> {
-        match self.apart.as_mut() {
-            Some(apart) => {
-                apart.asked = Some(step);
-                apart.fill_here(origin, step, username, secret, submit)
+    fn fill(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>) -> Result<String, ErrorCode> {
+        let page = match self.apart.as_mut() {
+            Some(apart) => apart,
+            None => self,
+        };
+        page.asked = Some(step);
+        page.fill_here(origin, step, username, secret)
+    }
+
+    fn wipe(&mut self) -> bool {
+        let Some(before) = self.frame.clone() else { return false };
+        let deadline = Instant::now() + BEFORE_WIPE;
+        while Instant::now() < deadline {
+            std::thread::sleep(POLL);
+            if self.look().is_some_and(|now| now.complete && (now.frame != before || now.step != self.asked)) {
+                break;
             }
-            None => self.fill_here(origin, step, username, secret, submit),
         }
+        // 移動の途中では読めないことがあるので、少しの間やり直す。
+        for _ in 0..8 {
+            if let Ok((id, loader, _)) = self.frame() {
+                let same = (id.clone(), loader) == before;
+                if let Ok(left) = self.isolated_world(&id).and_then(|context| self.page(context, "wipe()")) {
+                    return same && left.as_bool() == Some(true);
+                }
+            }
+            std::thread::sleep(POLL);
+        }
+        false
     }
 }
 
 impl CdpPage {
-    fn fill_here(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>, submit: bool) -> Result<String, ErrorCode> {
+    fn fill_here(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>) -> Result<String, ErrorCode> {
         // 許可を待つ間に、ページが切り替わっていないか確かめる。
         let (id, loader, now) = self.top_frame()?;
         if self.frame.as_ref() != Some(&(id.clone(), loader)) || now != origin {
@@ -697,9 +720,6 @@ impl CdpPage {
                 }
             }
             (other, _) => return super::outcome(other).and(Err(ErrorCode::NoField)),
-        }
-        if !submit {
-            return Ok("filled".into());
         }
         self.key("keyDown")?;
         self.key("keyUp")?;

@@ -20,6 +20,8 @@ pub enum Job {
     Isolate { tab: i64, origin: String },
     /// 送信のあと、`tab` のページが落ち着くのを待って、求めているものを答える。
     Settle { tab: i64 },
+    /// エージェントのタブ `tab` に入力したあと、欄に残っている秘密を消す。残っていれば "left"、なければ "cleared"。
+    Wipe { tab: i64 },
     /// 別のタブ `tab` を閉じる。`carry` なら、エージェントのタブ `agent` を、別のタブがいた場所へ進める。
     Finish { tab: i64, agent: i64, carry: bool },
 }

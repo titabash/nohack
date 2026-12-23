@@ -107,7 +107,7 @@ pub struct Record {
     pub username: Option<String>,
     /// 入力したもの: "username" | "password" | "code"。パスキーは "passkey"。
     pub step: Option<&'static str>,
-    /// "submitted" | "filled" | "watching" | "passkey_created" | "passkey_asserted" | 断った理由
+    /// "submitted" | "filled" | "not_submitted" | "watching" | "passkey_created" | "passkey_asserted" | 断った理由
     pub outcome: String,
 }
 
@@ -161,7 +161,11 @@ trait Page {
     fn locate(&mut self) -> Result<(String, Step), ErrorCode>;
     /// `secret` は、パスワードか確認コード。ユーザー名だけの画面では None。
     /// 別のタブを開いている間は、そのタブに入力する。
-    fn fill(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>, submit: bool) -> Result<String, ErrorCode>;
+    /// 入力したら、そのまま送信する。送信せずに秘密を置いたままにする頼み方は、ない。
+    fn fill(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>) -> Result<String, ErrorCode>;
+    /// エージェントのページにパスワードや確認コードを入れたあと、送信が効くのを少し待って、欄に残っているものを消す
+    /// （エージェントが読み出せないように）。同じページの見えている欄に残っていた（送信できていない）なら真。
+    fn wipe(&mut self) -> bool;
     /// 同じログイン画面を、エージェントが見ていない別のタブで開く。開いたタブの様子を返す。
     fn isolate(&mut self, origin: &str) -> Result<Seen, ErrorCode>;
     /// 送信のあと、別のタブが落ち着くのを待って、その様子を返す。
@@ -203,7 +207,7 @@ impl Page for ExtensionPage<'_> {
         Ok((origin, step))
     }
 
-    fn fill(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>, submit: bool) -> Result<String, ErrorCode> {
+    fn fill(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>) -> Result<String, ErrorCode> {
         let tab = self.apart.or(self.tab).ok_or(ErrorCode::NoBrowser)?;
         let secret = secret.map(str::to_owned);
         let job = Job::Fill {
@@ -212,10 +216,15 @@ impl Page for ExtensionPage<'_> {
             username: (step != Step::Code).then(|| username.to_owned()),
             password: if step == Step::Password { secret.clone() } else { None },
             code: if step == Step::Code { secret } else { None },
-            submit,
+            submit: true,
         };
         let result = self.channel.run(job, FILL_TIMEOUT).ok_or(ErrorCode::NoBrowser)?;
         outcome(result.outcome.as_deref().unwrap_or(""))
+    }
+
+    fn wipe(&mut self) -> bool {
+        let Some(tab) = self.tab else { return false };
+        self.channel.run(Job::Wipe { tab }, APART_TIMEOUT).is_some_and(|r| r.outcome.as_deref() == Some("left"))
     }
 
     fn isolate(&mut self, origin: &str) -> Result<Seen, ErrorCode> {
@@ -324,7 +333,7 @@ fn sign_in_apart(host: &dyn Host, page: &mut dyn Page, agent: &str, purpose: &st
             },
         };
         // 入力できなかった、または、入力したが送信できなかった（送信の手段が見つからない）。
-        if page.fill(origin, step, &item.username, secret.as_deref(), true).ok().as_deref() != Some("submitted") {
+        if page.fill(origin, step, &item.username, secret.as_deref()).ok().as_deref() != Some("submitted") {
             break if filled.is_empty() { End::Unknown } else { End::Interrupted };
         }
         filled.push(step);
@@ -443,6 +452,7 @@ impl Gateway {
                     let (action, tab, origin, other, carry) = match apart {
                         Job::Isolate { tab, origin } => ("isolate", tab, Some(origin), None, false),
                         Job::Settle { tab } => ("settle", tab, None, None, false),
+                        Job::Wipe { tab } => ("wipe", tab, None, None, false),
                         Job::Finish { tab, agent, carry } => ("finish", tab, None, Some(agent), carry),
                         Job::Locate | Job::Fill { .. } => unreachable!("handled above"),
                     };
@@ -465,10 +475,10 @@ impl Gateway {
                 self.channel.deliver(*job, JobResult { origin: origin.clone(), tab: *tab, outcome: outcome.clone() });
                 Response::AgentIdle
             }
-            Request::AgentFill { via, item, username, submit, purpose } => match agent {
+            Request::AgentFill { via, item, username, purpose, .. } => match agent {
                 Some(agent) => {
                     let wanted = Wanted { id: item.as_deref(), username: username.as_deref() };
-                    self.fill(host.as_ref(), agent, &tidy_purpose(purpose), via, wanted, *submit)
+                    self.fill(host.as_ref(), agent, &tidy_purpose(purpose), via, wanted)
                 }
                 None => Response::error(ErrorCode::NotAllowed),
             },
@@ -486,10 +496,10 @@ impl Gateway {
         })
     }
 
-    fn fill(&self, host: &dyn Host, agent: &str, purpose: &str, via: &AgentBrowser, wanted: Wanted<'_>, submit: bool) -> Response {
+    fn fill(&self, host: &dyn Host, agent: &str, purpose: &str, via: &AgentBrowser, wanted: Wanted<'_>) -> Response {
         let mut record =
             Record { agent: agent.to_owned(), purpose: purpose.to_owned(), via: via_name(via), origin: None, title: None, username: None, step: None, outcome: String::new() };
-        let response = match self.fill_inner(host, agent, purpose, via, wanted, submit, &mut record) {
+        let response = match self.fill_inner(host, agent, purpose, via, wanted, &mut record) {
             Ok(response) => response,
             Err(code) => Response::error(code),
         };
@@ -548,7 +558,6 @@ impl Gateway {
         purpose: &str,
         via: &AgentBrowser,
         wanted: Wanted<'_>,
-        submit: bool,
         record: &mut Record,
     ) -> Result<Response, ErrorCode> {
         if host.state() == VaultState::NoVault {
@@ -615,8 +624,8 @@ impl Gateway {
             let grant = Grant { agent: agent.to_owned(), via, origin: origin.clone(), item: item.id.clone(), until: Instant::now() + GRANT, used: Vec::new() };
             *self.grant.lock().unwrap_or_else(|e| e.into_inner()) = Some(grant);
         }
-        // 許可をもらったばかりで、送信まで任されているなら、エージェントが見ていない別のタブで最後まで進める。
-        if submit && granted.is_none() {
+        // 許可をもらったばかりなら、エージェントが見ていない別のタブで最後まで進める。
+        if granted.is_none() {
             let apart = sign_in_apart(host, page.as_mut(), agent, purpose, &origin, &item, step);
             if apart.is_err() {
                 // 途中で止まった許可を、残さない（続きを頼まれたら、もう一度利用者に聞く）。
@@ -641,7 +650,13 @@ impl Gateway {
             Step::Password => Some(host.password(&item).ok_or_else(|| gone(host))?),
             Step::Code => Some(code_for(host, agent, purpose, &origin, &item).ok_or(ErrorCode::NoCode)?),
         };
-        let outcome = page.fill(&origin, step, &item.username, secret.as_deref(), submit)?;
+        let filled = page.fill(&origin, step, &item.username, secret.as_deref());
+        // エージェントのページに秘密を残さない。途中で失敗したときも消す。
+        let left = secret.is_some() && page.wipe();
+        let mut outcome = filled?;
+        if secret.is_some() && (left || outcome == "filled") {
+            outcome = "not_submitted".into();
+        }
         // 同じものを、同じ許可で 2 度は入れない。
         if let Some(grant) = self.grant.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|g| g.item == item.id) {
             grant.used.push(step);
@@ -815,10 +830,12 @@ mod tests {
         asks: &'static [&'static str],
         /// 別のタブを片付けたあと、エージェントのタブが求めるもの。
         after: &'static str,
+        /// エージェントのページで送信が効かず、欄に値が残るか。
+        left: bool,
     }
 
     /// 別のタブを開けない拡張。エージェントのタブに入力する、これまでの形になる。
-    const IN_PLACE: ApartScript = ApartScript { asks: &[], after: "no_field" };
+    const IN_PLACE: ApartScript = ApartScript { asks: &[], after: "no_field", left: false };
 
     /// 拡張の役。前面のタブは `origin` にあり、聞かれるたびに `steps` を順に答える（尽きたら最後のものを繰り返す）。
     /// 作業が来なくなったら、エージェントのタブで受け取った入力を返して終わる。
@@ -858,6 +875,11 @@ mod tests {
                                 let step = steps[asked.min(steps.len() - 1)];
                                 asked += 1;
                                 answer(Some(AGENT_TAB), step)
+                            }
+                            "wipe" => {
+                                assert_eq!(tab, Some(AGENT_TAB), "only the agent's page is wiped");
+                                log.push("wipe".to_owned());
+                                answer(None, if apart.left { "left" } else { "cleared" })
                             }
                             "isolate" if apart.asks.is_empty() => Request::AgentResult { job, origin: None, tab: None, outcome: None },
                             "isolate" => {
@@ -914,7 +936,7 @@ mod tests {
     fn a_whole_login_runs_in_a_tab_apart_with_one_approval() {
         let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
         let (fake, host) = fake(true);
-        let script = ApartScript { asks: &["username", "password", "code"], after: "no_field" };
+        let script = ApartScript { asks: &["username", "password", "code"], after: "no_field", left: false };
         let ext = extension_apart(&gateway, "https://shop.example", &["username"], script);
         let response = gateway.handle(&host, &fill_request(None)).unwrap();
         assert_eq!(response, signed_in(&["username", "password", "code"], "signed_in"));
@@ -938,7 +960,7 @@ mod tests {
         let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
         let (fake, host) = fake(true);
         // パスワードを送ったあと、もう一度パスワードを求められる。
-        let script = ApartScript { asks: &["password", "password"], after: "password" };
+        let script = ApartScript { asks: &["password", "password"], after: "password", left: false };
         let ext = extension_apart(&gateway, "https://shop.example", &["password"], script);
         assert_eq!(gateway.handle(&host, &fill_request(None)).unwrap(), signed_in(&["password"], "still_asking"));
         let (in_place, log) = ext.join().unwrap();
@@ -951,7 +973,7 @@ mod tests {
     fn a_code_the_item_cannot_make_stops_the_login_at_the_code_step() {
         let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
         let (_, host) = fake(true);
-        let script = ApartScript { asks: &["password", "code"], after: "code" };
+        let script = ApartScript { asks: &["password", "code"], after: "code", left: false };
         let ext = extension_apart(&gateway, "https://bank.example", &["password"], script);
         let response = gateway.handle(&host, &fill_request(Some("2"))).unwrap();
         assert!(matches!(&response, Response::AgentSignedIn { steps, outcome, .. } if steps == &["password"] && outcome == "needs_code"));
@@ -965,13 +987,13 @@ mod tests {
         let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
         let (_, host) = fake(true);
         // 別のタブで開き直すと、ログイン画面にならない。
-        let script = ApartScript { asks: &["no_field"], after: "no_field" };
+        let script = ApartScript { asks: &["no_field"], after: "no_field", left: false };
         let ext = extension_apart(&gateway, "https://shop.example", &["password"], script);
         assert_eq!(gateway.handle(&host, &fill_request(None)).unwrap(), filled("https://shop.example", "Shop", "password"));
         let (in_place, log) = ext.join().unwrap();
         assert_eq!(in_place, vec![(Some("Shop-user".to_owned()), Some("secret-1".to_owned()), None)]);
         // 別のタブには何も入れず、エージェントのタブも動かさない。
-        assert_eq!(log, ["open", "close carry=false"]);
+        assert_eq!(log, ["open", "close carry=false", "wipe"]);
     }
 
     #[test]
@@ -979,21 +1001,32 @@ mod tests {
         let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
         let (fake, host) = fake(true);
         // 別のタブではログインできたが、エージェントのタブは、まだパスワードを求めている。
-        let script = ApartScript { asks: &["password"], after: "password" };
+        let script = ApartScript { asks: &["password"], after: "password", left: false };
         let ext = extension_apart(&gateway, "https://shop.example", &["password"], script);
         assert_eq!(gateway.handle(&host, &fill_request(None)).unwrap(), filled("https://shop.example", "Shop", "password"));
         let (in_place, log) = ext.join().unwrap();
         assert_eq!(in_place, vec![(Some("Shop-user".to_owned()), Some("secret-1".to_owned()), None)]);
-        assert_eq!(log, ["open", "username=Shop-user", "password=secret-1", "close carry=true"]);
+        assert_eq!(log, ["open", "username=Shop-user", "password=secret-1", "close carry=true", "wipe"]);
         // 利用者に聞くのは 1 回だけ。
         assert_eq!(fake.asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_secret_the_page_did_not_take_is_wiped_and_reported() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (_, host) = fake(true);
+        let script = ApartScript { asks: &[], after: "password", left: true };
+        let ext = extension_apart(&gateway, "https://shop.example", &["password"], script);
+        let response = gateway.handle(&host, &fill_request(None)).unwrap();
+        assert!(matches!(&response, Response::AgentFilled { outcome, .. } if outcome == "not_submitted"));
+        assert_eq!(ext.join().unwrap().1, ["wipe"]);
     }
 
     #[test]
     fn a_denied_login_opens_no_tab() {
         let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
         let (_, host) = fake(false);
-        let script = ApartScript { asks: &["password"], after: "no_field" };
+        let script = ApartScript { asks: &["password"], after: "no_field", left: false };
         let ext = extension_apart(&gateway, "https://shop.example", &["password"], script);
         assert_eq!(gateway.handle(&host, &fill_request(None)).unwrap(), Response::error(ErrorCode::Denied));
         assert_eq!(ext.join().unwrap(), (vec![], vec![]));
