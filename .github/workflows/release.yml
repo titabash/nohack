@@ -120,9 +120,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             bundles: nsis
           - os: macos-latest
+            # arm64 の実行機は混雑で割り当てられないことがあるので、Intel の実行機で universal を作る。
+            runner: macos-26-intel
             target: universal-apple-darwin
             bundles: app,dmg
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner || matrix.os }}
     timeout-minutes: 90
     steps:
       - name: macOS は署名の材料がなければ飛ばす
