@@ -243,6 +243,12 @@ jobs:
           echo "APPLE_API_KEY_PATH=$HOME/private_keys/AuthKey_${APPLE_API_KEY}.p8" >> "$GITHUB_ENV"
 
       - if: steps.skip.outputs.skip != 'true'
+        name: 前の版の配布物を消す
+        shell: bash
+        # キャッシュした target に残った古い版を、集めないようにする。
+        run: rm -rf "target/${{ matrix.target }}/release/bundle"
+
+      - if: steps.skip.outputs.skip != 'true'
         name: ビルドと署名
         shell: bash
         env:
