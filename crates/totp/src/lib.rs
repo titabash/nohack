@@ -92,6 +92,11 @@ impl Totp {
         Ok(Self { secret: secret.ok_or(TotpError::BadSecret)?, algorithm, digits, period })
     }
 
+    /// 同じコードを出す設定か。
+    pub fn same(&self, other: &Self) -> bool {
+        (&self.secret, self.algorithm, self.digits, self.period) == (&other.secret, other.algorithm, other.digits, other.period)
+    }
+
     /// 指定した時刻（UNIX 秒）のコード。
     pub fn at(&self, unix_seconds: u64) -> Code {
         let counter = unix_seconds / self.period;

@@ -345,6 +345,8 @@ pub fn agent_operation(op: &str, agent: &str, purpose: &str, origin: &str, item_
         let what = match op {
             "passkey_create" => "のパスキーを作成",
             "passkey_get" => "のパスキーでログイン",
+            "agent_2fa" => "の 2 段階認証を登録（キーを保存し、確認コードを入力）",
+            "agent_2fa_replace" => "の 2 段階認証を登録（保存済みの設定を置き換え、確認コードを入力）",
             "agent_signup" => "のアカウントを作成（パスワードを作って保存し、登録フォームに入力）",
             _ => "でログイン（ユーザー名・パスワード・確認コードを入力）",
         };
@@ -353,6 +355,8 @@ pub fn agent_operation(op: &str, agent: &str, purpose: &str, origin: &str, item_
         let what = match op {
             "passkey_create" => format!("create a passkey for {title} ({username}) on {origin}"),
             "passkey_get" => format!("sign in to {origin} with the passkey for {title} ({username})"),
+            "agent_2fa" => format!("set up 2FA for {title} ({username}) on {origin} — saves the key and fills in a code"),
+            "agent_2fa_replace" => format!("set up 2FA for {title} ({username}) on {origin} — replaces the saved 2FA setup and fills in a code"),
             "agent_signup" => format!("create an account for {username} on {origin}, saved as {title} — makes, saves and fills in a new password"),
             _ => format!("sign in to {origin} with {title} ({username}) — fills username, password and 2FA code"),
         };

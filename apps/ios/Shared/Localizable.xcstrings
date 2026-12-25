@@ -58,6 +58,38 @@
         }
       }
     },
+    "%@ の\n2 段階認証を登録しようとしています": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set up 2FA on %@?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ の\n2 段階認証を登録しようとしています"
+          }
+        }
+      }
+    },
+    "2 段階認証を登録": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set up 2FA"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2 段階認証を登録"
+          }
+        }
+      }
+    },
     "%@ に\nアカウントを作ろうとしています": {
       "localizations": {
         "en": {

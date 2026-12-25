@@ -324,8 +324,63 @@ async function fillNew(job) {
   return moved ? "submitted" : "still_here";
 }
 
+// 2 段階認証の設定画面のあるタブを決める。前面のタブを先に見る。キー（か、キーらしい画像）のあるタブを使い、
+// coded なら、確認コードの欄だけのタブでもよい。画像が本当に QR コードかは、アプリが読んで確かめる。
+async function locateSetup(coded) {
+  const look = async (id) => {
+    const seen = await ask(id, { type: "nohack_read_setup" });
+    return seen?.setup ? { origin: seen.origin, tab: id, setup: seen.setup } : null;
+  };
+  const fits = (found) => found && (found.setup.keys.length > 0 || found.setup.images.length > 0 || (coded && found.setup.code));
+  const [front] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const here = front ? await look(front.id) : null;
+  if (fits(here)) return here;
+  // ほかのタブは、文字のキーか、コードの欄と画像がそろっているときだけ。
+  const found = [];
+  for (const tab of await chrome.tabs.query({})) {
+    if (tab.id === front?.id) continue;
+    const there = await look(tab.id);
+    if (there && (there.setup.keys.length > 0 || (there.setup.code && (coded || there.setup.images.length > 0)))) found.push(there);
+  }
+  return found.length === 1 ? found[0] : {};
+}
+
+// 設定画面に確認コードを入れて送信し、欄が消えるのを待つ。
+async function fillSetup(job) {
+  const before = await ask(job.tab, { type: "nohack_asks_code" });
+  const filled = before && (await ask(job.tab, { type: "nohack_fill_code", origin: job.origin, code: job.code }));
+  if (filled !== "filled") return typeof filled === "string" ? filled : "navigated";
+  let sent = null;
+  for (let attempt = 0; attempt < 6 && sent !== "submitted"; attempt += 1) {
+    await sleep(250);
+    sent = await ask(job.tab, { type: "nohack_submit_code" });
+    if (sent === null) break;
+  }
+  const submitted = sent !== "not_submitted";
+  const deadline = Date.now() + (submitted ? 8000 : 0);
+  let settled = 0;
+  while (Date.now() < deadline) {
+    await sleep(250);
+    const seen = await ask(job.tab, { type: "nohack_asks_code" });
+    if (!seen?.ready || (seen.asks && seen.doc === before.doc)) {
+      settled = 0;
+      continue;
+    }
+    settled += 1;
+    if (settled < 3) continue;
+    if (!seen.asks) return "submitted";
+    break;
+  }
+  await ask(job.tab, { type: "nohack_clear_code" });
+  return submitted ? "still_here" : "not_submitted";
+}
+
 async function agentJob(job) {
   const result = { type: "agent_result", job: job.job };
+  if (job.action === "locate_setup" || job.action === "locate_setup_or_code") {
+    return { ...result, ...(await locateSetup(job.action === "locate_setup_or_code")) };
+  }
+  if (job.action === "fill_setup" && Number.isInteger(job.tab) && typeof job.code === "string") return { ...result, outcome: await fillSetup(job) };
   if (job.action === "locate") return { ...result, ...(await locate()) };
   if (job.action === "locate_new") return { ...result, ...(await locateNew(job)) };
   if (job.action === "fill_new" && Number.isInteger(job.tab) && typeof job.password === "string") return { ...result, outcome: await fillNew(job) };

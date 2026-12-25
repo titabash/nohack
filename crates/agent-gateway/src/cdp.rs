@@ -13,7 +13,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use browser_protocol::{web_origin, AgentPage, ErrorCode, PasswordHints, Request, Response};
+use browser_protocol::{web_origin, AgentPage, ErrorCode, PasswordHints, Request, Response, TwoFactorPage};
 
 use crate::Step;
 use serde_json::{json, Value};
@@ -416,6 +416,124 @@ impl CdpPage {
         Ok(false)
     }
 
+    /// 2 段階認証の設定画面を開いているページにつなぐ。ページの場所と、読み取ったものも返す。
+    /// `coded` なら、キーがなくても、確認コードの欄があるページでよい。
+    pub fn open_two_factor(endpoint: Option<&str>, target: Option<&str>, coded: bool) -> Result<(Self, String, TwoFactorPage), OpenError> {
+        let keyed = |seen: &TwoFactorPage| crate::two_factor::key_on(seen).is_some();
+        if target.is_some_and(|t| !t.is_empty()) {
+            let mut page = Self::open(endpoint, target)?;
+            let (origin, seen) = page.locate_setup()?;
+            return if keyed(&seen) || coded && seen.code { Ok((page, origin, seen)) } else { Err(ErrorCode::NoSetup.into()) };
+        }
+        let pages = web_pages(&browsers(endpoint)?);
+        if pages.is_empty() {
+            return Err(ErrorCode::NoBrowser.into());
+        }
+        let mut found = Vec::new();
+        for (host, port, listed) in pages {
+            let Ok(mut page) = Self::attach(&host, port, &listed.id) else { continue };
+            if let Ok((origin, seen)) = page.locate_setup() {
+                let key = keyed(&seen);
+                if key || coded && seen.code {
+                    found.push((key, page, origin, seen, listed));
+                }
+            }
+        }
+        // キーの出ているページがあれば、コードの欄だけのページは見ない。
+        if found.iter().any(|f| f.0) {
+            found.retain(|f| f.0);
+        }
+        if found.len() > 1 {
+            return Err(choose(found.into_iter().map(|(.., listed)| listed).collect()));
+        }
+        let (_, page, origin, seen, _) = found.pop().ok_or(ErrorCode::NoSetup)?;
+        Ok((page, origin, seen))
+    }
+
+    fn locate_setup(&mut self) -> Result<(String, TwoFactorPage), ErrorCode> {
+        let (id, loader, origin) = self.top_frame()?;
+        let context = self.isolated_world(&id)?;
+        // 画像を描き直すので、答えは後から届く。
+        let expression = format!("(async () => {{ {PAGE_JS}\nreturn JSON.stringify(await nohackPage.readSetup()); }})()");
+        let result = self.call(
+            "Runtime.evaluate",
+            json!({ "expression": expression, "contextId": context, "returnByValue": true, "awaitPromise": true, "silent": true }),
+        )?;
+        let text = result["result"]["value"].as_str().ok_or(ErrorCode::Navigated)?;
+        self.frame = Some((id, loader));
+        Ok((origin, serde_json::from_str(text).map_err(|_| ErrorCode::NoSetup)?))
+    }
+
+    /// 確認コードを打ち込んで、送信する。送信できたら真。
+    fn type_code(&mut self, origin: &str, code: &str) -> Result<bool, ErrorCode> {
+        // 許可を待つ間に、ページが切り替わっていないか確かめる。
+        let (id, loader, now) = self.top_frame()?;
+        if self.frame.as_ref() != Some(&(id.clone(), loader)) || now != origin {
+            return Err(ErrorCode::Navigated);
+        }
+        self.call("Page.bringToFront", json!({}))?;
+        let context = self.isolated_world(&id)?;
+        let first = self.page(context, "prepareCode(0)")?;
+        if first["state"] != "ready" {
+            return Err(ErrorCode::NoField);
+        }
+        match first["boxes"].as_u64().unwrap_or(0) as usize {
+            0 => {
+                self.call("Input.insertText", json!({ "text": code }))?;
+            }
+            boxes if boxes == code.len() => {
+                for (index, digit) in code.chars().enumerate() {
+                    if index > 0 && self.page(context, &format!("prepareCode({index})"))?["state"] != "ready" {
+                        return Err(ErrorCode::NoField);
+                    }
+                    self.call("Input.insertText", json!({ "text": digit.to_string() }))?;
+                }
+            }
+            _ => return Err(ErrorCode::NoField),
+        }
+        // ボタンが押せるようになるのを待つ。コードがそろうと自分で送信するサイトでは、欄が消える。
+        for _ in 0..6 {
+            std::thread::sleep(POLL);
+            match self.page(context, "submitCode()") {
+                Ok(sent) if sent == "submitted" => return Ok(true),
+                Ok(_) => {}
+                Err(_) => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
+    /// コードの送信のあと、欄が消えたか。読み込み直したページにまだ欄があるのは、受け付けられなかったとき。
+    fn code_taken(&mut self, before: &(String, String), wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        let mut settled = 0;
+        while Instant::now() < deadline {
+            std::thread::sleep(POLL);
+            let now = (|| {
+                let (id, loader, url) = self.frame().ok()?;
+                let same = (id.clone(), loader) == *before;
+                if web_origin(&url).is_none() {
+                    return Some((same, false));
+                }
+                let context = self.isolated_world(&id).ok()?;
+                if self.evaluate(context, "document.readyState").ok()?.as_str() != Some("complete") {
+                    return None;
+                }
+                Some((same, self.page(context, "asksCode()").ok()?.as_bool() == Some(true)))
+            })();
+            match now {
+                Some((same, asks)) if !(same && asks) => {
+                    settled += 1;
+                    if settled >= 3 {
+                        return !asks;
+                    }
+                }
+                _ => settled = 0,
+            }
+        }
+        false
+    }
+
     /// 見えている欄から秘密を消す。移動の途中では読めないことがあるので、少しの間やり直す。
     /// 消す前に残っていたかと、消したページ（読めなければ None）を返す。
     fn clear(&mut self) -> Option<(bool, (String, String))> {
@@ -813,6 +931,19 @@ impl super::Page for CdpPage {
         }
         let moved = moved || self.moved_on(username, &before, AFTER_WIPE);
         Ok(if moved { "submitted" } else { "still_here" }.into())
+    }
+
+    fn enter_code(&mut self, origin: &str, code: &str) -> Result<String, ErrorCode> {
+        let before = self.frame.clone().ok_or(ErrorCode::NoBrowser)?;
+        let sent = self.type_code(origin, code)?;
+        if sent && self.code_taken(&before, AFTER_WIPE) {
+            return Ok("submitted".into());
+        }
+        // やり直せるように、使ったコードを消しておく。
+        if let Ok((id, _, _)) = self.frame() {
+            let _ = self.isolated_world(&id).and_then(|context| self.page(context, "clearCode()"));
+        }
+        Ok(if sent { "still_here" } else { "not_submitted" }.into())
     }
 }
 

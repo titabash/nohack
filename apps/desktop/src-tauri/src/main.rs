@@ -2764,6 +2764,16 @@ mod tests {
         host.save_login(&login("new-2", Some("new-1")), Some(&id)).unwrap();
         let (password, notes) = reveal(&id);
         assert!(password == "new-2" && notes.contains("new-1"));
+        // 2 段階認証: 保存済みの設定を置き換えるときは、前のものをメモに残す。パスワードは変わらない。
+        let item = host.items().unwrap().remove(0);
+        assert!(!item.has_totp && host.save_two_factor(&item, "JBSWY3DPEHPK3PXP"));
+        // 許可を待つ間に項目が変わっていたら、書き換えない。
+        assert!(!host.save_two_factor(&item, "KRSXG5DSNFXGOIDB"));
+        let item = host.items().unwrap().remove(0);
+        assert!(item.has_totp && host.save_two_factor(&item, "KRSXG5DSNFXGOIDB"));
+        let (password, notes) = reveal(&id);
+        assert!(password == "new-2" && notes.contains("new-1") && notes.contains("JBSWY3DPEHPK3PXP") && !notes.contains("KRSXG5DSNFXGOIDB"));
+        assert!(host.code(&item).is_some());
         host.discard_login(&id);
         assert!(host.items().unwrap().is_empty());
         // 施錠されていたら保存できない。
@@ -2855,13 +2865,25 @@ mod tests {
         assert_eq!(host.save_login(&login("new-2", Some("new-1")), Some(&id)), Some(id.clone()));
         assert_eq!(opened(&id).password.as_str(), "new-2");
         assert!(opened(&id).notes.contains("new-1"));
+        // 2 段階認証: 断られたら保存できない。認められたら、1 回だけ書き換えられる。
+        let fresh = host.items().unwrap().into_iter().find(|i| i.id == id).unwrap();
+        screen.allow.store(false, Ordering::SeqCst);
+        assert_eq!(host.approve_two_factor("claude", "", "https://shop.example", &fresh), agent_gateway::Answer::Denied);
+        assert!(!host.save_two_factor(&fresh, "JBSWY3DPEHPK3PXP"));
+        screen.allow.store(true, Ordering::SeqCst);
+        assert_eq!(host.approve_two_factor("claude", "", "https://shop.example", &fresh), agent_gateway::Answer::Allowed);
+        assert!(host.save_two_factor(&fresh, "JBSWY3DPEHPK3PXP"));
+        assert_eq!((opened(&id).password.as_str(), opened(&id).totp.as_str()), ("new-2", "JBSWY3DPEHPK3PXP"));
+        let set = host.items().unwrap().into_iter().find(|i| i.id == id).unwrap();
+        assert!(!host.save_two_factor(&set, "KRSXG5DSNFXGOIDB"));
         host.discard_login(&id);
         assert_eq!(host.items().unwrap().len(), 1);
 
         // スマートフォンの確認画面には、どの AI がどのサイトで使うかが届いている
         let seen: Vec<_> = screen.seen.lock().unwrap().iter().filter(|p| p.is_some()).cloned().collect();
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 6);
         assert_eq!(seen[3].as_ref().unwrap().kind, "agent_signup");
+        assert_eq!(seen[5].as_ref().unwrap().kind, "agent_2fa");
         let purpose = seen[1].as_ref().unwrap();
         assert_eq!((purpose.kind.as_str(), purpose.agent.as_str(), purpose.origin.as_str()), ("agent_fill", "claude", "https://github.com"));
         rt.block_on(phone.shutdown());

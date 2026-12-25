@@ -212,6 +212,8 @@
     <string name="headline_admin">Change a setting?</string>
     <string name="headline_sign_in">Sign in?</string>
     <string name="headline_sign_in_site">Sign in to %1$s?</string>
+    <string name="headline_two_factor">Set up 2FA?</string>
+    <string name="headline_two_factor_site">Set up 2FA on %1$s?</string>
     <string name="headline_sign_up">Create an account?</string>
     <string name="headline_sign_up_site">Create an account on %1$s?</string>
     <string name="headline_passkey_get">Sign in with a passkey?</string>

@@ -24,6 +24,7 @@ pub mod cdp;
 pub mod channel;
 mod password;
 mod sign_up;
+mod two_factor;
 
 pub use sign_up::NewLogin;
 
@@ -162,6 +163,16 @@ pub trait Host: Send + Sync {
     }
     /// いま新しく保存したログイン情報を取り消す。フォームに何も送らずに終わったときだけ呼ぶ。
     fn discard_login(&self, _id: &str) {}
+    /// このエージェントが、この項目に 2 段階認証を登録してよいか、利用者に聞く。
+    /// `item.has_totp` なら、すでにある設定を置き換えることも伝える。
+    fn approve_two_factor(&self, _agent: &str, _purpose: &str, _origin: &str, _item: &Item) -> Answer {
+        Answer::Denied
+    }
+    /// 許可のあとに、2 段階認証の設定（キーか otpauth:// の URI）を項目に保存する。前の設定は失わないようにする。
+    /// 保存できたら真。項目が変わっていたら保存しない。
+    fn save_two_factor(&self, _item: &Item, _setup: &str) -> bool {
+        false
+    }
     /// パスキーの作成・ログイン（`request` は PasskeyCreate / PasskeyGet。オリジンは窓口がブラウザの報告から入れた）。
     /// 利用者の許可を取り、署名までここで行う。
     fn passkey(&self, agent: &str, purpose: &str, request: &Request) -> Response;
@@ -191,6 +202,8 @@ trait Page {
     /// 登録フォームに新しいパスワードを入れて送信し、欄に残ったものを消す。どう終わっても、パスワードを残さない。
     /// "submitted" | "still_here" | "not_submitted"。
     fn fill_new(&mut self, origin: &str, username: &str, password: &str) -> Result<String, ErrorCode>;
+    /// 2 段階認証の設定画面に確認コードを入れて送信する。"submitted" | "still_here" | "not_submitted"。
+    fn enter_code(&mut self, origin: &str, code: &str) -> Result<String, ErrorCode>;
 }
 
 struct ExtensionPage<'a> {
@@ -271,6 +284,13 @@ impl Page for ExtensionPage<'_> {
         let tab = self.tab.ok_or(ErrorCode::NoBrowser)?;
         let job = Job::FillNew { tab, origin: origin.to_owned(), username: username.to_owned(), password: password.to_owned() };
         // 返事がなければ、送信されたかどうか分からない。
+        let Some(result) = self.channel.run(job, SIGN_UP_TIMEOUT) else { return Ok("still_here".into()) };
+        sign_up::ended(result.outcome.as_deref().unwrap_or(""))
+    }
+
+    fn enter_code(&mut self, origin: &str, code: &str) -> Result<String, ErrorCode> {
+        let tab = self.tab.ok_or(ErrorCode::NoBrowser)?;
+        let job = Job::FillSetup { tab, origin: origin.to_owned(), code: code.to_owned() };
         let Some(result) = self.channel.run(job, SIGN_UP_TIMEOUT) else { return Ok("still_here".into()) };
         sign_up::ended(result.outcome.as_deref().unwrap_or(""))
     }
@@ -436,13 +456,15 @@ pub struct Gateway {
     grant: Mutex<Option<Grant>>,
     /// 作りかけのアカウント。
     drafts: Mutex<Vec<sign_up::Draft>>,
+    /// 2 段階認証の登録の途中。
+    pending: Mutex<Vec<two_factor::Pending>>,
     /// パスキーの依頼を受け付けているページ。
     watches: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Gateway {
     pub fn new(extensions: Vec<String>) -> Self {
-        Self { channel: Channel::default(), extensions, grant: Mutex::default(), drafts: Mutex::default(), watches: Arc::default() }
+        Self { channel: Channel::default(), extensions, grant: Mutex::default(), drafts: Mutex::default(), pending: Mutex::default(), watches: Arc::default() }
     }
 
     /// エージェントに関わる要求なら処理して応答を返す。それ以外は None。
@@ -501,13 +523,37 @@ impl Gateway {
                     other: None,
                     carry: false,
                 },
+                Some((job, Job::LocateSetup { coded })) => Response::AgentJob {
+                    job,
+                    action: if coded { "locate_setup_or_code" } else { "locate_setup" }.into(),
+                    tab: None,
+                    origin: None,
+                    username: None,
+                    password: None,
+                    code: None,
+                    submit: false,
+                    other: None,
+                    carry: false,
+                },
+                Some((job, Job::FillSetup { tab, origin, code })) => Response::AgentJob {
+                    job,
+                    action: "fill_setup".into(),
+                    tab: Some(tab),
+                    origin: Some(origin),
+                    username: None,
+                    password: None,
+                    code: Some(code),
+                    submit: true,
+                    other: None,
+                    carry: false,
+                },
                 Some((job, apart)) => {
                     let (action, tab, origin, other, carry) = match apart {
                         Job::Isolate { tab, origin } => ("isolate", tab, Some(origin), None, false),
                         Job::Settle { tab } => ("settle", tab, None, None, false),
                         Job::Wipe { tab } => ("wipe", tab, None, None, false),
                         Job::Finish { tab, agent, carry } => ("finish", tab, None, Some(agent), carry),
-                        Job::Locate | Job::Fill { .. } | Job::LocateNew { .. } | Job::FillNew { .. } => unreachable!("handled above"),
+                        Job::Locate | Job::Fill { .. } | Job::LocateNew { .. } | Job::FillNew { .. } | Job::LocateSetup { .. } | Job::FillSetup { .. } => unreachable!("handled above"),
                     };
                     Response::AgentJob {
                         job,
@@ -524,8 +570,8 @@ impl Gateway {
                 }
                 None => Response::AgentIdle,
             },
-            Request::AgentResult { job, origin, tab, outcome, hints } if from_extension => {
-                self.channel.deliver(*job, JobResult { origin: origin.clone(), tab: *tab, outcome: outcome.clone(), hints: hints.clone() });
+            Request::AgentResult { job, origin, tab, outcome, hints, setup } if from_extension => {
+                self.channel.deliver(*job, JobResult { origin: origin.clone(), tab: *tab, outcome: outcome.clone(), hints: hints.clone(), setup: setup.clone() });
                 Response::AgentIdle
             }
             Request::AgentFill { via, item, username, purpose, .. } => match agent {
@@ -540,6 +586,10 @@ impl Gateway {
                     let asked = password::Asked { max_length: *max_length, symbols: symbols.clone() };
                     self.sign_up(host.as_ref(), agent, &tidy_purpose(purpose), via, username, &asked)
                 }
+                None => Response::error(ErrorCode::NotAllowed),
+            },
+            Request::AgentTwoFactor { via, item, username, purpose } => match agent {
+                Some(agent) => self.two_factor(host.as_ref(), agent, &tidy_purpose(purpose), via, item.as_deref(), username.as_deref()),
                 None => Response::error(ErrorCode::NotAllowed),
             },
             Request::AgentPasskey { via, purpose } => match agent {
@@ -929,7 +979,7 @@ mod tests {
                             origin: Some(origin.into()),
                             tab,
                             outcome: Some(outcome.into()),
-                            hints: None,
+                            hints: None, setup: None,
                         };
                         let result = match action.as_str() {
                             "locate" => {
@@ -942,7 +992,7 @@ mod tests {
                                 log.push("wipe".to_owned());
                                 answer(None, if apart.left { "left" } else { "cleared" })
                             }
-                            "isolate" if apart.asks.is_empty() => Request::AgentResult { job, origin: None, tab: None, outcome: None, hints: None },
+                            "isolate" if apart.asks.is_empty() => Request::AgentResult { job, origin: None, tab: None, outcome: None, hints: None, setup: None },
                             "isolate" => {
                                 assert_eq!((tab, to.as_deref(), open), (Some(AGENT_TAB), Some(origin), false));
                                 open = true;
@@ -969,7 +1019,7 @@ mod tests {
                                     assert_eq!(tab, Some(AGENT_TAB));
                                     filled.push((username, password, code));
                                 }
-                                Request::AgentResult { job, origin: None, tab: None, outcome: Some("submitted".into()), hints: None }
+                                Request::AgentResult { job, origin: None, tab: None, outcome: Some("submitted".into()), hints: None, setup: None }
                             }
                         };
                         gateway.handle(&host, &envelope(EXTENSION, result)).unwrap();
@@ -1224,7 +1274,7 @@ mod tests {
         let not_allowed = Some(Response::error(ErrorCode::NotAllowed));
         // エージェントの窓口は、拡張への作業（パスワードが載る）を受け取れない。
         assert_eq!(gateway.handle(&host, &envelope("agent:test", Request::AgentWait)), not_allowed);
-        let forged = Request::AgentResult { job: 1, origin: Some("https://bank.example".into()), tab: Some(1), outcome: None, hints: None };
+        let forged = Request::AgentResult { job: 1, origin: Some("https://bank.example".into()), tab: Some(1), outcome: None, hints: None, setup: None };
         assert_eq!(gateway.handle(&host, &envelope("agent:test", forged)), not_allowed);
         // 拡張は、エージェントの依頼を出せない。
         let fill = Request::AgentFill { via: AgentBrowser::Extension, item: None, username: None, submit: true, purpose: String::new() };

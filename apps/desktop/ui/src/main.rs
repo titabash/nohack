@@ -220,7 +220,7 @@ struct Approval {
     site: String,
     title: String,
     username: String,
-    /// "fill" | "passkey_create" | "passkey_get" | "agent_fill" | "agent_signup"
+    /// "fill" | "passkey_create" | "passkey_get" | "agent_fill" | "agent_signup" | "agent_2fa" | "agent_2fa_replace"
     #[serde(default)]
     kind: String,
     /// AI エージェントの依頼のとき、エージェントが名乗った名前。
@@ -2116,6 +2116,7 @@ fn RemoteApprove(request: RemoteRequest) -> impl IntoView {
     };
     let heading = match request.kind.as_str() {
         "agent_signup" => tr!("アカウントの作成を許可しますか？", "Allow creating an account?"),
+        "agent_2fa" | "agent_2fa_replace" => tr!("2 段階認証の登録を許可しますか？", "Allow setting up 2FA?"),
         "passkey_create" => tr!("パスキーの作成を許可しますか？", "Allow creating a passkey?"),
         "agent_fill" | "fill" | "passkey_get" => tr!("ログインを許可しますか？", "Allow this sign-in?"),
         _ => tr!("この操作を許可しますか？", "Allow this action?"),
@@ -2914,6 +2915,7 @@ fn Approve(approval: Approval) -> impl IntoView {
         ("passkey_get", true) => ("に", "パスキーでログインしようとしています", "Sign in with a passkey to", tr!("パスキー", "Passkey"), tr!("許可してログイン", "Allow and sign in")),
         ("agent_fill", _) => ("に", "ログインしようとしています", "Sign in to", tr!("項目", "Item"), tr!("許可してログイン", "Allow and sign in")),
         ("agent_signup", _) => ("に", "アカウントを作ろうとしています", "Create an account on", tr!("新しい項目", "New item"), tr!("許可して登録", "Allow and sign up")),
+        ("agent_2fa" | "agent_2fa_replace", _) => ("の", "2 段階認証を登録しようとしています", "Set up 2FA on", tr!("保存先の項目", "Saved in"), tr!("許可して登録", "Allow and set up")),
         _ => ("に", "入力しますか？", "Fill in your login on", tr!("項目", "Item"), tr!("許可して入力", "Allow and fill")),
     };
     // 守られていること・確かめることを、短い行で並べる。
@@ -2925,6 +2927,14 @@ fn Approve(approval: Approval) -> impl IntoView {
         ("agent_signup", _) => vec![
             ("shield", tr!("パスワードは NoHack が作って保存し、入力します。AI には渡しません。", "NoHack makes, saves and fills in the password. It isn't given to the AI.")),
             ("info", tr!("許可すると、このユーザー名で登録を送信します。", "Allowing this submits the sign-up form with this username.")),
+        ],
+        ("agent_2fa", _) => vec![
+            ("shield", tr!("設定画面のキーをこの項目に保存し、確認コードを入力します。", "Saves the key shown on the page to this item, then fills in a code.")),
+            ("info", tr!("許可すると、次のログインから確認コードが必要になります。", "Once set up, signing in will also need a code.")),
+        ],
+        ("agent_2fa_replace", _) => vec![
+            ("alert", tr!("この項目には、すでに 2 段階認証の設定があります。新しいものに置き換えます。", "This item already has a 2FA setup. It will be replaced.")),
+            ("info", tr!("前の設定は、項目のメモに残します。", "The old setup is kept in the item's notes.")),
         ],
         (_, true) => vec![("shield", tr!("秘密鍵は、ブラウザにも AI にも渡しません。", "Your private key never goes to the browser or the AI."))],
         _ => vec![("info", tr!("ブラウザで自分が選んだ操作か、確かめてください。", "Make sure you started this in your browser."))],

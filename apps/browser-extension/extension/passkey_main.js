@@ -71,6 +71,19 @@
     return credential;
   };
 
+  // 登録の応答から、認証データと公開鍵（SubjectPublicKeyInfo）を取り出す。getPublicKey() などを使うサイトのため。
+  // 応答は NoHack が作ったもので、形は決まっている: authData は最後の値、その末尾 77 バイトが P-256 の公開鍵（COSE）。
+  const SPKI = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE";
+  const attested = (attestationObject) => {
+    const bytes = new Uint8Array(attestationObject);
+    const name = [0x68, ...new TextEncoder().encode("authData"), 0x58];
+    const at = bytes.findIndex((_, i) => name.every((b, j) => bytes[i + j] === b)) + name.length;
+    const auth = bytes.slice(at + 1, at + 1 + bytes[at]);
+    const cose = auth.slice(-77);
+    const key = new Uint8Array([...new Uint8Array(unb64(SPKI)), ...cose.slice(10, 42), ...cose.slice(45, 77)]);
+    return { auth: auth.buffer, key: key.buffer };
+  };
+
   async function create(options) {
     const pk = options?.publicKey;
     if (!pk || options.signal?.aborted) return originalCreate(options);
@@ -102,11 +115,15 @@
     if (response.type !== "passkey_created") return originalCreate(options);
     const clientDataJSON = unb64(response.client_data_json);
     const attestationObject = unb64(response.attestation_object);
+    const { auth, key } = attested(attestationObject);
     const authResponse = Object.create(AuthenticatorAttestationResponse.prototype);
     Object.defineProperties(authResponse, {
       clientDataJSON: { value: clientDataJSON, enumerable: true },
       attestationObject: { value: attestationObject, enumerable: true },
       getTransports: { value: () => ["internal"] },
+      getAuthenticatorData: { value: () => auth.slice(0) },
+      getPublicKey: { value: () => key.slice(0) },
+      getPublicKeyAlgorithm: { value: () => -7 },
     });
     return makeCredential(response.credential_id, authResponse, {
       json: (id) => ({
@@ -117,6 +134,9 @@
         response: {
           clientDataJSON: response.client_data_json,
           attestationObject: response.attestation_object,
+          authenticatorData: b64(auth),
+          publicKey: b64(key),
+          publicKeyAlgorithm: -7,
           transports: ["internal"],
         },
         clientExtensionResults: {},

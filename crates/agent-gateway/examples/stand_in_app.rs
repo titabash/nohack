@@ -127,6 +127,18 @@ impl Host for StandIn {
     fn discard_login(&self, id: &str) {
         self.items.lock().unwrap().retain(|(i, _)| i.id != id);
     }
+    fn approve_two_factor(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> agent_gateway::Answer {
+        eprintln!("approval asked: agent={agent} purpose={purpose:?} origin={origin} 2fa for={} -> {}", item.username, if self.allow { "allow" } else { "deny" });
+        if self.allow { agent_gateway::Answer::Allowed } else { agent_gateway::Answer::Denied }
+    }
+    fn save_two_factor(&self, item: &Item, setup: &str) -> bool {
+        let mut items = self.items.lock().unwrap();
+        let Some((item, secret)) = items.iter_mut().find(|(i, _)| i.id == item.id) else { return false };
+        item.has_totp = true;
+        secret.totp = Some(setup.to_owned());
+        eprintln!("saved 2fa: {}", item.id);
+        true
+    }
     fn passkey(&self, agent: &str, _purpose: &str, request: &Request) -> Response {
         self.passkey_inner(agent, request).unwrap_or_else(Response::error)
     }

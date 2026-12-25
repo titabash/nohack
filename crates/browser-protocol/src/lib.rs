@@ -105,6 +105,19 @@ pub enum Request {
         #[serde(default)]
         purpose: String,
     },
+    /// AI エージェントの窓口からの依頼: いま開いている設定画面の QR コード（か文字のキー）を読んで、
+    /// 2 段階認証を保存済みの項目に登録し、確認コードを入れて送信する。応答にキーもコードも含めない。
+    AgentTwoFactor {
+        via: AgentBrowser,
+        /// 候補が複数あったときに選んだ項目。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<String>,
+        /// 登録するアカウントのユーザー名。そのサイトの項目が 1 つなら、省ける。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default)]
+        purpose: String,
+    },
     /// 拡張が、エージェントの依頼による作業を待つ。作業が来るか、しばらく経つと返る。
     AgentWait,
     /// 拡張が、作業の結果を返す。
@@ -119,7 +132,39 @@ pub enum Request {
         /// 登録フォームのパスワード欄の決まり（"locate_new" の答え）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hints: Option<PasswordHints>,
+        /// 2 段階認証の設定画面から読み取ったもの（"locate_setup" の答え）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup: Option<TwoFactorPage>,
     },
+}
+
+/// 2 段階認証の設定画面から読み取ったもの。ページの申告。
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoFactorPage {
+    /// otpauth:// のリンクか、画面に出ている文字のキー。
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// QR コードらしい画像。
+    #[serde(default)]
+    pub images: Vec<QrImage>,
+    /// 確認コードを入れる欄があるか。
+    #[serde(default)]
+    pub code: bool,
+}
+
+/// キーが入っているので、中身は出さない。
+impl std::fmt::Debug for TwoFactorPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TwoFactorPage({} keys, {} images, code: {})", self.keys.len(), self.images.len(), self.code)
+    }
+}
+
+/// 白黒の画像。`bits` は 1 画素 1 ビット（1 が黒、行の区切りなし）の 16 進。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QrImage {
+    pub width: u32,
+    pub height: u32,
+    pub bits: String,
 }
 
 /// 登録フォームのパスワード欄に書かれている決まり。ページの申告。
@@ -301,6 +346,8 @@ pub enum ErrorCode {
     FormIncomplete,
     /// 登録フォームに、頼まれたものと違うユーザー名（メールアドレス）が入っている。
     OtherUsername,
+    /// ページに、読み取れる 2 段階認証の QR コードやキーがない（または、どれか決められない）。
+    NoSetup,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,6 +380,10 @@ pub enum Response {
     /// `outcome` は "submitted"（ページが先へ進んだ）| "still_here"（送信したが、登録フォームがまだ出ている）|
     /// "not_submitted"（送信できなかった）。
     AgentSignedUp { origin: String, title: String, username: String, outcome: String },
+    /// エージェントの依頼で、2 段階認証のキーを項目に保存した。`outcome` は "submitted"（確認コードを送信して、
+    /// 欄が消えた）| "still_here"（送信したが、欄がまだ出ている）| "not_submitted"（送信できなかった）|
+    /// "saved"（保存だけした。コードの欄がまだない）。
+    AgentTwoFactor { origin: String, title: String, username: String, outcome: String },
     /// エージェントのページで、パスキーの依頼を受け付けている。`seconds` の間だけ。
     AgentWatching { origin: String, seconds: u64 },
     /// このページに使える項目が複数ある。エージェントが 1 つ選んで、もう一度頼む。

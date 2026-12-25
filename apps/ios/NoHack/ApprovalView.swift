@@ -643,7 +643,7 @@ struct ApprovalRequestCard: View {
     var hero = false
 
     /// AI エージェントの依頼か（エージェントが名乗った名前があるか、AI の入力の依頼か）。
-    private var fromAgent: Bool { item.op == "agent_fill" || item.op == "agent_signup" || !item.agent.isEmpty }
+    private var fromAgent: Bool { item.op == "agent_fill" || item.op == "agent_signup" || item.op.hasPrefix("agent_2fa") || !item.agent.isEmpty }
     /// 見出しは登録ドメインだけ（全体はカードの「サイト」に出す）。
     private var site: String { siteName(url: item.origin) }
 
@@ -656,6 +656,7 @@ struct ApprovalRequestCard: View {
         case "fill": return String(localized: "\(site) に\n入力しようとしています")
         case "agent_fill": return String(localized: "\(site) に\nログインしようとしています")
         case "agent_signup": return String(localized: "\(site) に\nアカウントを作ろうとしています")
+        case "agent_2fa", "agent_2fa_replace": return String(localized: "\(site) の\n2 段階認証を登録しようとしています")
         case "passkey_create": return String(localized: "\(site) に\nパスキーを作ろうとしています")
         case "passkey_get": return String(localized: "\(site) に\nパスキーでログインしようとしています")
         default: return String(localized: "\(site) に\n操作しようとしています")

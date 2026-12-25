@@ -202,6 +202,8 @@
     <string name="headline_admin">設定を変更しようとしています</string>
     <string name="headline_sign_in">ログインしようとしています</string>
     <string name="headline_sign_in_site">%1$s に\nログインしようとしています</string>
+    <string name="headline_two_factor">2 段階認証を登録しようとしています</string>
+    <string name="headline_two_factor_site">%1$s の\n2 段階認証を登録しようとしています</string>
     <string name="headline_sign_up">アカウントを作ろうとしています</string>
     <string name="headline_sign_up_site">%1$s に\nアカウントを作ろうとしています</string>
     <string name="headline_passkey_get">パスキーでログインしようとしています</string>

@@ -67,6 +67,24 @@ fn renewed(login: &NewLogin, notes: &str, totp: &str, old: &str) -> ItemInput {
     input
 }
 
+/// 2 段階認証の設定を足した項目。サイトで登録が済まなかったときに備えて、前の設定をメモに残す。
+fn with_two_factor(item: &Item, password: &str, notes: &str, old: &str, setup: &str) -> ItemInput {
+    let label = i18n::tr!("以前の 2 段階認証の設定", "Previous 2FA setup");
+    let notes = match (old.is_empty() || old == setup, notes.is_empty()) {
+        (true, _) => notes.to_owned(),
+        (false, true) => format!("{label}: {old}"),
+        (false, false) => format!("{notes}\n{label}: {old}"),
+    };
+    ItemInput {
+        title: item.title.clone(),
+        username: item.username.clone(),
+        url: item.url.clone(),
+        password: password.to_owned(),
+        notes,
+        totp: setup.to_owned(),
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -254,6 +272,55 @@ impl<R: Runtime> Host for AppHost<R> {
             state.items_rev.fetch_add(1, Ordering::SeqCst);
             backup_now(state);
         }
+    }
+
+    fn approve_two_factor(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> Answer {
+        let Some(shared) = self.confirming() else {
+            let kind = if item.has_totp { "agent_2fa_replace" } else { "agent_2fa" };
+            return self.ask_user(kind, agent, purpose, origin, Some(&item.id), &item.title, &item.username);
+        };
+        // 書き換えるには、項目を開く必要がある。開いたものは、保存するときに 1 回だけ使う。
+        let kind = if item.has_totp { "agent_2fa_replace" } else { "agent_2fa" };
+        let purpose = sync_engine::Purpose { kind: kind.into(), agent: agent.into(), origin: origin.into(), note: purpose.into() };
+        let opened = shared.open(&item.id, Some(&purpose), true).ok();
+        let approved = opened.is_some();
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) =
+            opened.map(|opened| Held { item_id: item.id.clone(), opened, at: Instant::now() });
+        if approved { Answer::Allowed } else { Answer::Denied }
+    }
+
+    fn save_two_factor(&self, item: &Item, setup: &str) -> bool {
+        // 許可を待つ間に項目が変わっていたら、書き換えない。
+        let unchanged = self.items().is_some_and(|now| {
+            now.iter().any(|i| i.id == item.id && (&i.title, &i.username, &i.url, i.has_totp) == (&item.title, &item.username, &item.url, item.has_totp))
+        });
+        let state = self.app.state::<AppState>();
+        let state: &AppState = &state;
+        if let Some(shared) = state.shared_ready() {
+            let held = self.held.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|h| h.item_id == item.id && h.at.elapsed() <= HOLD);
+            let opened = match held {
+                Some(held) => Some(held.opened),
+                None if shared.has_confirming_device() => None,
+                None => shared.open(&item.id, None, false).ok(),
+            };
+            let Some(opened) = opened.filter(|_| unchanged) else { return false };
+            return shared.save_item(Some(&item.id), &with_two_factor(item, &opened.password, &opened.notes, &opened.totp, setup)).is_ok();
+        }
+        let saved = unchanged
+            && with_vault(state, |v| {
+                let input = {
+                    let now = v.reveal(&item.id)?;
+                    with_two_factor(item, &now.password, &now.notes, &now.totp, setup)
+                };
+                v.update(&item.id, &input, &mut OsRng)
+            })
+            .is_ok();
+        if saved {
+            state.items_rev.fetch_add(1, Ordering::SeqCst);
+            // なくすとサイトに入れなくなる。すぐバックアップに入れる。
+            backup_now(state);
+        }
+        saved
     }
 
     fn password(&self, item: &Item) -> Option<String> {

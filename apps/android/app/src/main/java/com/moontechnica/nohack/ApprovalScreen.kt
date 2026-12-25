@@ -496,6 +496,7 @@ fun requestHeadline(op: String, site: String?): String = when (op) {
     "admin" -> stringResource(R.string.headline_admin)
     "fill", "agent_fill" -> if (site != null) stringResource(R.string.headline_sign_in_site, site) else stringResource(R.string.headline_sign_in)
     "agent_signup" -> if (site != null) stringResource(R.string.headline_sign_up_site, site) else stringResource(R.string.headline_sign_up)
+    "agent_2fa", "agent_2fa_replace" -> if (site != null) stringResource(R.string.headline_two_factor_site, site) else stringResource(R.string.headline_two_factor)
     "passkey_create" -> if (site != null) stringResource(R.string.headline_passkey_create_site, site) else stringResource(R.string.headline_passkey_create)
     "passkey_get" -> if (site != null) stringResource(R.string.headline_passkey_get_site, site) else stringResource(R.string.headline_passkey_get)
     "open" -> stringResource(R.string.headline_open_item)
@@ -519,7 +520,7 @@ private fun remaining(expiresAtMs: ULong): Int = ((expiresAtMs.toLong() - System
 /** パソコンからの 1 件。だれが・どのサイトに・何をするかを、行に分けて見せる。 */
 @Composable
 private fun pendingUi(approval: ApprovalModel, item: PendingApproval): RequestUi {
-    val agent = item.op == "agent_fill" || item.op == "agent_signup" || item.agent.isNotEmpty()
+    val agent = item.op == "agent_fill" || item.op == "agent_signup" || item.op.startsWith("agent_2fa") || item.agent.isNotEmpty()
     // 見出しは登録ドメインだけ（全体はカードの「サイト」に出す）。
     val host = remember(item.origin) { siteName(item.origin) }
     val left = if (item.expiresAtMs > 0u) secondsUntil(item.expiresAtMs) else null

@@ -282,7 +282,7 @@ struct SharedRequestCard: View {
     var hero = false
 
     /// サイトへのログイン・パスキーの依頼か（見出しにサイトを出す）。
-    private var forSite: Bool { ["agent_fill", "agent_signup", "passkey_get", "passkey_create"].contains(request.kind) }
+    private var forSite: Bool { ["agent_fill", "agent_signup", "agent_2fa", "agent_2fa_replace", "passkey_get", "passkey_create"].contains(request.kind) }
     /// AI エージェントの依頼か（ログイン・パスキーの依頼か、エージェントが名乗った名前があるか）。
     private var fromAgent: Bool { forSite || !request.agent.isEmpty }
     /// 見出しは登録ドメインだけ（全体はカードの「サイト」に出す）。
@@ -294,6 +294,7 @@ struct SharedRequestCard: View {
             switch request.kind {
             case "agent_fill": return String(localized: "ログイン")
             case "agent_signup": return String(localized: "アカウントを作成")
+            case "agent_2fa", "agent_2fa_replace": return String(localized: "2 段階認証を登録")
             case "passkey_get": return String(localized: "パスキーでログイン")
             case "passkey_create": return String(localized: "パスキーを作成")
             default: return String(localized: "項目を開く")
@@ -302,6 +303,7 @@ struct SharedRequestCard: View {
         switch request.kind {
         case "agent_fill": return String(localized: "\(site) に\nログインしようとしています")
         case "agent_signup": return String(localized: "\(site) に\nアカウントを作ろうとしています")
+        case "agent_2fa", "agent_2fa_replace": return String(localized: "\(site) の\n2 段階認証を登録しようとしています")
         case "passkey_get": return String(localized: "\(site) に\nパスキーでログインしようとしています")
         default: return String(localized: "\(site) に\nパスキーを作ろうとしています")
         }

@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const TOOL: &str = "nohack_fill_login";
 const SIGN_UP_TOOL: &str = "nohack_sign_up";
+const TWO_FACTOR_TOOL: &str = "nohack_setup_2fa";
 const PASSKEY_TOOL: &str = "nohack_passkey";
 const STATUS_TOOL: &str = "nohack_status";
 
@@ -44,6 +45,10 @@ which account to use from the page's real address as reported by the browser, ne
 When the user asks you to create an account on a site, never make up a password yourself: open the sign-up form, fill \
 in everything except the password, then call nohack_sign_up; NoHack makes the password, saves it, types it and submits \
 the form. \
+When the user asks you to turn on two-factor authentication (an authenticator app), go to the site's setup page until it \
+shows the QR code or the setup key, then call nohack_setup_2fa: NoHack reads the key from the page, saves it and types \
+the code. Do not read, copy or repeat the setup key or QR code yourself. When the user asks you to add a passkey, open \
+the site's passkey settings, call nohack_passkey once, then press the site's button to add a passkey. \
 Always pass purpose: one honest sentence, in the user's language, about what you are doing for the user; it is shown \
 to the user on the approval screen. A call can take a minute or two, because it waits for the user (to unlock NoHack \
 if it is locked, then to approve): wait for it, do not call again in parallel. Every answer is one JSON object with a \
@@ -98,8 +103,9 @@ fn passkey_tool() -> Value {
     json!({
         "name": PASSKEY_TOOL,
         "title": "Use a passkey from NoHack",
-        "description": "Let the page you are driving use the user's passkeys stored in NoHack. Call it once before you \
-start the site's passkey sign-in (or passkey registration). With browser=cdp NoHack then answers the page's passkey \
+        "description": "Let the page you are driving use the user's passkeys stored in NoHack, or create a new one there. Call it \
+once before you start the site's passkey sign-in, or before you press the site's button that adds (registers) a passkey; \
+add a passkey only when the user asked for one. A new passkey is saved in NoHack with the login of the same site and username. With browser=cdp NoHack then answers the page's passkey \
 requests for the next 10 minutes, across navigations in that page; with browser=extension the extension already does. \
 The user must approve each passkey use in NoHack. Only the signature reaches the page.",
         "inputSchema": { "type": "object", "properties": properties, "required": ["purpose"] },
@@ -179,6 +185,37 @@ page, and do not touch the page while this runs. Afterwards sign in with nohack_
     })
 }
 
+fn two_factor_tool() -> Value {
+    let mut properties = browser_properties();
+    let extra = json!({
+        "item_id": {
+            "type": "string",
+            "description": "The account to set up, by id, when a previous call listed several for this site."
+        },
+        "username": {
+            "type": "string",
+            "description": "The account to set up, by its exact username or email. Pass it when you know which account the page is signed in to."
+        },
+        "purpose": purpose_property()
+    });
+    if let (Some(all), Some(extra)) = (properties.as_object_mut(), extra.as_object()) {
+        all.extend(extra.clone());
+    }
+    json!({
+        "name": TWO_FACTOR_TOOL,
+        "title": "Set up 2FA with NoHack",
+        "description": "Turn on two-factor authentication with an authenticator app (one-time codes) for an account whose \
+login is already saved in NoHack. Use it only when the user asked for it. First open the site's 2FA setup page and choose \
+\"authenticator app\", until the page shows the QR code or the setup key; then call this. After the user approves, NoHack \
+reads the key from the page, saves it with the login, types the current code into the page's code field and submits it. If \
+the code field only appears on the next page (result \"saved\"), go on to it without typing anything and call this again: \
+the user is not asked twice. Do not read, copy or repeat the key or the QR code, and do not scan it yourself. Never returns \
+the key or a code. Sign-ins with nohack_fill_login then enter the code by themselves.",
+        "inputSchema": { "type": "object", "properties": properties, "required": ["purpose"] },
+        "annotations": annotations("Set up 2FA with NoHack", false)
+    })
+}
+
 fn status_tool() -> Value {
     json!({
         "name": STATUS_TOOL,
@@ -239,6 +276,10 @@ debugging address, pass it as cdp_endpoint.",
         ),
         ErrorCode::OtherUsername => (
             "The email or username typed on the sign-up form is not the username you passed. Make them the same, then call again. The user was not asked yet.",
+            "fix_and_retry",
+        ),
+        ErrorCode::NoSetup => (
+            "NoHack found no authenticator-app setup on the page: no QR code or setup key it can read (or several different ones). Open the site's two-factor setup, choose the authenticator app, and wait until the QR code is visible; if it still fails, press the page's \"can't scan the code\" or \"enter the key manually\" link so the key is shown as text. Then call again.",
             "fix_and_retry",
         ),
         ErrorCode::BadRequest | ErrorCode::Excluded => ("NoHack could not understand the request. Check the arguments.", "fix_and_retry"),
@@ -330,6 +371,9 @@ fn request(tool: &str, arguments: &Value) -> Result<Request, String> {
         // 空の文字列は「記号を使わない」という指定なので、省いたときと区別する。
         let symbols = arguments.get("symbols").and_then(Value::as_str).map(str::to_owned);
         return Ok(Request::AgentSignUp { via, username, max_length, symbols, purpose });
+    }
+    if tool == TWO_FACTOR_TOOL {
+        return Ok(Request::AgentTwoFactor { via, item: text("item_id"), username: text("username"), purpose });
     }
     if tool == PASSKEY_TOOL {
         return Ok(Request::AgentPasskey { via, purpose });
@@ -426,12 +470,37 @@ fn describe(response: &Response) -> (Value, bool) {
             };
             (json!({ "result": result, "saved": true, "site": origin, "account": title, "username": username, "next": next }), failed)
         }
+        Response::AgentTwoFactor { origin, title, username, outcome } => {
+            let (result, next, failed) = match outcome.as_str() {
+                "submitted" => (
+                    "submitted",
+                    "NoHack saved the 2FA key, typed the code and submitted it, and the code field is gone. Look at your page to check that two-factor authentication is on. If the site now shows recovery (backup) codes, do not copy or repeat them: leave that page open and ask the user to save them.",
+                    false,
+                ),
+                "saved" => (
+                    "saved",
+                    "NoHack saved the 2FA key, but could not type a code because no code field was ready on the page. Two-factor authentication is not on yet. Go on to the step that asks for the code (do not start over: that would make a new key), then call this tool again; the user will not be asked again for the next 10 minutes.",
+                    false,
+                ),
+                "not_submitted" => (
+                    "not_submitted",
+                    "NoHack saved the 2FA key and typed the code, but the page did not take the submit, so NoHack removed the code again. Look at your page, fix what it asks for, then call this tool once more; the user will not be asked again.",
+                    true,
+                ),
+                _ => (
+                    "still_asking",
+                    "NoHack saved the 2FA key and submitted the code, but the page still shows a code field. Look at your page. If two-factor authentication is on, continue. If it says the code is wrong, call this tool once more. If that fails too, tell the user that the setup was not finished on the site.",
+                    true,
+                ),
+            };
+            (json!({ "result": result, "saved": true, "site": origin, "account": title, "username": username, "next": next }), failed)
+        }
         Response::AgentWatching { seconds: 0, .. } => (
-            json!({ "result": "ready", "next": "The NoHack extension handles passkeys in this browser. Start the site's passkey sign-in now; the user will be asked to approve." }),
+            json!({ "result": "ready", "next": "The NoHack extension handles passkeys in this browser. Now start the site's passkey sign-in, or press its button that adds a passkey; the user will be asked to approve." }),
             false,
         ),
         Response::AgentWatching { origin, seconds } => (
-            json!({ "result": "ready", "site": origin, "seconds": seconds, "next": "Start the site's passkey sign-in in this page now; the user will be asked to approve. Call again if you switch to another page (tab)." }),
+            json!({ "result": "ready", "site": origin, "seconds": seconds, "next": "Now start the site's passkey sign-in in this page, or press its button that adds a passkey; the user will be asked to approve. Call again if you switch to another page (tab)." }),
             false,
         ),
         Response::AgentChoose { origin, items } => {
@@ -534,8 +603,8 @@ impl Server {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": [tool(), sign_up_tool(), passkey_tool(), status_tool()] })),
-            "tools/call" if [TOOL, SIGN_UP_TOOL, PASSKEY_TOOL, STATUS_TOOL].iter().any(|known| params["name"] == *known) => {
+            "tools/list" => Ok(json!({ "tools": [tool(), sign_up_tool(), two_factor_tool(), passkey_tool(), status_tool()] })),
+            "tools/call" if [TOOL, SIGN_UP_TOOL, TWO_FACTOR_TOOL, PASSKEY_TOOL, STATUS_TOOL].iter().any(|known| params["name"] == *known) => {
                 let name = params["name"].as_str().unwrap_or(TOOL).to_owned();
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
                 let progress = params["_meta"].get("progressToken").filter(|token| !token.is_null()).cloned();
@@ -696,12 +765,12 @@ mod tests {
         assert_eq!(now(&mut server, json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })), None);
         let tools = now(&mut server, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, [TOOL, SIGN_UP_TOOL, PASSKEY_TOOL, STATUS_TOOL]);
+        assert_eq!(names, [TOOL, SIGN_UP_TOOL, TWO_FACTOR_TOOL, PASSKEY_TOOL, STATUS_TOOL]);
         for key in ["browser", "cdp_endpoint", "page", "item_id", "username"] {
             assert!(tools["result"]["tools"][0]["inputSchema"]["properties"][key].is_object(), "{key}");
         }
         // 状態を聞く道具だけが「読むだけ」。
-        assert_eq!(tools["result"]["tools"][3]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools["result"]["tools"][4]["annotations"]["readOnlyHint"], true);
         assert_eq!(tools["result"]["tools"][0]["annotations"]["readOnlyHint"], false);
         assert_eq!(now(&mut server, json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": "dump_all" } })).unwrap()["error"]["code"], -32602);
     }
@@ -894,12 +963,26 @@ mod tests {
     }
 
     #[test]
+    fn setting_up_2fa_needs_a_purpose_and_reports_what_to_do_next() {
+        assert!(request(TWO_FACTOR_TOOL, &json!({})).is_err());
+        let asked = request(TWO_FACTOR_TOOL, &json!({ "purpose": "p", "username": "me" }));
+        assert_eq!(asked, Ok(Request::AgentTwoFactor { via: AgentBrowser::Auto, item: None, username: Some("me".into()), purpose: "p".into() }));
+        let answer = |outcome: &str| {
+            describe(&Response::AgentTwoFactor { origin: "https://shop.example".into(), title: "Shop".into(), username: "me".into(), outcome: outcome.into() })
+        };
+        for (outcome, result, failed) in [("submitted", "submitted", false), ("saved", "saved", false), ("still_here", "still_asking", true), ("not_submitted", "not_submitted", true)] {
+            let (body, bad) = answer(outcome);
+            assert_eq!((body["result"].as_str(), body["saved"].as_bool(), bad), (Some(result), Some(true), failed));
+        }
+    }
+
+    #[test]
     fn every_refusal_has_a_code_a_next_step_and_a_retry_hint() {
         let all = [
             ErrorCode::Unavailable, ErrorCode::NotAllowed, ErrorCode::Locked, ErrorCode::NoVault, ErrorCode::UnsupportedPage,
             ErrorCode::NotFound, ErrorCode::Denied, ErrorCode::NoAnswer, ErrorCode::Busy, ErrorCode::BadRequest, ErrorCode::Excluded,
             ErrorCode::NoBrowser, ErrorCode::NoField, ErrorCode::NoCode, ErrorCode::Navigated,
-            ErrorCode::AccountExists, ErrorCode::FormIncomplete, ErrorCode::OtherUsername,
+            ErrorCode::AccountExists, ErrorCode::FormIncomplete, ErrorCode::OtherUsername, ErrorCode::NoSetup,
         ];
         for code in all {
             let (body, failed) = describe(&Response::error(code));

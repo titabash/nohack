@@ -110,7 +110,7 @@ impl Gateway {
                 return Err(ErrorCode::Busy.into());
             }
             let job = Job::LocateNew { username: username.to_owned() };
-            let JobResult { origin, tab, outcome, hints } = self.channel.run(job, LOCATE_TIMEOUT).ok_or(ErrorCode::NoBrowser)?;
+            let JobResult { origin, tab, outcome, hints, .. } = self.channel.run(job, LOCATE_TIMEOUT).ok_or(ErrorCode::NoBrowser)?;
             let origin = origin.ok_or(ErrorCode::NoField)?;
             readiness(outcome.as_deref().unwrap_or(""))?;
             Ok((Box::new(ExtensionPage { channel: &self.channel, tab, apart: None }), "extension", origin, hints.unwrap_or_default()))
@@ -325,7 +325,7 @@ mod tests {
                         (None, end)
                     };
                     let hints = Some(PasswordHints { min: None, max: Some(16), rules: String::new() });
-                    let result = Request::AgentResult { job, origin, tab: Some(5), outcome: Some(outcome.into()), hints };
+                    let result = Request::AgentResult { job, origin, tab: Some(5), outcome: Some(outcome.into()), hints, setup: None };
                     gateway.handle(&host, &envelope(EXTENSION, result)).unwrap();
                 }
             });
