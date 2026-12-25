@@ -139,7 +139,8 @@ impl Host for StandIn {
         eprintln!("saved 2fa: {}", item.id);
         true
     }
-    fn passkey(&self, agent: &str, _purpose: &str, request: &Request) -> Response {
+    fn passkey(&self, agent: &str, purpose: &str, request: &Request) -> Response {
+        eprintln!("passkey asked: agent={agent} purpose={purpose:?}");
         self.passkey_inner(agent, request).unwrap_or_else(Response::error)
     }
     fn record(&self, record: &Record) {

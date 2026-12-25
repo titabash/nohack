@@ -7,7 +7,7 @@
 //! - パスワードと確認コードは `Input.insertText`（キー入力の代わり）でだけ渡す。スクリプトの文面には入れない。
 //!   文面は、同じブラウザにつないでいる他の接続から見えることがあるため。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
@@ -683,10 +683,19 @@ impl CdpPage {
     }
 
     /// パスキーの依頼を受け付ける。期限か、接続が切れるまで。
-    fn serve(&mut self, deadline: Instant, handler: &mut PasskeyHandler) {
+    fn serve(&mut self, watches: &Watches) {
         // 中継スクリプトの世界（実行の場の ID → フレームの ID）。
         let mut worlds: HashMap<u64, String> = HashMap::new();
-        while let Some(event) = self.next_event(deadline) {
+        let mut until = Instant::now();
+        loop {
+            let Some(event) = self.next_event(until) else {
+                // 期限が来たか、接続が切れた。頼み直しで期限が延びていれば続ける（切れていれば、次もすぐここに来て終わる）。
+                match watches.extended(&self.key, until) {
+                    Some(later) => until = later,
+                    None => return,
+                }
+                continue;
+            };
             let params = &event["params"];
             match event["method"].as_str().unwrap_or("") {
                 "Runtime.executionContextCreated" => {
@@ -703,7 +712,7 @@ impl CdpPage {
                     let Some(context) = params["executionContextId"].as_u64() else { continue };
                     let Ok(call) = serde_json::from_str::<Value>(params["payload"].as_str().unwrap_or("")) else { continue };
                     let Some(id) = call["id"].as_str().filter(|id| id.len() <= 64) else { continue };
-                    let response = self.passkey_request(worlds.get(&context), &call["request"], handler).unwrap_or(Response::error(ErrorCode::Unavailable));
+                    let response = self.passkey_request(worlds.get(&context), &call["request"], watches).unwrap_or(Response::error(ErrorCode::Unavailable));
                     // 依頼を出したページ（実行の場）にだけ返す。その間に移動していれば、届かずに終わる。
                     let message = json!({ "nohackPasskey": "response", "id": id, "response": response });
                     let _ = self.evaluate(context, &format!("window.postMessage({message}, location.origin)"));
@@ -714,7 +723,7 @@ impl CdpPage {
     }
 
     /// ページからのパスキーの依頼 1 件。オリジンは、ブラウザが報告する一番上のフレームの URL から取る。
-    fn passkey_request(&mut self, world: Option<&String>, request: &Value, handler: &mut PasskeyHandler) -> Option<Response> {
+    fn passkey_request(&mut self, world: Option<&String>, request: &Value, watches: &Watches) -> Option<Response> {
         let (top, _, url) = self.frame().ok()?;
         if world != Some(&top) {
             return None;
@@ -722,7 +731,12 @@ impl CdpPage {
         let mut request = request.clone();
         request.as_object_mut()?.insert("origin".into(), json!(web_origin(&url)?));
         let request: Request = serde_json::from_value(request).ok()?;
-        matches!(request, Request::PasskeyCreate { .. } | Request::PasskeyGet { .. }).then(|| handler(request))
+        if !matches!(request, Request::PasskeyCreate { .. } | Request::PasskeyGet { .. }) {
+            return None;
+        }
+        // 一番新しい依頼の説明で、利用者に聞く。
+        let handler = watches.handler(&self.key)?;
+        Some(handler(request))
     }
 
     fn evaluate(&mut self, context: u64, expression: &str) -> Result<Value, ErrorCode> {
@@ -752,7 +766,51 @@ impl CdpPage {
 }
 
 /// パスキーの依頼 1 件を処理する（利用者の許可と署名）。
-pub type PasskeyHandler = Box<dyn FnMut(Request) -> Response + Send>;
+pub type PasskeyHandler = Arc<dyn Fn(Request) -> Response + Send + Sync>;
+
+struct Watching {
+    handler: PasskeyHandler,
+    until: Instant,
+}
+
+/// パスキーの依頼を受け付けているページ（ページの鍵 → 一番新しい依頼）。
+#[derive(Clone, Default)]
+pub struct Watches(Arc<Mutex<HashMap<String, Watching>>>);
+
+impl Watches {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Watching>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 受け付けを始める。すでに受け付けているページなら、説明と期限を新しい依頼のものに替えて false を返す。
+    fn start(&self, key: &str, limit: usize, handler: PasskeyHandler, until: Instant) -> Result<bool, ErrorCode> {
+        let mut pages = self.lock();
+        let new = !pages.contains_key(key);
+        if new && pages.len() >= limit {
+            return Err(ErrorCode::Busy);
+        }
+        pages.insert(key.to_owned(), Watching { handler, until });
+        Ok(new)
+    }
+
+    fn handler(&self, key: &str) -> Option<PasskeyHandler> {
+        self.lock().get(key).map(|w| Arc::clone(&w.handler))
+    }
+
+    /// `until` より後まで延びていれば、その期限。延びていなければ、受け付けを終える。
+    fn extended(&self, key: &str, until: Instant) -> Option<Instant> {
+        let mut pages = self.lock();
+        let later = pages.get(key).map(|w| w.until).filter(|later| *later > until);
+        if later.is_none() {
+            pages.remove(key);
+        }
+        later
+    }
+
+    fn stop(&self, key: &str) {
+        self.lock().remove(key);
+    }
+}
 
 /// エージェントのページで、パスキーの依頼を受け付け始める。いまのページの場所（対象外のページなら空）を返す。
 ///
@@ -762,28 +820,18 @@ pub type PasskeyHandler = Box<dyn FnMut(Request) -> Response + Send>;
 pub fn watch(
     endpoint: Option<&str>,
     target: Option<&str>,
-    watches: &Arc<Mutex<HashSet<String>>>,
+    watches: &Watches,
     limit: usize,
     duration: Duration,
-    mut handler: PasskeyHandler,
+    handler: PasskeyHandler,
 ) -> Result<String, OpenError> {
     let mut page = CdpPage::open(endpoint, target)?;
     let (frame, _, url) = page.frame()?;
     let origin = web_origin(&url).unwrap_or_default();
-    {
-        let mut watching = watches.lock().unwrap_or_else(|e| e.into_inner());
-        // すでに見張っているページなら、そのまま使う。
-        if watching.contains(&page.key) {
-            return Ok(origin);
-        }
-        if watching.len() >= limit {
-            return Err(ErrorCode::Busy.into());
-        }
-        watching.insert(page.key.clone());
+    // すでに受け付けているページなら、いまの接続をそのまま使う。
+    if !watches.start(&page.key, limit, handler, Instant::now() + duration)? {
+        return Ok(origin);
     }
-    let release = |key: &str| {
-        watches.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
-    };
     let setup = (|| {
         page.call("Page.enable", json!({}))?;
         page.call("Runtime.enable", json!({}))?;
@@ -799,14 +847,11 @@ pub fn watch(
         Ok::<(), ErrorCode>(())
     })();
     if let Err(code) = setup {
-        release(&page.key);
+        watches.stop(&page.key);
         return Err(code.into());
     }
-    let watches = Arc::clone(watches);
-    std::thread::spawn(move || {
-        page.serve(Instant::now() + duration, &mut handler);
-        watches.lock().unwrap_or_else(|e| e.into_inner()).remove(&page.key);
-    });
+    let watches = watches.clone();
+    std::thread::spawn(move || page.serve(&watches));
     Ok(origin)
 }
 
@@ -996,6 +1041,25 @@ impl CdpPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_again_for_a_page_replaces_the_explanation_and_the_deadline() {
+        let watches = Watches::default();
+        let saying = |code: ErrorCode| -> PasskeyHandler { Arc::new(move |_| Response::error(code)) };
+        let now_says = |key: &str| watches.handler(key).map(|h| h(Request::Status));
+        let first = Instant::now();
+        let later = first + Duration::from_secs(60);
+        assert_eq!(watches.start("a", 1, saying(ErrorCode::Denied), first), Ok(true));
+        // 同じページなら、上限に達していても替えられる。別のページは増やせない。
+        assert_eq!(watches.start("a", 1, saying(ErrorCode::NoAnswer), later), Ok(false));
+        assert_eq!(watches.start("b", 1, saying(ErrorCode::Denied), later), Err(ErrorCode::Busy));
+        assert_eq!(now_says("a"), Some(Response::error(ErrorCode::NoAnswer)));
+        // 前の期限が来ても続き、延ばした期限が来たら終わる。
+        assert_eq!(watches.extended("a", first), Some(later));
+        assert_eq!(watches.extended("a", later), None);
+        assert_eq!(now_says("a"), None);
+        assert_eq!(watches.start("b", 1, saying(ErrorCode::Denied), later), Ok(true));
+    }
 
     #[test]
     fn only_endpoints_on_this_machine_are_accepted() {

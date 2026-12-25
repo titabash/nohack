@@ -27,8 +27,8 @@ const TWO_FACTOR_TOOL: &str = "nohack_setup_2fa";
 const PASSKEY_TOOL: &str = "nohack_passkey";
 const STATUS_TOOL: &str = "nohack_status";
 
-/// アプリの答えを待つ上限。利用者の解錠（最長 60 秒）と許可（30 秒）、別のタブでのログイン（数十秒）を足した長さより長くする。
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
+/// アプリの答えを待つ上限。利用者の解錠（最長 60 秒）と許可（90 秒）、確認コードの入力（120 秒）、別のタブでのログイン（数十秒）を足した長さより長くする。
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(360);
 /// 待っている間、進み具合をエージェントに知らせる間隔。
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
@@ -247,7 +247,7 @@ fn explain(code: ErrorCode) -> (&'static str, &'static str) {
             "ask_user_first",
         ),
         ErrorCode::Busy => (
-            "NoHack is already showing the user another approval request, so it did not show this one. Wait about 30 seconds, then call again once.",
+            "NoHack is already showing the user another approval request, so it did not show this one. Wait about a minute, then call again once.",
             "wait_and_retry",
         ),
         ErrorCode::NoBrowser => (
@@ -500,7 +500,7 @@ fn describe(response: &Response) -> (Value, bool) {
             false,
         ),
         Response::AgentWatching { origin, seconds } => (
-            json!({ "result": "ready", "site": origin, "seconds": seconds, "next": "Now start the site's passkey sign-in in this page, or press its button that adds a passkey; the user will be asked to approve. Call again if you switch to another page (tab)." }),
+            json!({ "result": "ready", "site": origin, "seconds": seconds, "next": "Now start the site's passkey sign-in in this page, or press its button that adds a passkey; the user will be asked to approve and has 90 seconds to answer, so give the page time. If the site then reports a failure such as NotAllowedError, the user declined or did not answer in time: ask the user before trying again. Call again if you switch to another page (tab)." }),
             false,
         ),
         Response::AgentChoose { origin, items } => {

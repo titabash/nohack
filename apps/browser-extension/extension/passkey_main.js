@@ -110,6 +110,7 @@
     if (response.type === "error") {
       if (response.code === "excluded") throw domError("InvalidStateError", "The authenticator was previously registered.");
       if (response.code === "denied") throw domError("NotAllowedError", "The operation was cancelled.");
+      if (response.code === "no_answer") throw domError("NotAllowedError", "The operation timed out: nobody answered in NoHack.");
       return originalCreate(options);
     }
     if (response.type !== "passkey_created") return originalCreate(options);
@@ -162,6 +163,7 @@
     const response = await call(request);
     if (response.type === "error") {
       if (response.code === "denied") throw domError("NotAllowedError", "The operation was cancelled.");
+      if (response.code === "no_answer") throw domError("NotAllowedError", "The operation timed out: nobody answered in NoHack.");
       return originalGet(options);
     }
     if (response.type !== "passkey_asserted") return originalGet(options);

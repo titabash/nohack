@@ -52,8 +52,12 @@ const AUTO_LOCK: Duration = Duration::from_secs(5 * 60);
 const SLEEP_GAP: Duration = Duration::from_secs(30);
 /// コピーしたパスワードをクリップボードから消すまでの時間。
 const CLIPBOARD_CLEAR: Duration = Duration::from_secs(30);
-/// ブラウザ拡張への入力の確認を待つ時間。過ぎたら拒否として扱う。
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// この画面での確認（入力・AI の依頼・パスキー）を待つ時間。過ぎたら何も渡さない。
+/// 離れた場所から画面共有で操作する利用者にも足りる長さにする。拡張の中継の待ち時間（130 秒）より短くすること。
+#[cfg(not(test))]
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(90);
+#[cfg(test)]
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(3);
 
 type DeviceVault = Vault<PlatformKeys>;
 
@@ -1919,7 +1923,9 @@ fn passkey_request<R: Runtime>(
             // 別の確認が出ていて、利用者はこの依頼を見ていない。「断られた」ではなく「使えない」と答える
             // （ページは、ブラウザ自身のパスキーの画面に進める）。
             approval::Outcome::Busy => return Response::error(ErrorCode::Unavailable),
-            approval::Outcome::Denied | approval::Outcome::NoAnswer => false,
+            // 時間切れは「断られた」と区別して返す。どちらでも、ページのパスキーの操作は中止になる。
+            approval::Outcome::NoAnswer => return Response::error(ErrorCode::NoAnswer),
+            approval::Outcome::Denied => false,
         },
     };
     if !ok {
@@ -2755,6 +2761,37 @@ mod tests {
         };
         assert_eq!(ask(false), agent_gateway::Answer::Denied);
         assert_eq!(ask(true), agent_gateway::Answer::Allowed);
+
+        // パスキーの作成: 断られたときと、時間内に答えがなかったときを区別して返す。どちらでも、何も作らない。
+        for (answer, code) in [(Some(false), browser_protocol::ErrorCode::Denied), (None, browser_protocol::ErrorCode::NoAnswer)] {
+            let handle = app.handle().clone();
+            let asked = std::thread::spawn(move || {
+                let request = browser_protocol::Request::PasskeyCreate {
+                    origin: "https://shop.example".into(),
+                    rp_id: "shop.example".into(),
+                    challenge: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                    user_name: "me@example.com".into(),
+                    user_display: "me".into(),
+                    user_handle: "AQID".into(),
+                    exclude: vec![],
+                };
+                passkey_request(&handle, &handle.state::<AppState>(), &request, Some(("claude", "テスト")))
+            });
+            let view = loop {
+                let view = call::<Value>(&w, "status", json!({})).unwrap()["approval"].clone();
+                if !view.is_null() {
+                    break view;
+                }
+                assert!(!asked.is_finished(), "確認が出ないまま終わった");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(view["kind"], "passkey_create");
+            if let Some(allow) = answer {
+                call::<()>(&w, "answer_approval", json!({ "id": view["id"], "allow": allow })).unwrap();
+            }
+            assert_eq!(asked.join().unwrap(), browser_protocol::Response::error(code));
+            assert!(call::<Value>(&w, "status", json!({})).unwrap()["approval"].is_null());
+        }
 
         let id = host.save_login(&login("new-1", None), None).unwrap();
         let reveal = |id: &str| call::<(String, String)>(&w, "reveal_item", json!({ "id": id })).unwrap();

@@ -28,7 +28,6 @@ mod two_factor;
 
 pub use sign_up::NewLogin;
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -459,12 +458,12 @@ pub struct Gateway {
     /// 2 段階認証の登録の途中。
     pending: Mutex<Vec<two_factor::Pending>>,
     /// パスキーの依頼を受け付けているページ。
-    watches: Arc<Mutex<HashSet<String>>>,
+    watches: cdp::Watches,
 }
 
 impl Gateway {
     pub fn new(extensions: Vec<String>) -> Self {
-        Self { channel: Channel::default(), extensions, grant: Mutex::default(), drafts: Mutex::default(), pending: Mutex::default(), watches: Arc::default() }
+        Self { channel: Channel::default(), extensions, grant: Mutex::default(), drafts: Mutex::default(), pending: Mutex::default(), watches: cdp::Watches::default() }
     }
 
     /// エージェントに関わる要求なら処理して応答を返す。それ以外は None。
@@ -810,7 +809,7 @@ impl Gateway {
                     watcher.record(&Record { agent: name.clone(), purpose: why.clone(), via: "cdp", origin, title: None, username: None, step: Some("passkey"), outcome });
                     response
                 };
-                match cdp::watch(endpoint, target, &self.watches, MAX_WATCHES, WATCH, Box::new(handler)) {
+                match cdp::watch(endpoint, target, &self.watches, MAX_WATCHES, WATCH, Arc::new(handler)) {
                     Ok(origin) => Ok((origin, WATCH.as_secs())),
                     // おまかせで、デバッグ接続のブラウザを決められなくても、拡張がつながっていればそれで足りる。
                     Err(_) if extension => Ok((String::new(), 0)),
