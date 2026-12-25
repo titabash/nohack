@@ -10,6 +10,7 @@
 
 mod agent;
 mod approval;
+mod approver;
 mod passkey_bridge;
 mod bridge;
 mod exchange;
@@ -79,8 +80,12 @@ struct AppState {
     backup_state: Mutex<&'static str>,
     /// 端末（iPhone）による承認。使い始めるまで通信は始めない。
     link: Mutex<Option<Arc<link::Link>>>,
+    /// このパソコンを、ほかのパソコンの操作を承認する側として使う仕組み。使い始めるまで作らない。
+    approver: Mutex<Option<Arc<approver::Approver>>>,
     /// 施錠中に AI エージェントがログインを頼んできて、利用者の解錠を待っている。エージェントが名乗った名前。
     unlock_wanted: Mutex<Option<String>>,
+    /// 1 台だけの Vault の項目が、画面の外（エージェントの依頼）から変わった回数。
+    items_rev: AtomicU64,
 }
 
 impl AppState {
@@ -122,6 +127,14 @@ impl AppState {
         let link = link::Link::start(dir, connectivity)?;
         *slot = Some(Arc::clone(&link));
         Ok(link)
+    }
+
+    fn approver(&self) -> Option<Arc<approver::Approver>> {
+        self.approver.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn approver_dir(&self) -> PathBuf {
+        self.vault_path.with_file_name("approver")
     }
 
     /// 端末の署名を求める状態なら、その仕組み。画面の確認では許可できない。
@@ -191,6 +204,9 @@ struct Status {
     /// 施錠中に、AI エージェントがログインを頼んで解錠を待っている。エージェントが名乗った名前。
     #[serde(skip_serializing_if = "Option::is_none")]
     unlock_wanted: Option<String>,
+    /// ほかのパソコンから届いて、このパソコンでの答えを待っている要求。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    remote: Vec<approver::RemoteRequest>,
     /// 項目が変わった回数。増えたら、画面は一覧を読み直す（他の端末からの取り込みを含む）。
     items_rev: u64,
     /// ほかのパスワードマネージャーから直接受け取ったものが、確かめ待ち。画面は移行の画面を開く。
@@ -247,6 +263,7 @@ fn link_brief(state: &AppState) -> LinkBrief {
 #[tauri::command(async)]
 fn status(state: State<'_, AppState>) -> Status {
     // 状態の問い合わせは「操作」に数えない（画面が定期的に呼ぶため）。
+    let remote = state.approver().map(|a| a.requests()).unwrap_or_default();
     if let Some(shared) = state.shared() {
         shared.persist_if_changed();
         let ready = shared.is_ready();
@@ -255,6 +272,7 @@ fn status(state: State<'_, AppState>) -> Status {
             unlocked: ready && shared.is_unlocked(),
             approval: state.approvals.view(),
             code_request: state.approvals.code_view(),
+            remote,
             link: link_brief(&state),
             unlock_wanted: state.unlock_wanted.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             mode: if ready { "shared" } else { "pairing" },
@@ -277,11 +295,12 @@ fn status(state: State<'_, AppState>) -> Status {
         unlocked: inner.vault.as_ref().is_some_and(DeviceVault::is_unlocked),
         approval: state.approvals.view(),
         code_request: state.approvals.code_view(),
+        remote,
         link: link_brief(&state),
         unlock_wanted: state.unlock_wanted.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         mode: if exists { "standard" } else { "none" },
-        // 1 台だけの Vault は、この画面からしか変わらない（画面が自分で読み直す）。
-        items_rev: 0,
+        // 画面からの変更は、画面が自分で読み直す。ここで知らせるのは、エージェントの依頼で増えた項目。
+        items_rev: state.items_rev.load(Ordering::SeqCst),
         import_waiting: exchange::waiting(),
         pairing: None,
         backup: *state.backup_state.lock().unwrap_or_else(|e| e.into_inner()),
@@ -335,6 +354,14 @@ fn shared_cancel(state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command(async, rename_all = "snake_case")]
 fn shared_propose(state: State<'_, AppState>, codes: Vec<String>) -> Result<String, String> {
     drop(state.lock());
+    // 同じパソコンの承認役を相手にすると、鍵が 1 台にそろってしまう。
+    if state.approver().is_some_and(|a| codes.iter().any(|code| a.is_own_code(code))) {
+        return Err(tr!(
+            "このパソコン自身の承認用のコードが含まれています。別の端末のコードを貼り付けてください。",
+            "That code belongs to this same computer. Paste a code from a different device."
+        )
+        .into());
+    }
     state.shared_or_err()?.propose(&codes)
 }
 
@@ -529,6 +556,103 @@ fn link_revoke(state: State<'_, AppState>, id: String) -> Result<(), String> {
         rotate_for_phone(&state);
     }
     Ok(())
+}
+
+// ---- このパソコンを、承認する側として使う ----
+
+/// 承認する側の仕組みを（まだなら）始める。
+fn ensure_approver<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> Result<Arc<approver::Approver>, String> {
+    let mut slot = state.approver.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(approver) = slot.as_ref() {
+        return Ok(Arc::clone(approver));
+    }
+    let options = mobile_core::DeviceOptions {
+        protection: state.protection,
+        direct_only: state.connectivity == p2p_transport::Connectivity::DirectOnly,
+        synced_storage: false,
+    };
+    let handle = app.clone();
+    let approver = approver::Approver::start(&state.approver_dir(), options, move || {
+        let shown = handle.clone();
+        let _ = handle.run_on_main_thread(move || show_main(&shown));
+    })?;
+    *slot = Some(Arc::clone(&approver));
+    Ok(approver)
+}
+
+fn approver_or_err(state: &AppState) -> Result<Arc<approver::Approver>, String> {
+    state.approver().ok_or_else(|| tr!("まだ始まっていません。", "Not started yet.").to_string())
+}
+
+/// 状態。まだ使っていなければ、何も始めずに空の状態を返す。
+#[tauri::command(async)]
+fn approver_status(state: State<'_, AppState>) -> approver::ApproverStatus {
+    state.approver().map_or_else(|| approver::ApproverStatus { link: "none", ..Default::default() }, |a| a.status())
+}
+
+/// ほかのパソコンのコードを貼り付けて、その端末として登録してもらう（または、復旧を手伝う）。
+#[tauri::command(async, rename_all = "snake_case")]
+fn approver_join<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, code: String) -> Result<(), String> {
+    drop(state.lock());
+    if mobile_core::scan_kind(code.clone()) == mobile_core::ScanKind::Unknown {
+        return Err(tr!(
+            "NoHack の連携用のコードではありません。相手のパソコンの画面で「コードをコピー」を押して、貼り付け直してください。",
+            "That isn't a NoHack pairing code. Click Copy code on the other computer and paste it again."
+        )
+        .into());
+    }
+    let own = state.link().map(|link| link.host().id());
+    ensure_approver(&app, &state)?.join(&code, own)
+}
+
+#[tauri::command(async)]
+fn approver_leave(state: State<'_, AppState>) -> Result<(), String> {
+    drop(state.lock());
+    approver_or_err(&state)?.leave();
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn approver_restore_send(state: State<'_, AppState>) -> Result<(), String> {
+    drop(state.lock());
+    approver_or_err(&state)?.send_restore()
+}
+
+#[tauri::command(async)]
+fn approver_restore_cancel(state: State<'_, AppState>) -> Result<(), String> {
+    approver_or_err(&state)?.cancel_restore();
+    Ok(())
+}
+
+/// 鍵を分けて持つ側として始める。相手に渡すコードは `approver_status` に出る。
+#[tauri::command(async)]
+fn approver_split_start<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> Result<(), String> {
+    drop(state.lock());
+    ensure_approver(&app, &state)?.split_start()
+}
+
+#[tauri::command(async)]
+fn approver_split_cancel(state: State<'_, AppState>) -> Result<(), String> {
+    approver_or_err(&state)?.split_cancel()
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+fn approver_split_answer(state: State<'_, AppState>, accept: bool) -> Result<(), String> {
+    drop(state.lock());
+    approver_or_err(&state)?.split_answer(accept)
+}
+
+#[tauri::command(async)]
+fn approver_split_unlock(state: State<'_, AppState>) -> Result<(), String> {
+    drop(state.lock());
+    approver_or_err(&state)?.split_unlock()
+}
+
+/// ほかのパソコンの要求への答え。許可するときは、ここで本人確認が出る。
+#[tauri::command(async, rename_all = "snake_case")]
+fn approver_answer(state: State<'_, AppState>, way: String, id: String, hash: String, allow: bool) -> Result<(), String> {
+    drop(state.lock());
+    approver_or_err(&state)?.answer(&way, id, hash, allow)
 }
 
 /// 拡張への入力に端末の署名を求めるか。求めない側へ変えるのは承認を弱めるので、端末の署名を要する。
@@ -766,7 +890,7 @@ fn store_label(label: &str) -> String {
         "この端末" => "This device",
         "iCloud キーチェーン" => "iCloud Keychain",
         "この端末のキーチェーン" => "This device's keychain",
-        "登録したスマートフォン" => "Your registered phone",
+        "登録したスマートフォン" => return tr!("登録した端末", "Your registered device").to_owned(),
         "Google アカウント" | "google" => "Google account",
         "Microsoft アカウント" | "microsoft" => "Microsoft account",
         _ => label,
@@ -884,7 +1008,7 @@ fn recovery_status(state: &AppState, detail: bool) -> RecoveryStatus {
             state: if delivered { "ok" } else { "waiting" },
             shares: held("登録したスマートフォン"),
         },
-        None => Place { kind: "phone", name: tr!("スマートフォン", "Phone").to_string(), state: "missing", shares: 0 },
+        None => Place { kind: "phone", name: tr!("スマートフォンや別のパソコン", "Phone or another computer").to_string(), state: "missing", shares: 0 },
     });
     let mut clouds: Vec<(String, &str)> = Vec::new();
     if detail {
@@ -1248,14 +1372,14 @@ fn restore_from_phone(state: State<'_, AppState>) -> Result<RecoveryInfo, String
     if state.shared().is_some() || DeviceVault::exists(&state.vault_path) {
         return Err(tr!("この {device} には既に Vault があります。", "This {device} already has a vault.", device = platform::DEVICE));
     }
-    let not_started = || tr!("復旧が始まっていません。QR を出し直してください。", "The restore hasn't started. Show the QR code again.").to_string();
+    let not_started = || tr!("復旧が始まっていません。コードを出し直してください。", "The restore hasn't started. Show the code again.").to_string();
     let link = state.link().ok_or_else(not_started)?;
     if link.host().restore_view().is_none() {
         return Err(not_started());
     }
     let payload = link.host().restore_payload().ok_or(tr!(
-        "スマートフォンからまだ届いていません。スマートフォンで 6 桁を確かめて、送信してください。",
-        "Nothing has arrived from your phone yet. Check the 6 digits on your phone and send."
+        "登録した端末からまだ届いていません。その端末で 6 桁を確かめて、送信してください。",
+        "Nothing has arrived from your device yet. Check the 6 digits on it and send."
     ))?;
     let mut shares = payload.shares.clone();
     shares.extend(collect_shares(&state, &payload.vault_id)?);
@@ -1266,14 +1390,14 @@ fn restore_from_phone(state: State<'_, AppState>) -> Result<RecoveryInfo, String
         VaultError::Recovery(RecoveryError::NotEnoughShares { .. }) => {
             if cfg!(target_os = "macos") {
                 tr!(
-                    "スマートフォンにあった復旧断片だけでは足りません。残りはクラウドにあります。iCloud キーチェーンが有効か確かめるか、下のアカウントに接続してから、もう一度「復元する」を押してください。",
-                    "The recovery share on your phone isn't enough on its own; the rest is in your cloud. Check that iCloud Keychain is on, or connect an account below, then click Restore again."
+                    "登録した端末にあった復旧断片だけでは足りません。残りはクラウドにあります。iCloud キーチェーンが有効か確かめるか、下のアカウントに接続してから、もう一度「復元する」を押してください。",
+                    "The recovery share on your device isn't enough on its own; the rest is in your cloud. Check that iCloud Keychain is on, or connect an account below, then click Restore again."
                 )
                 .to_string()
             } else {
                 tr!(
-                    "スマートフォンにあった復旧断片だけでは足りません。残りはクラウドにあります。先に下のアカウントに接続してから、もう一度「復元する」を押してください。",
-                    "The recovery share on your phone isn't enough on its own; the rest is in your cloud. Connect an account below first, then click Restore again."
+                    "登録した端末にあった復旧断片だけでは足りません。残りはクラウドにあります。先に下のアカウントに接続してから、もう一度「復元する」を押してください。",
+                    "The recovery share on your device isn't enough on its own; the rest is in your cloud. Connect an account below first, then click Restore again."
                 )
                 .to_string()
             }
@@ -1366,6 +1490,9 @@ fn lock_now(state: &AppState) {
     }
     if let Some(shared) = state.shared() {
         shared.lock();
+    }
+    if let Some(approver) = state.approver() {
+        approver.lock();
     }
     let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(vault) = inner.vault.as_mut() {
@@ -1461,7 +1588,7 @@ fn save_item<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, id: Opti
                 input.totp = opened.totp.to_string();
             }
         }
-        return shared.save_item(id.as_deref(), &input);
+        return shared.save_item(id.as_deref(), &input).map(|_| ());
     }
     let saved = with_vault(&state, |v| {
         let mut input = ItemInput {
@@ -1880,6 +2007,16 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         link_reject,
         link_revoke,
         link_set_fill_mode,
+        approver_status,
+        approver_join,
+        approver_leave,
+        approver_restore_send,
+        approver_restore_cancel,
+        approver_split_start,
+        approver_split_cancel,
+        approver_split_answer,
+        approver_split_unlock,
+        approver_answer,
         create_vault,
         unlock,
         lock,
@@ -1971,7 +2108,9 @@ fn main() {
                 backup_dir: std::env::var_os("NOHACK_BACKUP_DIR").map(PathBuf::from).or_else(default_backup_dir),
                 backup_state: Mutex::new("off"),
                 link: Mutex::new(None),
+                approver: Mutex::new(None),
                 unlock_wanted: Mutex::new(None),
+                items_rev: AtomicU64::new(0),
                 shared: Mutex::new(None),
                 // 既定では n0 の公開リレーを使う。同じ LAN や検証では NOHACK_P2P=direct で直接接続だけにする。
                 connectivity: match std::env::var("NOHACK_P2P").as_deref() {
@@ -2030,6 +2169,16 @@ fn main() {
                 if state.vault_path.parent().is_some_and(link::has_saved_devices) {
                     if let Err(e) = state.ensure_link() {
                         eprintln!("device approval is unavailable: {e}");
+                    }
+                }
+            }
+
+            // このパソコンを承認する側として使っていたら、再開する。
+            {
+                let state = app.state::<AppState>();
+                if approver::Approver::exists(&state.approver_dir()) {
+                    if let Err(e) = ensure_approver(app.handle(), &state) {
+                        eprintln!("approving for other computers is unavailable: {e}");
                     }
                 }
             }
@@ -2240,7 +2389,9 @@ mod tests {
             backup_dir: None,
             backup_state: Mutex::new("off"),
             link: Mutex::new(None),
+            approver: Mutex::new(None),
             unlock_wanted: Mutex::new(None),
+            items_rev: AtomicU64::new(0),
         });
         let w = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
 
@@ -2435,7 +2586,9 @@ mod tests {
             // データ置き場の隣の共有フォルダを、利用者のクラウドに見立てる。
             backup_dir: dir.parent().map(|p| p.join("cloud")),
             link: Mutex::new(None),
+            approver: Mutex::new(None),
             unlock_wanted: Mutex::new(None),
+            items_rev: AtomicU64::new(0),
             backup_state: Mutex::new("off"),
         };
         // 実際の起動時と同じく、保存済みの分散モードがあれば再開する。
@@ -2557,6 +2710,69 @@ mod tests {
     }
 
     #[test]
+    fn a_new_login_from_an_agent_is_kept_in_the_vault() {
+        use agent_gateway::Host;
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
+            return;
+        }
+        let root = std::path::PathBuf::from(format!("/tmp/nh-signup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (app, w) = device(&root);
+        call::<Value>(&w, "create_vault", json!({})).unwrap();
+        let host = agent::AppHost::new(app.handle().clone());
+        let login = |password: &str, replaced: Option<&str>| agent_gateway::NewLogin {
+            title: "shop.example".into(),
+            username: "me@example.com".into(),
+            url: "https://shop.example".into(),
+            password: password.to_owned().into(),
+            replaced: replaced.map(|p| p.to_owned().into()),
+        };
+        // 確認の画面で答える。
+        let ask = |allow: bool| {
+            let handle = app.handle().clone();
+            let asked = std::thread::spawn(move || {
+                let login = agent_gateway::NewLogin {
+                    title: "shop.example".into(),
+                    username: "me@example.com".into(),
+                    url: "https://shop.example".into(),
+                    password: "p".to_owned().into(),
+                    replaced: None,
+                };
+                agent::AppHost::new(handle).approve_sign_up("claude", "テスト", "https://shop.example", &login, None)
+            });
+            let view = loop {
+                let view = call::<Value>(&w, "status", json!({})).unwrap()["approval"].clone();
+                if !view.is_null() {
+                    break view;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!((view["kind"].as_str(), view["username"].as_str()), (Some("agent_signup"), Some("me@example.com")));
+            assert!(!view.to_string().contains("password"));
+            call::<()>(&w, "answer_approval", json!({ "id": view["id"], "allow": allow })).unwrap();
+            asked.join().unwrap()
+        };
+        assert_eq!(ask(false), agent_gateway::Answer::Denied);
+        assert_eq!(ask(true), agent_gateway::Answer::Allowed);
+
+        let id = host.save_login(&login("new-1", None), None).unwrap();
+        let reveal = |id: &str| call::<(String, String)>(&w, "reveal_item", json!({ "id": id })).unwrap();
+        assert_eq!(reveal(&id), ("new-1".into(), String::new()));
+        // 画面は、一覧を読み直すきっかけを受け取る。
+        assert_eq!(call::<Value>(&w, "status", json!({})).unwrap()["items_rev"], 1);
+        host.save_login(&login("new-2", Some("new-1")), Some(&id)).unwrap();
+        let (password, notes) = reveal(&id);
+        assert!(password == "new-2" && notes.contains("new-1"));
+        host.discard_login(&id);
+        assert!(host.items().unwrap().is_empty());
+        // 施錠されていたら保存できない。
+        call::<()>(&w, "lock", json!({})).unwrap();
+        assert_eq!(host.save_login(&login("new-3", None), None), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn an_unattended_computer_logs_an_agent_in_only_when_the_phone_confirms() {
         use agent_gateway::{Host, VaultState};
         if PlatformKeys::new().is_err() {
@@ -2618,13 +2834,169 @@ mod tests {
         assert!(code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()));
         assert_eq!(host.code(&item), None);
 
+        // 新しいアカウント: スマートフォンで断ると、項目は残らない。認めると残る。
+        let login = |password: &str, replaced: Option<&str>| agent_gateway::NewLogin {
+            title: "shop.example".into(),
+            username: "me@example.com".into(),
+            url: "https://shop.example".into(),
+            password: password.to_owned().into(),
+            replaced: replaced.map(|p| p.to_owned().into()),
+        };
+        screen.allow.store(false, Ordering::SeqCst);
+        assert_eq!(host.approve_sign_up("claude", "", "https://shop.example", &login("new-1", None), None), agent_gateway::Answer::Denied);
+        assert_eq!(host.items().unwrap().len(), 1);
+        screen.allow.store(true, Ordering::SeqCst);
+        assert_eq!(host.approve_sign_up("claude", "", "https://shop.example", &login("new-1", None), None), agent_gateway::Answer::Allowed);
+        let id = host.save_login(&login("new-1", None), None).unwrap();
+        assert_eq!(host.items().unwrap().len(), 2);
+        let opened = |id: &str| app.state::<AppState>().shared_ready().unwrap().open(id, None, false).unwrap();
+        assert_eq!(opened(&id).password.as_str(), "new-1");
+        // 作り直すと、前のパスワードはメモに残る。
+        assert_eq!(host.save_login(&login("new-2", Some("new-1")), Some(&id)), Some(id.clone()));
+        assert_eq!(opened(&id).password.as_str(), "new-2");
+        assert!(opened(&id).notes.contains("new-1"));
+        host.discard_login(&id);
+        assert_eq!(host.items().unwrap().len(), 1);
+
         // スマートフォンの確認画面には、どの AI がどのサイトで使うかが届いている
-        let seen = screen.seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
+        let seen: Vec<_> = screen.seen.lock().unwrap().iter().filter(|p| p.is_some()).cloned().collect();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[3].as_ref().unwrap().kind, "agent_signup");
         let purpose = seen[1].as_ref().unwrap();
         assert_eq!((purpose.kind.as_str(), purpose.agent.as_str(), purpose.origin.as_str()), ("agent_fill", "claude", "https://github.com"));
-        drop(seen);
         rt.block_on(phone.shutdown());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `f` が値を返すまで待つ（裏で動く問い合わせの結果を待つ）。
+    fn eventually<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..600 {
+            if let Some(found) = f() {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// 承認する側のパソコンに届いた要求に、画面から答える。
+    fn answer_remote(w: &WebviewWindow<MockRuntime>, allow: bool) -> Value {
+        let request = eventually("a request", || call::<Value>(w, "status", json!({})).unwrap()["remote"][0].as_object().cloned());
+        call::<()>(w, "approver_answer", json!({ "way": request["way"], "id": request["id"], "hash": request["hash"], "allow": allow })).unwrap();
+        Value::Object(request)
+    }
+
+    /// スマートフォンも QR も使わずに、別のパソコンを承認する端末として登録し、復旧まで行う。
+    #[test]
+    fn another_computer_approves_and_restores_with_a_pasted_code() {
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
+            return;
+        }
+        let root = std::path::PathBuf::from(format!("/tmp/nh-approver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let approver = |w: &WebviewWindow<MockRuntime>| call::<Value>(w, "approver_status", json!({})).unwrap();
+        let (main_app, main) = device(&root.join("main"));
+        let (_desk_app, desk) = device(&root.join("desk"));
+        call::<Value>(&main, "create_vault", json!({})).unwrap();
+        let form = json!({ "title": "GitHub", "username": "octo", "url": "https://github.com", "password": "hunter2", "notes": "" });
+        call::<()>(&main, "save_item", json!({ "id": null, "form": form })).unwrap();
+
+        // 使っていないうちは、何も始まっていない。関係のない文字は受けない。
+        assert_eq!(approver(&desk)["link"], "none");
+        assert!(call::<()>(&desk, "approver_join", json!({ "code": "hello" })).is_err());
+        assert!(!root.join("desk/approver").exists());
+
+        // 相手の画面のコードを貼り付けると参加できる。前後の空白や改行は気にしない。自分自身は登録できない。
+        let offer: Value = call(&main, "link_start_pairing", json!({})).unwrap();
+        let code = format!(" {}\n", offer["code"].as_str().unwrap());
+        assert!(call::<()>(&main, "approver_join", json!({ "code": code })).unwrap_err().contains("自身"));
+        call::<()>(&desk, "approver_join", json!({ "code": code })).unwrap();
+        let sas = approver(&desk)["sas"].as_str().unwrap().to_owned();
+        assert_eq!(call::<Value>(&main, "link_status", json!({})).unwrap()["pairing"]["sas"], sas.as_str());
+        call::<()>(&main, "link_confirm", json!({})).unwrap();
+        eventually("the registration", || (approver(&desk)["link"] == "paired").then_some(()));
+
+        // ログインの許可は、もう一方のパソコンでの答えで決まる。
+        let guard = main_app.state::<AppState>().device_guard().expect("approval now needs the other computer");
+        for allow in [true, false] {
+            let guard = Arc::clone(&guard);
+            let asked = std::thread::spawn(move || guard.approve(link::agent_operation("agent_fill", "claude", "動作の確認", "https://github.com", None, "GitHub", "octo")));
+            let seen = answer_remote(&desk, allow);
+            assert_eq!((seen["way"].as_str(), seen["agent"].as_str(), seen["purpose"].as_str()), (Some("sign"), Some("claude"), Some("動作の確認")));
+            assert_eq!(seen["origin"], "https://github.com");
+            assert_eq!(asked.join().unwrap(), allow);
+        }
+
+        // 復旧の備えも預かり、新しいパソコンへ戻せる。
+        eventually("the recovery data", || (call::<String>(&main, "recovery_state", json!({})).unwrap() == "ready").then_some(()));
+        eventually("the backup", || root.join("desk/approver/recovery-guard-backup.meta").is_file().then_some(()));
+        let (_new_app, new) = device(&root.join("new"));
+        let offer: Value = call(&new, "restore_phone_start", json!({})).unwrap();
+        call::<()>(&desk, "approver_join", json!({ "code": offer["code"] })).unwrap();
+        let sas = approver(&desk)["restore"]["sas"].as_str().unwrap().to_owned();
+        assert_eq!(call::<Value>(&new, "restore_phone_status", json!({})).unwrap()["sas"], sas.as_str());
+        call::<()>(&desk, "approver_restore_send", json!({})).unwrap();
+        eventually("the shares", || (call::<Value>(&new, "restore_phone_status", json!({})).unwrap()["received"] == true).then_some(()));
+        call::<Value>(&new, "restore_from_phone", json!({})).unwrap();
+        let id = call::<Vec<Value>>(&new, "list_items", json!({})).unwrap()[0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(call::<(String, String)>(&new, "reveal_item", json!({ "id": id })).unwrap().0, "hunter2");
+        // 以後は、新しいパソコンの承認をする。
+        eventually("the new computer", || (approver(&desk)["link"] == "paired" && approver(&desk)["restore"].is_null()).then_some(()));
+        call::<()>(&desk, "approver_leave", json!({})).unwrap();
+        assert_eq!(approver(&desk)["link"], "none");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 鍵を 2 台のパソコンに分け、無人のパソコンの AI のログインを、もう 1 台で許可する。
+    #[test]
+    fn another_computer_can_hold_half_of_the_key() {
+        use agent_gateway::Host;
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
+            return;
+        }
+        let root = std::path::PathBuf::from(format!("/tmp/nh-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (app, main) = device(&root.join("main"));
+        let (_desk_app, desk) = device(&root.join("desk"));
+        let split = |w: &WebviewWindow<MockRuntime>| call::<Value>(w, "approver_status", json!({})).unwrap()["split"].clone();
+
+        call::<()>(&main, "shared_start", json!({ "unattended": true })).unwrap();
+        // 同じパソコンの承認役とは組めない（鍵が 1 台にそろってしまう）。
+        call::<()>(&main, "approver_split_start", json!({})).unwrap();
+        let own = split(&main)["code"].clone();
+        assert!(call::<String>(&main, "shared_propose", json!({ "codes": [own] })).unwrap_err().contains("自身"));
+        call::<()>(&main, "approver_split_cancel", json!({})).unwrap();
+        assert!(split(&main).is_null());
+
+        call::<()>(&desk, "approver_split_start", json!({})).unwrap();
+        let fingerprint: String = call(&main, "shared_propose", json!({ "codes": [split(&desk)["code"]] })).unwrap();
+        assert_eq!(split(&desk)["proposal"], fingerprint.as_str());
+        call::<()>(&desk, "approver_split_answer", json!({ "accept": true })).unwrap();
+        call::<Value>(&main, "shared_create", json!({})).unwrap();
+        eventually("the keys", || (split(&desk)["ready"] == true).then_some(()));
+        assert!(call::<()>(&desk, "approver_split_cancel", json!({})).is_err());
+
+        let form = json!({ "title": "GitHub", "username": "octo", "url": "https://github.com", "password": "hunter2", "notes": "" });
+        call::<()>(&main, "save_item", json!({ "id": null, "form": form })).unwrap();
+        // 題名は、承認する側が自分で持つ一覧から出す。
+        call::<()>(&desk, "approver_split_unlock", json!({})).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+
+        let host = agent::AppHost::new(app.handle().clone());
+        assert!(matches!(host.state(), agent_gateway::VaultState::Unlocked));
+        let item = host.items().unwrap().remove(0);
+        for allow in [false, true] {
+            let answer = std::thread::scope(|scope| {
+                let asked = scope.spawn(|| host.approve("claude", "", "https://github.com", &item));
+                let seen = answer_remote(&desk, allow);
+                assert_eq!((seen["way"].as_str(), seen["kind"].as_str(), seen["origin"].as_str()), (Some("share"), Some("agent_fill"), Some("https://github.com")));
+                asked.join().unwrap()
+            });
+            assert_eq!(answer, if allow { agent_gateway::Answer::Allowed } else { agent_gateway::Answer::Denied });
+            assert_eq!(host.password(&item).as_deref(), allow.then_some("hunter2"));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

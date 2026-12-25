@@ -4,15 +4,19 @@
 //! Vault の中身を見せる・利用者に許可を求める・記録を残す、の 3 つを受け持つ。
 
 use std::io::Write;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_gateway::{Answer, Host, Item, Record, VaultState};
+use agent_gateway::{Answer, Host, Item, NewLogin, Record, VaultState};
 use browser_protocol::{Request, Response};
+use rand_core::OsRng;
 use tauri::{AppHandle, Manager, Runtime};
+use vault_core::ItemInput;
+use zeroize::Zeroizing;
 
 use crate::bridge::ItemSource;
-use crate::{link, passkey_request, show_main, AppState, DeviceVault, APPROVAL_TIMEOUT};
+use crate::{backup_now, fetch_missing_icons, link, passkey_request, show_main, with_vault, AppState, DeviceVault, APPROVAL_TIMEOUT};
 
 /// 記録の置き場（データ置き場の中）。1 行に 1 件。認証情報は入らない。
 const LOG_NAME: &str = "agent-log.jsonl";
@@ -37,6 +41,30 @@ pub struct AppHost<R: Runtime> {
     app: AppHandle<R>,
     /// 分散 Vault で、端末の確認を通して開いた秘密。パスワードと確認コードを 1 回ずつ渡したら消える。
     held: Mutex<Option<Held>>,
+    /// 分散 Vault で、端末に確認を頼むために先に保存した、新しいログイン情報の項目 ID。
+    prepared: Mutex<Option<String>>,
+}
+
+/// 新しいアカウントの、保存する項目。
+fn new_item(login: &NewLogin) -> ItemInput {
+    ItemInput {
+        title: login.title.clone(),
+        username: login.username.clone(),
+        url: login.url.clone(),
+        password: login.password.to_string(),
+        notes: String::new(),
+        totp: String::new(),
+    }
+}
+
+/// パスワードを作り直した項目。サイトが前のものを受け付けていたときに備えて、前のパスワードをメモに残す。
+fn renewed(login: &NewLogin, notes: &str, totp: &str, old: &str) -> ItemInput {
+    let label = i18n::tr!("以前のパスワード", "Previous password");
+    let notes = Zeroizing::new(if notes.is_empty() { format!("{label}: {old}") } else { format!("{notes}\n{label}: {old}") });
+    let mut input = new_item(login);
+    input.notes = notes.to_string();
+    input.totp = totp.to_owned();
+    input
 }
 
 fn now() -> u64 {
@@ -45,7 +73,7 @@ fn now() -> u64 {
 
 impl<R: Runtime> AppHost<R> {
     pub fn new(app: AppHandle<R>) -> Self {
-        Self { app, held: Mutex::new(None) }
+        Self { app, held: Mutex::new(None), prepared: Mutex::new(None) }
     }
 
     /// 利用者の確認を求める端末がいる分散 Vault。この構成では、その端末での確認が許可になる
@@ -65,6 +93,27 @@ impl<R: Runtime> AppHost<R> {
             *held = None;
         }
         (!value.is_empty()).then_some(value)
+    }
+
+    /// この端末の画面か、登録した端末で、エージェントの依頼を許すか聞く。
+    #[allow(clippy::too_many_arguments)]
+    fn ask_user(&self, kind: &'static str, agent: &str, purpose: &str, origin: &str, id: Option<&str>, title: &str, username: &str) -> Answer {
+        let state = self.app.state::<AppState>();
+        match state.device_guard() {
+            // 端末が登録されていれば、画面の確認では許可しない。端末の署名だけが許可になる。
+            Some(link) if link.approve(link::agent_operation(kind, agent, purpose, origin, id, title, username)) => Answer::Allowed,
+            Some(_) => Answer::Denied,
+            None => {
+                let app = self.app.clone();
+                let notify = move || show_main(&app);
+                match state.approvals.request_outcome(kind, agent, purpose, origin, title, username, APPROVAL_TIMEOUT, notify) {
+                    crate::approval::Outcome::Allowed => Answer::Allowed,
+                    crate::approval::Outcome::Denied => Answer::Denied,
+                    crate::approval::Outcome::NoAnswer => Answer::NoAnswer,
+                    crate::approval::Outcome::Busy => Answer::Busy,
+                }
+            }
+        }
     }
 
     /// 項目の出どころ（単独の Vault か分散 Vault）を選んで処理する。`touch` は、利用者の操作として数えるか。
@@ -135,20 +184,75 @@ impl<R: Runtime> Host for AppHost<R> {
                 opened.map(|opened| Held { item_id: item.id.clone(), opened, at: Instant::now() });
             return answer(approved);
         }
-        let state = self.app.state::<AppState>();
-        match state.device_guard() {
-            // 端末が登録されていれば、画面の確認では許可しない。端末の署名だけが許可になる。
-            Some(link) => answer(link.approve(link::agent_operation("agent_fill", agent, purpose, origin, Some(&item.id), &item.title, &item.username))),
-            None => {
-                let app = self.app.clone();
-                let notify = move || show_main(&app);
-                match state.approvals.request_outcome("agent_fill", agent, purpose, origin, &item.title, &item.username, APPROVAL_TIMEOUT, notify) {
-                    crate::approval::Outcome::Allowed => Answer::Allowed,
-                    crate::approval::Outcome::Denied => Answer::Denied,
-                    crate::approval::Outcome::NoAnswer => Answer::NoAnswer,
-                    crate::approval::Outcome::Busy => Answer::Busy,
-                }
+        self.ask_user("agent_fill", agent, purpose, origin, Some(&item.id), &item.title, &item.username)
+    }
+
+    fn approve_sign_up(&self, agent: &str, purpose: &str, origin: &str, login: &NewLogin, id: Option<&str>) -> Answer {
+        let Some(shared) = self.confirming() else {
+            return self.ask_user("agent_signup", agent, purpose, origin, id, &login.title, &login.username);
+        };
+        // 端末に確認を頼めるのは「項目を開くこと」だけ。新しい項目を先に保存して、それを開いてよいか聞く。
+        // 断られたら消す。
+        let (item, added) = match id {
+            Some(id) => (id.to_owned(), false),
+            None => match shared.save_item(None, &new_item(login)) {
+                Ok(id) => (id, true),
+                Err(_) => return Answer::Denied,
+            },
+        };
+        let purpose = sync_engine::Purpose { kind: "agent_signup".into(), agent: agent.into(), origin: origin.into(), note: purpose.into() };
+        let allowed = shared.open(&item, Some(&purpose), true).is_ok();
+        if added {
+            if allowed {
+                *self.prepared.lock().unwrap_or_else(|e| e.into_inner()) = Some(item);
+            } else {
+                let _ = shared.delete_item(&item);
             }
+        }
+        if allowed { Answer::Allowed } else { Answer::Denied }
+    }
+
+    fn save_login(&self, login: &NewLogin, id: Option<&str>) -> Option<String> {
+        let state = self.app.state::<AppState>();
+        let state: &AppState = &state;
+        if let Some(shared) = state.shared_ready() {
+            let prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner()).take();
+            return match (id, &login.replaced) {
+                (None, _) => prepared.or_else(|| shared.save_item(None, &new_item(login)).ok()),
+                // 同じパスワードでのやり直し。書き換えるものがない。
+                (Some(id), None) => Some(id.to_owned()),
+                (Some(id), Some(old)) => {
+                    let opened = shared.open(id, None, false).ok()?;
+                    shared.save_item(Some(id), &renewed(login, &opened.notes, &opened.totp, old)).ok()
+                }
+            };
+        }
+        let saved = with_vault(state, |v| match (id, &login.replaced) {
+            (None, _) => v.add(&new_item(login), &mut OsRng),
+            (Some(id), None) => Ok(id.to_owned()),
+            (Some(id), Some(old)) => {
+                let input = {
+                    let now = v.reveal(id)?;
+                    renewed(login, &now.notes, &now.totp, old)
+                };
+                v.update(id, &input, &mut OsRng).map(|()| id.to_owned())
+            }
+        })
+        .ok()?;
+        state.items_rev.fetch_add(1, Ordering::SeqCst);
+        backup_now(state);
+        fetch_missing_icons(&self.app);
+        Some(saved)
+    }
+
+    fn discard_login(&self, id: &str) {
+        let state = self.app.state::<AppState>();
+        let state: &AppState = &state;
+        if let Some(shared) = state.shared_ready() {
+            let _ = shared.delete_item(id);
+        } else if with_vault(state, |v| v.delete(id)).is_ok() {
+            state.items_rev.fetch_add(1, Ordering::SeqCst);
+            backup_now(state);
         }
     }
 

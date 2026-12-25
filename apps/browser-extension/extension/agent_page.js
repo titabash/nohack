@@ -81,11 +81,113 @@ const nohackPage = (() => {
   };
   const mismatch = (found) => (found.step === "no_field" ? "no_field" : "changed");
 
+  // ---- 登録フォーム（新しいパスワード） ----
+
+  const SIGN_UP = /sign.?up|regist|create|join|get started|登録|新規|作成|入会|はじめる|始める/i;
+  const SIGN_IN = /sign.?in|log.?in|ログイン|サインイン/i;
+  // ほかのサービスのアカウントで登録するボタン。
+  const ELSEWHERE = /google|apple|facebook|github|gitlab|microsoft|twitter|\bline\b|yahoo|passkey|パスキー/i;
+  const deep = (root, selector) => {
+    const found = [...root.querySelectorAll(selector)];
+    for (const el of root.querySelectorAll("*")) if (el.shadowRoot) found.push(...deep(el.shadowRoot, selector));
+    return found;
+  };
+  const label = (el) => `${el.textContent ?? ""} ${el.value ?? ""} ${el.getAttribute("aria-label") ?? ""}`;
+  const drawn = (el) => el.getBoundingClientRect().width > 0 && getComputedStyle(el).visibility !== "hidden";
+  // 登録を送信するボタン。まだ押せない（disabled の）ものも含む。
+  const submitter = (form) => {
+    const all = deep(document, "button, input[type=submit]").filter((el) => (el.form ?? null) === form && drawn(el) && !ELSEWHERE.test(label(el)));
+    const submits = all.filter((el) => el.type === "submit");
+    return submits.find((el) => SIGN_UP.test(label(el))) ?? (form && submits[0]) ?? all.find((el) => SIGN_UP.test(label(el))) ?? null;
+  };
+
+  // 新しいパスワードを決める欄（確認用を含めて 1〜2 個）のあるフォーム。
+  // ログインやパスワード変更のフォームと、どれか決められないページでは null。
+  const findNew = () => {
+    const all = inputs(document).filter(visible);
+    const groups = new Map();
+    for (const el of all.filter((el) => (kind(el) === "password" || el.autocomplete === "new-password") && !isCode(el))) {
+      const form = el.form ?? null;
+      groups.set(form, [...(groups.get(form) ?? []), el]);
+    }
+    const found = [];
+    for (const [form, fields] of groups) {
+      const marked = fields.filter((el) => el.autocomplete === "new-password");
+      // いまのパスワードも聞いているのは、変更の画面。
+      if (fields.length > 2 || fields.some((el) => el.autocomplete === "current-password")) continue;
+      if (marked.length === 1 && fields.length === 2 && fields[0] !== marked[0]) continue;
+      const button = submitter(form);
+      const says = button ? label(button) : "";
+      const signsUp = SIGN_UP.test(says);
+      // 印のない欄が 1 つで、ボタンが「ログイン」なら、ログイン画面。
+      if (!marked.length && fields.length === 1 && !signsUp && SIGN_IN.test(says)) continue;
+      found.push({ form, fields, button, score: (marked.length ? 2 : fields.length - 1) + (signsUp ? 1 : 0) });
+    }
+    found.sort((a, b) => b.score - a.score);
+    if (!found.length || found[1]?.score === found[0].score) return null;
+    const names = all.filter((el) => isName(el) && (el.form ?? null) === found[0].form && !isCode(el) && !found[0].fields.includes(el));
+    return { ...found[0], names };
+  };
+
+  // ユーザー名を入れる欄と、すでに入っている値を確かめる。空の欄だけを埋める。
+  const nameFields = (names, username) => {
+    const same = (el) => el.value.trim().toLowerCase() === username.toLowerCase();
+    const mail = username.includes("@");
+    const wanted = names.filter((el) =>
+      mail
+        ? kind(el) === "email" || el.autocomplete === "email" || el.autocomplete === "username" || /e.?mail|メール/i.test(hint(el))
+        : kind(el) !== "email" && el.autocomplete !== "email" && (el.autocomplete === "username" || /user.?(name|id)|login|account|ユーザー|\bid\b/i.test(hint(el))),
+    );
+    // メールアドレスのほかに、表示用のユーザー名を決めるサイトがある。その欄に別の値が入っていても、食い違いではない。
+    const strict = mail ? wanted.filter((el) => kind(el) === "email" || el.autocomplete === "email" || /e.?mail|メール/i.test(hint(el))) : wanted;
+    const check = strict.length ? strict : wanted;
+    if (check.some((el) => el.value.trim() && !same(el))) return { conflict: true, empty: [] };
+    return { conflict: false, empty: check.filter((el) => !el.value.trim()) };
+  };
+
+  // `username` のアカウントを作れる状態か: "ready" | "incomplete"（必須の欄が空いている）| "other_username" | "no_field"。
+  const locateNew = (username) => {
+    const found = findNew();
+    if (!found) return { state: "no_field" };
+    const { form, fields, names } = found;
+    const limits = (key) => fields.map((el) => el[key]).filter((n) => n > 0);
+    const [min, max] = [limits("minLength"), limits("maxLength")];
+    const hints = {
+      min: min.length ? Math.max(...min) : null,
+      max: max.length ? Math.min(...max) : null,
+      rules: fields.map((el) => el.getAttribute("passwordrules")).find(Boolean) ?? "",
+    };
+    const { conflict, empty } = nameFields(names, username);
+    if (conflict) return { state: "other_username", hints };
+    // 残りの必須の欄（名前、規約への同意など）は、頼む側が先に埋めておく。
+    const left = form && !form.noValidate ? [...form.elements].filter((el) => el.willValidate && !el.validity.valid && !fields.includes(el) && !empty.includes(el)) : [];
+    return { state: left.length ? "incomplete" : "ready", hints };
+  };
+
+  const focused = () => {
+    let el = document.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    return el;
+  };
+
+  // 登録フォームを送信する。欄の検査を通らないときや、ボタンが押せないときは送信しない。
+  const submitNew = () => {
+    const found = findNew();
+    if (!found) return "not_submitted";
+    const { form, button } = found;
+    if (form && !form.noValidate && [...form.elements].some((el) => el.willValidate && !el.validity.valid)) return "not_submitted";
+    if (button?.disabled || button?.getAttribute("aria-disabled") === "true") return "not_submitted";
+    if (button) button.click();
+    else if (form) form.requestSubmit();
+    else return "not_submitted";
+    return "submitted";
+  };
+
   // 入力した秘密（パスワード・確認コード）を欄から消す。見えている欄に残っていたら真（送信できていない）。
   const wipe = () => {
     let left = false;
     for (const el of inputs(document)) {
-      const secret = kind(el) === "password" || el.autocomplete === "current-password" || el.maxLength === 1 || isCode(el);
+      const secret = kind(el) === "password" || el.autocomplete === "current-password" || el.autocomplete === "new-password" || el.maxLength === 1 || isCode(el);
       if (!secret) continue;
       if (el.value) {
         if (visible(el)) left = true;
@@ -100,6 +202,42 @@ const nohackPage = (() => {
   return {
     locate: () => find().step,
     wipe,
+    locateNew,
+    submitNew,
+
+    // 拡張が使う。登録フォームのユーザー名（空いていれば）と、新しいパスワードを入れる。送信は submitNew。
+    fillNew: (username, password) => {
+      const { state } = locateNew(username);
+      if (state !== "ready") return state;
+      const { fields, names } = findNew();
+      for (const el of nameFields(names, username).empty) set(el, username);
+      for (const el of fields) {
+        el.focus();
+        set(el, password);
+      }
+      focused()?.blur();
+      return "filled";
+    },
+
+    // デバッグ接続が使う。ユーザー名を入れ、`index` 番目のパスワード欄にカーソルを置く。パスワードは渡さない。
+    prepareNew: (username, index) => {
+      if (index === 0) {
+        const { state } = locateNew(username);
+        if (state !== "ready") return { state };
+      }
+      const found = findNew();
+      const target = found?.fields[index];
+      if (!target) return { state: "no_field" };
+      if (index === 0) for (const el of nameFields(found.names, username).empty) set(el, username);
+      target.focus();
+      target.select();
+      return { state: focused() === target ? "typing" : "no_field", fields: found.fields.length };
+    },
+    // 欄から離れたときに検査するサイトのために、カーソルを外す。
+    leave: () => {
+      focused()?.blur();
+      return true;
+    },
 
     // 拡張が使う。すべてここで入力して、送信まで行う。
     fill: (step, values, submit) => {
@@ -143,6 +281,6 @@ const nohackPage = (() => {
     },
 
     // カーソルのある欄に何文字入っているか。中身は返さない。
-    check: () => (document.activeElement instanceof HTMLInputElement ? document.activeElement.value.length : -1),
+    check: () => (focused() instanceof HTMLInputElement ? focused().value.length : -1),
   };
 })();

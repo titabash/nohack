@@ -13,7 +13,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use browser_protocol::{web_origin, AgentPage, ErrorCode, Request, Response};
+use browser_protocol::{web_origin, AgentPage, ErrorCode, PasswordHints, Request, Response};
 
 use crate::Step;
 use serde_json::{json, Value};
@@ -25,6 +25,8 @@ const ARRIVE: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(250);
 /// エージェントのページに入力したあと、送信が効くのを待つ、いちばん長い時間。過ぎたら、欄の中身を消す。
 const BEFORE_WIPE: Duration = Duration::from_secs(3);
+/// 登録の送信のあと、欄を消してから、さらにページが進むのを待つ時間（アカウントの作成は時間がかかることがある）。
+const AFTER_WIPE: Duration = Duration::from_secs(8);
 /// 欄が見えているページを、落ち着いたと見なすまでの時間。
 const SETTLED: Duration = Duration::from_millis(600);
 /// 欄のないページを、ログインが済んだと見なすまでの時間。読み込み直したページと、同じ読み込みのままのページ。
@@ -222,6 +224,11 @@ fn page_call(call: &str) -> String {
     format!("(() => {{ {PAGE_JS}\nreturn JSON.stringify(nohackPage.{call}); }})()")
 }
 
+/// スクリプトに埋め込む文字列。
+fn quoted(text: &str) -> Result<String, ErrorCode> {
+    serde_json::to_string(text).map_err(|_| ErrorCode::BadRequest)
+}
+
 pub struct CdpPage {
     socket: WebSocket<TcpStream>,
     next: u64,
@@ -296,6 +303,131 @@ impl CdpPage {
         // 欄のあるページがない。利用者に許可を求めずに断る。
         let (page, origin, step, _) = found.pop().ok_or(ErrorCode::NoField)?;
         Ok((page, origin, step))
+    }
+
+    /// 登録フォームを開いているページにつなぐ。ページの場所と、パスワード欄の決まりも返す。
+    /// `target` を省くと、登録フォームのあるページを探す。1 つならそれ。複数なら、候補を返す。
+    pub fn open_sign_up(endpoint: Option<&str>, target: Option<&str>, username: &str) -> Result<(Self, String, PasswordHints), OpenError> {
+        if target.is_some_and(|t| !t.is_empty()) {
+            let mut page = Self::open(endpoint, target)?;
+            let (origin, state, hints) = page.locate_new(username)?;
+            crate::sign_up::readiness(&state)?;
+            return Ok((page, origin, hints));
+        }
+        let pages = web_pages(&browsers(endpoint)?);
+        if pages.is_empty() {
+            return Err(ErrorCode::NoBrowser.into());
+        }
+        let mut found = Vec::new();
+        for (host, port, listed) in pages {
+            let Ok(mut page) = Self::attach(&host, port, &listed.id) else { continue };
+            match page.locate_new(username) {
+                Ok((origin, state, hints)) if state != "no_field" => found.push((page, origin, state, hints, listed)),
+                _ => {}
+            }
+        }
+        if found.len() > 1 {
+            return Err(choose(found.into_iter().map(|(.., listed)| listed).collect()));
+        }
+        let (page, origin, state, hints, _) = found.pop().ok_or(ErrorCode::NoField)?;
+        crate::sign_up::readiness(&state)?;
+        Ok((page, origin, hints))
+    }
+
+    /// いまのページの登録フォーム: 場所、様子、パスワード欄の決まり。
+    fn locate_new(&mut self, username: &str) -> Result<(String, String, PasswordHints), ErrorCode> {
+        let (id, loader, origin) = self.top_frame()?;
+        let context = self.isolated_world(&id)?;
+        let seen = self.page(context, &format!("locateNew({})", quoted(username)?))?;
+        self.frame = Some((id, loader));
+        let hints = serde_json::from_value(seen["hints"].clone()).unwrap_or_default();
+        Ok((origin, seen["state"].as_str().unwrap_or("no_field").to_owned(), hints))
+    }
+
+    /// 登録の送信のあと、ページが先へ進んだか。別のページになったか、フォームが消えたら真。
+    /// 読み込み直したページにまだフォームがあるのは、サイトが受け付けなかったとき。
+    fn moved_on(&mut self, username: &str, before: &(String, String), wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        let mut settled = 0;
+        while Instant::now() < deadline {
+            std::thread::sleep(POLL);
+            let now = (|| {
+                let (id, loader, url) = self.frame().ok()?;
+                let same = (id.clone(), loader) == *before;
+                if web_origin(&url).is_none() {
+                    return Some((same, false));
+                }
+                let context = self.isolated_world(&id).ok()?;
+                if self.evaluate(context, "document.readyState").ok()?.as_str() != Some("complete") {
+                    return None;
+                }
+                let seen = self.page(context, &format!("locateNew({})", quoted(username).ok()?)).ok()?;
+                Some((same, seen["state"] != "no_field"))
+            })();
+            match now {
+                Some((same, form)) if !(same && form) => {
+                    settled += 1;
+                    if settled >= 3 {
+                        return !form;
+                    }
+                }
+                _ => settled = 0,
+            }
+        }
+        false
+    }
+
+    /// 登録フォームにユーザー名と新しいパスワードを入れて、送信する。送信できたら真。
+    fn type_new(&mut self, origin: &str, username: &str, password: &str) -> Result<bool, ErrorCode> {
+        // 許可を待つ間に、ページが切り替わっていないか確かめる。
+        let (id, loader, now) = self.top_frame()?;
+        if self.frame.as_ref() != Some(&(id.clone(), loader)) || now != origin {
+            return Err(ErrorCode::Navigated);
+        }
+        self.call("Page.bringToFront", json!({}))?;
+        let context = self.isolated_world(&id)?;
+        let name = quoted(username)?;
+        let mut index = 0;
+        loop {
+            let state = self.page(context, &format!("prepareNew({name}, {index})"))?;
+            if state["state"] != "typing" {
+                return Err(crate::sign_up::readiness(state["state"].as_str().unwrap_or("")).err().unwrap_or(ErrorCode::NoField));
+            }
+            self.call("Input.insertText", json!({ "text": password }))?;
+            if self.page(context, "check()")?.as_i64() != Some(password.encode_utf16().count() as i64) {
+                return Err(ErrorCode::NoField);
+            }
+            index += 1;
+            if index >= state["fields"].as_u64().unwrap_or(1) {
+                break;
+            }
+        }
+        self.page(context, "leave()")?;
+        // サイトの検査が済んで、ボタンが押せるようになるのを待つ。
+        for _ in 0..6 {
+            std::thread::sleep(POLL);
+            match self.page(context, "submitNew()") {
+                Ok(sent) if sent == "submitted" => return Ok(true),
+                Ok(_) => {}
+                // 押した途端にページが移ると、答えが届かない。もう一度は送信しない。
+                Err(_) => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
+    /// 見えている欄から秘密を消す。移動の途中では読めないことがあるので、少しの間やり直す。
+    /// 消す前に残っていたかと、消したページ（読めなければ None）を返す。
+    fn clear(&mut self) -> Option<(bool, (String, String))> {
+        for _ in 0..8 {
+            if let Ok((id, loader, _)) = self.frame() {
+                if let Ok(left) = self.isolated_world(&id).and_then(|context| self.page(context, "wipe()")) {
+                    return Some((left.as_bool() == Some(true), (id, loader)));
+                }
+            }
+            std::thread::sleep(POLL);
+        }
+        None
     }
 
     /// ID で指したページにつなぐ。
@@ -667,17 +799,20 @@ impl super::Page for CdpPage {
                 break;
             }
         }
-        // 移動の途中では読めないことがあるので、少しの間やり直す。
-        for _ in 0..8 {
-            if let Ok((id, loader, _)) = self.frame() {
-                let same = (id.clone(), loader) == before;
-                if let Ok(left) = self.isolated_world(&id).and_then(|context| self.page(context, "wipe()")) {
-                    return same && left.as_bool() == Some(true);
-                }
-            }
-            std::thread::sleep(POLL);
+        self.clear().is_some_and(|(left, page)| left && page == before)
+    }
+
+    fn fill_new(&mut self, origin: &str, username: &str, password: &str) -> Result<String, ErrorCode> {
+        let before = self.frame.clone().ok_or(ErrorCode::NoBrowser)?;
+        let sent = self.type_new(origin, username, password);
+        let moved = matches!(sent, Ok(true)) && self.moved_on(username, &before, BEFORE_WIPE);
+        // どう終わっても、エージェントのページに新しいパスワードを残さない。
+        self.clear();
+        if !sent? {
+            return Ok("not_submitted".into());
         }
-        false
+        let moved = moved || self.moved_on(username, &before, AFTER_WIPE);
+        Ok(if moved { "submitted" } else { "still_here" }.into())
     }
 }
 

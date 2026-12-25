@@ -257,9 +257,78 @@ async function finish(job) {
   );
 }
 
+// 登録フォームのあるタブを決める。決め方は locate と同じ。
+async function locateNew({ username }) {
+  if (typeof username !== "string") return {};
+  const look = (id) => ask(id, { type: "nohack_locate_new", username });
+  const isForm = (seen) => typeof seen?.state === "string" && seen.state !== "no_field";
+  const answer = (id, seen) => ({ origin: seen.origin, tab: id, outcome: seen.state, hints: seen.hints });
+  const [front] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const here = front ? await look(front.id) : null;
+  if (isForm(here)) return answer(front.id, here);
+  const found = [];
+  for (const tab of await chrome.tabs.query({})) {
+    if (tab.id === front?.id) continue;
+    const there = await look(tab.id);
+    if (isForm(there)) found.push(answer(tab.id, there));
+  }
+  if (found.length === 1) return found[0];
+  return here ? { origin: here.origin, tab: front.id, outcome: "no_field" } : {};
+}
+
+// 登録フォームが先へ進むのを待つ。別のページになったか、フォームが消えたら真。
+// 読み込み直したページにまだフォームがあるのは、サイトが受け付けなかったとき。
+async function movedOn(job, before, ms) {
+  const deadline = Date.now() + ms;
+  let settled = 0;
+  while (Date.now() < deadline) {
+    await sleep(250);
+    const seen = await ask(job.tab, { type: "nohack_locate_new", username: job.username });
+    if (!seen?.ready) {
+      settled = 0;
+      continue;
+    }
+    const form = seen.state !== "no_field";
+    if (form && seen.doc === before.doc) {
+      settled = 0;
+      continue;
+    }
+    settled += 1;
+    if (settled >= 3) return !form;
+  }
+  return false;
+}
+
+// 登録フォームに新しいパスワードを入れて送信し、欄に残ったものを消す。
+async function fillNew(job) {
+  const before = await ask(job.tab, { type: "nohack_locate_new", username: job.username });
+  if (!before) return "navigated";
+  const filled = await ask(job.tab, { type: "nohack_fill_new", origin: job.origin, username: job.username, password: job.password });
+  if (filled !== "filled") return typeof filled === "string" ? filled : "navigated";
+  // サイトの検査が済んで、ボタンが押せるようになるのを待つ。
+  let sent = null;
+  for (let attempt = 0; attempt < 6 && sent !== "submitted"; attempt += 1) {
+    await sleep(250);
+    sent = await ask(job.tab, { type: "nohack_submit_new" });
+    // 答えが届かないのは、送信でページが移ったとき。もう一度は送信しない。
+    if (sent === null) break;
+  }
+  const submitted = sent !== "not_submitted";
+  let moved = submitted && (await movedOn(job, before, 3000));
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    if (typeof (await ask(job.tab, { type: "nohack_wipe" })) === "boolean") break;
+    await sleep(250);
+  }
+  if (!submitted) return "not_submitted";
+  moved ||= await movedOn(job, before, 8000);
+  return moved ? "submitted" : "still_here";
+}
+
 async function agentJob(job) {
   const result = { type: "agent_result", job: job.job };
   if (job.action === "locate") return { ...result, ...(await locate()) };
+  if (job.action === "locate_new") return { ...result, ...(await locateNew(job)) };
+  if (job.action === "fill_new" && Number.isInteger(job.tab) && typeof job.password === "string") return { ...result, outcome: await fillNew(job) };
   if (Number.isInteger(job.tab)) {
     if (job.action === "isolate" && typeof job.origin === "string") return { ...result, ...(await isolate(job)) };
     if (job.action === "settle") return { ...result, ...(await settle(job)) };

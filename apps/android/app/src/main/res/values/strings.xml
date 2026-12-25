@@ -80,7 +80,7 @@
     <string name="guard_updated">Last updated: %1$s</string>
     <string name="guard_no_backup">The vault backup hasn\'t arrived yet.</string>
     <string name="restore_entry">Restore to a new computer</string>
-    <string name="restore_entry_text">If you lose your computer, choose \"Restore from phone\" in NoHack on the new computer and scan the QR code it shows from here.</string>
+    <string name="restore_entry_text">If you lose your computer, choose \"Restore from a registered device\" in NoHack on the new computer, then scan its QR code or paste its code.</string>
     <string name="restore_title">Restore your computer</string>
     <string name="restore_joining">Connecting to your computer</string>
     <string name="restore_same_number">Is this the same number as on your computer\'s screen?</string>
@@ -160,13 +160,15 @@
     <!-- パソコンの承認 -->
     <string name="approvals_title">Computer approvals</string>
     <string name="scan_pc_qr">Scan your computer\'s QR code</string>
-    <string name="scan_pc_qr_hint">Fit the QR code shown by NoHack on your computer (register a phone, or restore from a phone) inside the frame</string>
+    <string name="scan_pc_qr_hint">Fit the QR code shown by NoHack on your computer (add a device, or restore from a registered device) inside the frame</string>
     <string name="wrong_pair_qr">This isn\'t a QR code from NoHack on a computer</string>
     <string name="pending_count">Pending · %1$d</string>
     <string name="unpaired_title">Approve computer actions\non this device</string>
     <string name="unpaired_text">Approve sign-ins and more with your fingerprint or face.</string>
-    <string name="pair_step1">In NoHack on your computer, open Settings → Phone approval</string>
-    <string name="pair_step2">Scan the QR code with this device</string>
+    <string name="pair_step1">In NoHack on your computer, open Settings → Approval on another device</string>
+    <string name="pair_step2">Scan the QR code, or copy the code and paste it here</string>
+    <string name="paste_pc_code">Paste a code</string>
+    <string name="not_pc_code">That isn\'t a NoHack pairing code. Click Copy code on your computer first.</string>
     <string name="pair_step3">Check that both screens show the same 6-digit number</string>
     <string name="connecting_pc">Connecting to your computer…</string>
     <string name="check_number">Check the number</string>
@@ -210,6 +212,8 @@
     <string name="headline_admin">Change a setting?</string>
     <string name="headline_sign_in">Sign in?</string>
     <string name="headline_sign_in_site">Sign in to %1$s?</string>
+    <string name="headline_sign_up">Create an account?</string>
+    <string name="headline_sign_up_site">Create an account on %1$s?</string>
     <string name="headline_passkey_get">Sign in with a passkey?</string>
     <string name="headline_passkey_get_site">Sign in to %1$s with a passkey?</string>
     <string name="headline_passkey_create">Create a passkey?</string>

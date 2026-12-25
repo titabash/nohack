@@ -89,6 +89,22 @@ pub enum Request {
         #[serde(default)]
         purpose: String,
     },
+    /// AI エージェントの窓口からの依頼: いま開いている登録フォームで、新しいアカウントを作る。
+    /// パスワードはアプリが作り、Vault に保存してから入力して送信する。応答にパスワードは含めない。
+    AgentSignUp {
+        via: AgentBrowser,
+        /// 新しいアカウントのユーザー名（メールアドレスなど）。利用者がエージェントに伝えたもの。
+        username: String,
+        /// サイトが画面に書いているパスワードの決まり。省くと、入力欄の指定だけに合わせる。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_length: Option<u32>,
+        /// 使える記号。空の文字列なら、記号を使わない。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbols: Option<String>,
+        /// エージェントが申告した、何のためにアカウントを作るか。
+        #[serde(default)]
+        purpose: String,
+    },
     /// 拡張が、エージェントの依頼による作業を待つ。作業が来るか、しばらく経つと返る。
     AgentWait,
     /// 拡張が、作業の結果を返す。
@@ -100,7 +116,22 @@ pub enum Request {
         tab: Option<i64>,
         #[serde(default)]
         outcome: Option<String>,
+        /// 登録フォームのパスワード欄の決まり（"locate_new" の答え）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hints: Option<PasswordHints>,
     },
+}
+
+/// 登録フォームのパスワード欄に書かれている決まり。ページの申告。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordHints {
+    #[serde(default)]
+    pub min: Option<u32>,
+    #[serde(default)]
+    pub max: Option<u32>,
+    /// `passwordrules` 属性。
+    #[serde(default)]
+    pub rules: String,
 }
 
 /// エージェントが動かしているブラウザへの届き方。
@@ -156,6 +187,17 @@ fn invisible(c: char) -> bool {
             | '\u{2060}'..='\u{2069}'
             | '\u{E0000}'..='\u{E007F}'
     )
+}
+
+/// エージェントが伝えた、新しいアカウントのユーザー名の、最大の長さ（文字数）。
+pub const MAX_USERNAME_CHARS: usize = 254;
+
+/// 新しいアカウントのユーザー名を確かめる。承認の画面に出て、Vault に保存されるので、
+/// 空のもの・長すぎるもの・見えない文字や制御文字を含むものは受け付けない（黙って直すと、フォームの値と食い違う）。
+pub fn checked_username(name: &str) -> Option<String> {
+    let name = name.trim();
+    let fits = !name.is_empty() && name.chars().count() <= MAX_USERNAME_CHARS;
+    (fits && !name.chars().any(|c| c.is_control() || invisible(c))).then(|| name.to_owned())
 }
 
 /// エージェントが名乗った名前の、最大の長さ（文字数）。
@@ -253,6 +295,12 @@ pub enum ErrorCode {
     NoCode,
     /// 待っている間に、ページが別の場所へ移った。
     Navigated,
+    /// このサイトの、このユーザー名のログイン情報が、すでに保存されている。
+    AccountExists,
+    /// 登録フォームに、まだ埋まっていない必須の欄がある。
+    FormIncomplete,
+    /// 登録フォームに、頼まれたものと違うユーザー名（メールアドレス）が入っている。
+    OtherUsername,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +329,10 @@ pub enum Response {
     /// "still_asking"（同じものをもう一度求められた）| "needs_code"（確認コードを求められたが、設定が保存されていない）|
     /// "unknown"（送信はしたが、そのあとのページを読めなかった）。
     AgentSignedIn { origin: String, title: String, username: String, steps: Vec<String>, outcome: String },
+    /// エージェントの依頼で、登録フォームに新しいパスワードを入れて送信した。ログイン情報は保存してある。
+    /// `outcome` は "submitted"（ページが先へ進んだ）| "still_here"（送信したが、登録フォームがまだ出ている）|
+    /// "not_submitted"（送信できなかった）。
+    AgentSignedUp { origin: String, title: String, username: String, outcome: String },
     /// エージェントのページで、パスキーの依頼を受け付けている。`seconds` の間だけ。
     AgentWatching { origin: String, seconds: u64 },
     /// このページに使える項目が複数ある。エージェントが 1 つ選んで、もう一度頼む。

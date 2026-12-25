@@ -24,7 +24,7 @@ use vault_core::device_store::DeviceShareStore;
 use zeroize::Zeroizing;
 
 use crate::guard::Guard;
-use crate::{platform, MobileError, PROTECTION};
+use crate::{platform, DeviceOptions, MobileError};
 
 const SEED: &str = "approvalphoneseed";
 const MAC: &str = "approvalphonemac";
@@ -136,6 +136,7 @@ struct RestoreSession {
 #[derive(uniffi::Object)]
 pub struct ApprovalDevice {
     dir: PathBuf,
+    options: DeviceOptions,
     rt: tokio::runtime::Runtime,
     link: Mutex<Option<Arc<PhoneLink>>>,
     restore: Mutex<Option<RestoreSession>>,
@@ -153,7 +154,7 @@ fn link_error(e: LinkError) -> MobileError {
     failed(match e {
         LinkError::Unreachable => i18n::tr!("パソコンに接続できません。パソコンで NoHack が起動しているか確かめてください。", "Cannot reach your computer. Check that NoHack is running on it."),
         LinkError::Refused(Refusal::NotPaired) => i18n::tr!("この端末は パソコンに登録されていません（失効された可能性があります）。", "This device is not registered with your computer (it may have been revoked)."),
-        LinkError::Refused(Refusal::BadSecret | Refusal::NoSession) => i18n::tr!("この QR は使えません。パソコンで登録をやり直してください。", "This QR code cannot be used. Start the registration again on your computer."),
+        LinkError::Refused(Refusal::BadSecret | Refusal::NoSession) => i18n::tr!("この QR（コード）は使えません。パソコンで登録をやり直してください。", "This code cannot be used. Start the registration again on your computer."),
         LinkError::CommitmentMismatch => i18n::tr!(
             "パソコンからの応答が、読み取った QR と合いません。安全のため、登録を中止しました。パソコンの画面に出ている QR を直接読み取って、やり直してください。",
             "The reply from your computer does not match the QR code you scanned, so registration was stopped to keep you safe. Scan the QR code shown on your computer's screen directly and try again."
@@ -165,7 +166,7 @@ fn link_error(e: LinkError) -> MobileError {
 
 fn offer_error(e: OfferError) -> MobileError {
     failed(match e {
-        OfferError::NotAnOffer => i18n::tr!("これは NoHack のペアリングの QR ではありません。", "This is not a NoHack pairing QR code."),
+        OfferError::NotAnOffer => i18n::tr!("これは NoHack のペアリングのコードではありません。", "This is not a NoHack pairing code."),
         // 版が違う QR では、確認コードが合わないまま進めないように、ここで止めて更新を案内する。
         OfferError::Version => i18n::tr!(
             "この QR は、この端末のアプリとは版が合いません。パソコンとこの端末の両方で NoHack を最新版に更新してから、パソコンで登録をやり直してください。",
@@ -221,10 +222,11 @@ impl ApprovalDevice {
 
     /// 既定は n0 の公開リレーを使う。同じ LAN や検証では NOHACK_P2P=direct で直接接続だけにする
     /// （Mac のアプリと同じ指定）。
-    fn connectivity() -> Connectivity {
-        match std::env::var("NOHACK_P2P").as_deref() {
-            Ok("direct") => Connectivity::DirectOnly,
-            _ => Connectivity::PublicRelays,
+    fn connectivity(&self) -> Connectivity {
+        if self.options.direct_only || std::env::var("NOHACK_P2P").as_deref() == Ok("direct") {
+            Connectivity::DirectOnly
+        } else {
+            Connectivity::PublicRelays
         }
     }
 
@@ -236,7 +238,7 @@ impl ApprovalDevice {
         }
         let addr = self.mac_addr().ok_or_else(|| failed(i18n::tr!("パソコンとペアリングしていません。", "Not paired with a computer.")))?;
         let seed = self.seed()?;
-        let link = self.rt.block_on(PhoneLink::from_saved_addr(&seed, &addr, Self::connectivity())).map_err(link_error)?;
+        let link = self.rt.block_on(PhoneLink::from_saved_addr(&seed, &addr, self.connectivity())).map_err(link_error)?;
         let link = Arc::new(link);
         *slot = Some(Arc::clone(&link));
         Ok(link)
@@ -254,6 +256,9 @@ impl ApprovalDevice {
 
     /// OS の、同期される置き場所（iOS は iCloud キーチェーン、Android は Block Store）。
     fn synced_store(&self) -> Option<Box<dyn ShareStore>> {
+        if !self.options.synced_storage {
+            return None;
+        }
         #[cfg(test)]
         return self.cloud.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|c| Box::new(crate::cloud_store::BlockStoreShareStore(c)) as Box<dyn ShareStore>);
         #[cfg(not(test))]
@@ -345,11 +350,11 @@ impl ApprovalDevice {
     /// 復旧で新しいパソコンへ送るもの（Vault の識別子、断片、バックアップ）がそろっているか。
     /// `unseal` が偽なら、あるかどうかだけを確かめる（断片は読み出さない）。
     fn restore_material(&self, unseal: bool) -> Result<(String, Vec<Zeroizing<String>>, Vec<u8>), MobileError> {
-        let nothing = || failed(i18n::tr!("このスマートフォンは、パソコンの復旧の備えを預かっていません。", "This phone is not holding recovery data for a computer."));
+        let nothing = || failed(i18n::tr!("この端末は、パソコンの復旧の備えを預かっていません。", "This device is not holding recovery data for a computer."));
         let no_backup = || {
             failed(i18n::tr!(
-                "このスマートフォンには、パソコンのバックアップ（Vault のデータ）がありません。前のスマートフォンが手元にあれば、そちらで復旧してください。",
-                "This phone does not have your computer's backup (the vault data). If you still have your previous phone, restore from it instead."
+                "この端末には、パソコンのバックアップ（Vault のデータ）がありません。前に登録していた端末が手元にあれば、そちらで復旧してください。",
+                "This device does not have your computer's backup (the vault data). If you still have the device you used before, restore from it instead."
             ))
         };
         self.with_guard(|guard| {
@@ -367,17 +372,14 @@ impl ApprovalDevice {
     fn drop_restore(&self) {
         *self.restore_slot() = None;
     }
-}
 
-#[uniffi::export]
-impl ApprovalDevice {
-    #[uniffi::constructor]
-    pub fn new(data_dir: String) -> Result<Arc<Self>, MobileError> {
-        let dir = Path::new(&data_dir).to_owned();
-        std::fs::create_dir_all(&dir).map_err(|_| failed(i18n::tr!("データ置き場を作れません。", "Could not create the data folder.")))?;
+    /// 置き場所と、鍵の守り方などを指定して開く。パソコンのアプリが、承認する側として使うとき用。
+    pub fn open(dir: &Path, options: DeviceOptions) -> Result<Arc<Self>, MobileError> {
+        std::fs::create_dir_all(dir).map_err(|_| failed(i18n::tr!("データ置き場を作れません。", "Could not create the data folder.")))?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|_| failed(i18n::tr!("通信を始められません。", "Could not start the connection.")))?;
         Ok(Arc::new(Self {
-            dir,
+            dir: dir.to_owned(),
+            options,
             rt,
             link: Mutex::new(None),
             restore: Mutex::new(None),
@@ -385,6 +387,14 @@ impl ApprovalDevice {
             #[cfg(test)]
             cloud: Mutex::new(None),
         }))
+    }
+}
+
+#[uniffi::export]
+impl ApprovalDevice {
+    #[uniffi::constructor]
+    pub fn new(data_dir: String) -> Result<Arc<Self>, MobileError> {
+        Self::open(Path::new(&data_dir), DeviceOptions::default())
     }
 
     /// Mac とペアリング済みか（確認の完了は問わない。`pairing_phase` で確かめる）。
@@ -397,10 +407,10 @@ impl ApprovalDevice {
     pub fn begin_pairing(&self, code: String, device_name: String) -> Result<String, MobileError> {
         let offer = Offer::parse_checked(&code).map_err(offer_error)?;
         let provider = platform()?;
-        let key = provider.generate(KeyPurpose::Signing, PROTECTION).map_err(hw_error)?;
+        let key = provider.generate(KeyPurpose::Signing, self.options.protection).map_err(hw_error)?;
         let public = provider.public_key(&key).map_err(hw_error)?;
         let seed = self.seed()?;
-        let link = Arc::new(self.rt.block_on(PhoneLink::from_offer(&seed, &offer, Self::connectivity())).map_err(link_error)?);
+        let link = Arc::new(self.rt.block_on(PhoneLink::from_offer(&seed, &offer, self.connectivity())).map_err(link_error)?);
         let name: String = device_name.chars().filter(|c| !c.is_control()).take(64).collect();
         self.call(link.pair(&offer, &name, &public))?;
         let sas = link.sas(&offer, &public);
@@ -564,13 +574,13 @@ impl ApprovalDevice {
         // 送るものがなければ、パソコンに参加する前に止める。
         self.restore_material(false)?;
         let provider = platform()?;
-        let key = provider.generate(KeyPurpose::Signing, PROTECTION).map_err(hw_error)?;
+        let key = provider.generate(KeyPurpose::Signing, self.options.protection).map_err(hw_error)?;
         let public = provider.public_key(&key).map_err(hw_error)?;
         let seed = self.seed()?;
         // 同じ接続鍵の接続を 2 つ持たないように、前のパソコンへの接続は閉じる（要るときに、つなぎ直す）。
         self.drop_restore();
         *self.slot() = None;
-        let link = Arc::new(self.rt.block_on(PhoneLink::from_offer(&seed, &offer, Self::connectivity())).map_err(link_error)?);
+        let link = Arc::new(self.rt.block_on(PhoneLink::from_offer(&seed, &offer, self.connectivity())).map_err(link_error)?);
         let name: String = device_name.chars().filter(|c| !c.is_control()).take(64).collect();
         self.call(link.restore_join(&offer, &name, &public))?;
         let sas = link.restore_sas(&offer, &public);

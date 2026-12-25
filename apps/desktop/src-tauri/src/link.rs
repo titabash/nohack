@@ -338,13 +338,14 @@ pub fn use_operation(op: &str, origin: &str, item_id: Option<&str>, title: &str,
 }
 
 /// AI エージェントの依頼による操作。端末の画面に、エージェントの依頼であることが出る。
-/// `op` は "agent_fill"（ログイン情報の入力）| "passkey_create" | "passkey_get"。
+/// `op` は "agent_fill"（ログイン情報の入力）| "agent_signup"（アカウントの作成）| "passkey_create" | "passkey_get"。
 /// `purpose` は、エージェントが申告した作業の説明。H に含めるので、途中で差し替えられない。
 pub fn agent_operation(op: &str, agent: &str, purpose: &str, origin: &str, item_id: Option<&str>, title: &str, username: &str) -> Operation {
     let summary = if i18n::is_ja() {
         let what = match op {
             "passkey_create" => "のパスキーを作成",
             "passkey_get" => "のパスキーでログイン",
+            "agent_signup" => "のアカウントを作成（パスワードを作って保存し、登録フォームに入力）",
             _ => "でログイン（ユーザー名・パスワード・確認コードを入力）",
         };
         format!("AI エージェント（{agent}）の依頼: {origin} に {title}（{username}）{what}")
@@ -352,6 +353,7 @@ pub fn agent_operation(op: &str, agent: &str, purpose: &str, origin: &str, item_
         let what = match op {
             "passkey_create" => format!("create a passkey for {title} ({username}) on {origin}"),
             "passkey_get" => format!("sign in to {origin} with the passkey for {title} ({username})"),
+            "agent_signup" => format!("create an account for {username} on {origin}, saved as {title} — makes, saves and fills in a new password"),
             _ => format!("sign in to {origin} with {title} ({username}) — fills username, password and 2FA code"),
         };
         format!("Requested by AI agent \"{agent}\": {what}")

@@ -25,7 +25,7 @@ pub struct ApprovalView {
     pub site: String,
     pub title: String,
     pub username: String,
-    /// "fill"（入力）| "passkey_create" | "passkey_get" | "agent_fill"（AI エージェントの依頼による入力）
+    /// "fill"（入力）| "passkey_create" | "passkey_get" | "agent_fill"（AI エージェントの依頼による入力）| "agent_signup"（同じく、アカウントの作成）
     pub kind: &'static str,
     /// AI エージェントの依頼のとき、エージェントが名乗った名前。それ以外は空。
     pub agent: String,

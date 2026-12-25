@@ -228,6 +228,18 @@ final class ApprovalModel: ObservableObject {
         }
     }
 
+    /// QR の代わりに、コピーしたコードでつなぐ。
+    func paste() {
+        let code = (UIPasteboard.general.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if code.isEmpty {
+            message = String(localized: "クリップボードに何もありません。")
+        } else if scanKind(code: code) == .unknown {
+            message = String(localized: "コピーされているのは、NoHack の連携用のコードではありません。パソコンで「コードをコピー」を押してください。")
+        } else {
+            scanned(code: code)
+        }
+    }
+
     // MARK: 新しいパソコンへの復旧
 
     func beginRestore(code: String) {
@@ -435,7 +447,7 @@ struct ApprovalSheet: View {
                     // 版の違う QR（nhq1- など）もここでは通す。共通コアが「両方のアプリを更新する」案内を返す。
                     accepts: { scanKind(code: $0) != .unknown },
                     title: "パソコンの QR を読み取る",
-                    hint: "パソコンの NoHack に出ている QR（スマートフォンの登録、またはスマートフォンから復旧）を枠に入れてください",
+                    hint: "パソコンの NoHack に出ている QR（端末の登録、または登録した端末から復旧）を枠に入れてください",
                     wrongHint: "これは NoHack のパソコンの QR ではありません",
                     deniedHint: "設定アプリの NoHack でカメラを許可してください。"
                 )
@@ -463,9 +475,12 @@ struct ApprovalSheet: View {
 
     private var unpairedSection: some View {
         VStack(spacing: 20) {
-            hero("laptopcomputer.and.iphone", "パソコンの操作を、ここで承認", "パソコンでパスワードを使うとき、この iPhone の Face ID で承認できます。")
+            hero("laptopcomputer.and.iphone", "パソコンの操作を、ここで承認", "パソコンでパスワードを使うとき、この端末の生体認証で承認できます。")
             Button { scanning = true } label: { Label("パソコンの QR を読み取る", systemImage: "qrcode.viewfinder") }
                 .buttonStyle(PrimaryButtonStyle())
+                .disabled(approval.busy || !approval.available)
+            Button { approval.paste() } label: { Label("コードを貼り付ける", systemImage: "doc.on.clipboard") }
+                .buttonStyle(SecondaryButtonStyle())
                 .disabled(approval.busy || !approval.available)
         }
         .padding(.bottom, 8)
@@ -521,7 +536,7 @@ struct GuardSection: View {
     }
 
     var body: some View {
-        VaultSection(header: "パソコンの復旧の備え", footer: "パソコンを失ったときは、新しいパソコンの NoHack で「スマートフォンから復旧」を選び、出てきた QR をここから読み取ります。") {
+        VaultSection(header: "パソコンの復旧の備え", footer: "パソコンを失ったときは、新しいパソコンの NoHack で「登録した端末から復旧」を選び、出てきた QR を読み取るか、コードを貼り付けます。") {
             HStack(alignment: .top, spacing: 12) {
                 IconBox(systemName: holding ? "checkmark.shield.fill" : "hourglass",
                         tint: holding ? Brand.brandText : Brand.muted, background: holding ? Brand.brandSoft : Brand.surface3, size: 32)
@@ -537,6 +552,12 @@ struct GuardSection: View {
             Rectangle().fill(Color.white.opacity(0.06)).frame(height: 1)
             Button(action: scan) {
                 Label("新しいパソコンに復旧する", systemImage: "qrcode.viewfinder").font(.body.weight(.semibold))
+                    .foregroundStyle(Brand.brandText).frame(maxWidth: .infinity, minHeight: 50).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).disabled(approval.busy || !approval.available)
+            Rectangle().fill(Color.white.opacity(0.06)).frame(height: 1)
+            Button { approval.paste() } label: {
+                Label("コードを貼り付けて復旧する", systemImage: "doc.on.clipboard").font(.body.weight(.semibold))
                     .foregroundStyle(Brand.brandText).frame(maxWidth: .infinity, minHeight: 50).contentShape(Rectangle())
             }
             .buttonStyle(.plain).disabled(approval.busy || !approval.available)
@@ -580,7 +601,7 @@ struct RestoreSection: View {
                            String(localized: "このスマートフォンは、新しいパソコンに登録されました。これまでどおり、ここで承認できます。"))
                 case .failed(let message):
                     result("exclamationmark.triangle.fill", Brand.warn, "復旧できませんでした",
-                           message ?? String(localized: "パソコンで、もう一度「スマートフォンから復旧」を始めて、QR を読み取り直してください。"))
+                           message ?? String(localized: "パソコンで、もう一度「登録した端末から復旧」を始めて、QR を読み取るかコードを貼り付け直してください。"))
                 }
             }
             .padding(16)
@@ -622,7 +643,7 @@ struct ApprovalRequestCard: View {
     var hero = false
 
     /// AI エージェントの依頼か（エージェントが名乗った名前があるか、AI の入力の依頼か）。
-    private var fromAgent: Bool { item.op == "agent_fill" || !item.agent.isEmpty }
+    private var fromAgent: Bool { item.op == "agent_fill" || item.op == "agent_signup" || !item.agent.isEmpty }
     /// 見出しは登録ドメインだけ（全体はカードの「サイト」に出す）。
     private var site: String { siteName(url: item.origin) }
 
@@ -634,6 +655,7 @@ struct ApprovalRequestCard: View {
         switch item.op {
         case "fill": return String(localized: "\(site) に\n入力しようとしています")
         case "agent_fill": return String(localized: "\(site) に\nログインしようとしています")
+        case "agent_signup": return String(localized: "\(site) に\nアカウントを作ろうとしています")
         case "passkey_create": return String(localized: "\(site) に\nパスキーを作ろうとしています")
         case "passkey_get": return String(localized: "\(site) に\nパスキーでログインしようとしています")
         default: return String(localized: "\(site) に\n操作しようとしています")

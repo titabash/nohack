@@ -149,6 +149,9 @@ struct Status {
     /// 施錠中に AI エージェントがログインを頼んできて、解錠を待っている。エージェントが名乗った名前。
     #[serde(default)]
     unlock_wanted: Option<String>,
+    /// ほかのパソコンから届いて、このパソコンでの答えを待っている要求。
+    #[serde(default)]
+    remote: Vec<RemoteRequest>,
     /// 項目が変わった回数。増えたら一覧を読み直す（他の端末で変えた項目を、すぐ見せる）。
     #[serde(default)]
     items_rev: u64,
@@ -217,7 +220,7 @@ struct Approval {
     site: String,
     title: String,
     username: String,
-    /// "fill" | "passkey_create" | "passkey_get" | "agent_fill"
+    /// "fill" | "passkey_create" | "passkey_get" | "agent_fill" | "agent_signup"
     #[serde(default)]
     kind: String,
     /// AI エージェントの依頼のとき、エージェントが名乗った名前。
@@ -226,6 +229,30 @@ struct Approval {
     /// AI エージェントが申告した作業の説明。確かめる手段はない。
     #[serde(default)]
     purpose: String,
+}
+
+/// ほかのパソコンから届いた要求（このパソコンを承認する側として使っているとき）。
+#[derive(Clone, PartialEq, Deserialize)]
+struct RemoteRequest {
+    /// "sign" | "share"
+    way: String,
+    id: String,
+    hash: String,
+    kind: String,
+    summary: String,
+    title: String,
+    username: String,
+    origin: String,
+    agent: String,
+    purpose: String,
+    seconds_left: u32,
+}
+
+impl RemoteRequest {
+    /// 残り時間のほかは同じ要求か（毎秒の更新で、確認の画面を作り直さないため）。
+    fn same(&self, other: &Self) -> bool {
+        Self { seconds_left: 0, ..self.clone() } == Self { seconds_left: 0, ..other.clone() }
+    }
 }
 
 #[derive(Clone, PartialEq, Deserialize)]
@@ -273,6 +300,8 @@ enum Screen {
     Edit(Option<Item>),
     /// 他のパスワードマネージャーからの移行。
     Import,
+    /// このパソコンを、ほかのパソコンの操作を承認する側として使う。
+    Approver,
 }
 
 #[derive(Clone, Copy)]
@@ -283,6 +312,7 @@ struct Ctx {
     busy: RwSignal<bool>,
     approval: RwSignal<Option<Approval>>,
     code_request: RwSignal<Option<CodeRequest>>,
+    remote: RwSignal<Option<RemoteRequest>>,
     pairing: RwSignal<Option<Pairing>>,
     /// 複数端末で共有する Vault を使っているか。
     shared: RwSignal<bool>,
@@ -322,8 +352,8 @@ impl Ctx {
             "ready" => self.notice.set(Some(tr!("復旧の準備ができました。保存するものはありません。", "Recovery is set up. There's nothing for you to save.").to_string())),
             "waiting_for_phone" => self.notice.set(Some(
                 tr!(
-                    "スマートフォンのアプリを開いてください。復旧の準備を仕上げます。",
-                    "Open the app on your phone to finish setting up recovery."
+                    "登録した端末で NoHack を開いてください。復旧の準備を仕上げます。",
+                    "Open NoHack on your registered device to finish setting up recovery."
                 )
                 .to_string(),
             )),
@@ -476,8 +506,8 @@ fn Setup() -> impl IntoView {
                 <button class="option" disabled=move || ctx.busy.get() on:click=move |_| ctx.go(Screen::RestorePhone)>
                     {icon("phone")}
                     <span class="option-text">
-                        <strong>{tr!("スマートフォンから復旧", "Restore from your phone")}</strong>
-                        <span>{tr!("前のパソコンで登録したスマートフォンから、項目を戻します。", "Bring your items back from the phone you registered on your old computer.")}</span>
+                        <strong>{tr!("登録した端末から復旧", "Restore from a registered device")}</strong>
+                        <span>{tr!("前のパソコンで登録したスマートフォンや別のパソコンから、項目を戻します。", "Bring your items back from the phone or computer you registered before.")}</span>
                     </span>
                     {icon("chev-right")}
                 </button>
@@ -492,8 +522,16 @@ fn Setup() -> impl IntoView {
                 <button class="option" disabled=move || ctx.busy.get() on:click=remote>
                     {icon("phone")}
                     <span class="option-text">
-                        <strong>{tr!("スマートフォンの確認で使う", "Approve from your phone")}</strong>
-                        <span>{tr!("離れていても、AI のログインを手元で許可できます。", "Allow AI sign-ins from your phone, even when you're away.")}</span>
+                        <strong>{tr!("別の端末の確認で使う", "Approve from another device")}</strong>
+                        <span>{tr!("離れていても、AI のログインを手元のスマートフォンやパソコンで許可できます。", "Allow AI sign-ins from your phone or another computer, even when you're away.")}</span>
+                    </span>
+                    {icon("chev-right")}
+                </button>
+                <button class="option" disabled=move || ctx.busy.get() on:click=move |_| ctx.go(Screen::Approver)>
+                    {icon("shield")}
+                    <span class="option-text">
+                        <strong>{tr!("ほかのパソコンを承認する", "Approve for another computer")}</strong>
+                        <span>{tr!("別のパソコンの操作を、この{device}で許可します。", "Allow actions on another computer from this {device}.", device = pad(platform().0))}</span>
                     </span>
                     {icon("chev-right")}
                 </button>
@@ -640,6 +678,31 @@ fn PairingScreen() -> impl IntoView {
     }
 }
 
+/// つなぐ相手に渡すもの。スマートフォンなら QR、パソコンや QR を読めない端末ならコード。
+#[component]
+fn OfferView(offer: RwSignal<Option<PairingOffer>>) -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let copy = move |_| {
+        #[derive(Serialize)]
+        struct Args {
+            text: String,
+        }
+        let Some(offer) = offer.get_untracked() else { return };
+        ctx.run("copy_text", Args { text: offer.code }, move |_: ()| {
+            ctx.notice.set(Some(tr!("コードをコピーしました。使えるのは 5 分以内に 1 回だけです。", "Code copied. It works once, within 5 minutes.").into()))
+        });
+    };
+    view! {
+        {move || offer.get().and_then(|o| o.qr_svg).map(|svg| view! { <div class="qr" inner_html=svg></div> })}
+        <p class="caption">{tr!("スマートフォンやタブレットの NoHack で読み取ってください。", "Scan this with NoHack on your phone or tablet.")}</p>
+        <button type="button" disabled=move || ctx.busy.get() || offer.get().is_none() on:click=copy>{tr!("QR の代わりにコードをコピー", "Copy a code instead")}</button>
+        <p class="caption">{tr!(
+            "別のパソコンでは「ほかのパソコンを承認する」に貼り付けます。",
+            "On another computer, paste it under \u{201c}Approve for another computer\u{201d}."
+        )}</p>
+    }
+}
+
 /// スマートフォンの登録。最初の設定の続きとして出す（一覧の知らせからも開く）。
 ///
 /// 登録したスマートフォンは、復旧断片の置き場所の 1 つになる。利用者に断片を控えさせない代わりに、
@@ -680,8 +743,8 @@ fn PhoneSetup() -> impl IntoView {
             ctx.refresh_cloud();
             ctx.notice.set(Some(
                 tr!(
-                    "スマートフォンを登録しました。スマートフォンのアプリを開いたままにすると、復旧の準備が仕上がります。",
-                    "Phone added. Keep the app open on your phone to finish setting up recovery."
+                    "端末を登録しました。その端末で NoHack を開いたままにすると、復旧の準備が仕上がります。",
+                    "Device added. Keep NoHack open on it to finish setting up recovery."
                 )
                 .into(),
             ));
@@ -689,19 +752,19 @@ fn PhoneSetup() -> impl IntoView {
     };
     view! {
         <div class="panel">
-            <div class="page-head"><h1>{tr!("スマートフォンを登録", "Add your phone")}</h1></div>
+            <div class="page-head"><h1>{tr!("別の端末を登録", "Add another device")}</h1></div>
             <p class="hint">
                 {tr!(
-                    "端末を失ったときに、スマートフォンから元に戻せるようにします。",
-                    "This lets you get everything back from your phone if you lose this device."
+                    "この端末を失ったときに、スマートフォンや別のパソコンから元に戻せるようにします。",
+                    "If you lose this device, you can get everything back from your phone or another computer."
                 )}
             </p>
             {move || match link.get().and_then(|st| st.pairing) {
                 Some(PairingProgress { sas: Some(sas), phone_name }) => view! {
                     <p class="small">
                         {tr!(
-                            "「{name}」が参加しました。スマートフォンの画面の 6 桁と同じか確かめてください。",
-                            "\u{201c}{name}\u{201d} joined. Check that these 6 digits match your phone.",
+                            "「{name}」が参加しました。その端末の画面の 6 桁と同じか確かめてください。",
+                            "\u{201c}{name}\u{201d} joined. Check that these 6 digits match that device.",
                             name = phone_name.unwrap_or_default()
                         )}
                     </p>
@@ -713,13 +776,12 @@ fn PhoneSetup() -> impl IntoView {
                 }
                 .into_any(),
                 Some(_) => view! {
-                    {move || offer.get().and_then(|o| o.qr_svg).map(|svg| view! { <div class="qr" inner_html=svg></div> })}
-                    <p class="caption">{tr!("スマートフォンの NoHack で、この QR を読み取ってください。", "Scan this QR code with NoHack on your phone.")}</p>
+                    <OfferView offer />
                 }
                 .into_any(),
                 // 期限切れなどで、QR が無効になった。
                 None => view! {
-                    <button disabled=move || ctx.busy.get() on:click=move |_| start()>{tr!("QR を表示", "Show the QR code")}</button>
+                    <button disabled=move || ctx.busy.get() on:click=move |_| start()>{tr!("QR とコードを表示", "Show the QR and code")}</button>
                 }
                 .into_any(),
             }}
@@ -783,12 +845,12 @@ fn RestorePhone() -> impl IntoView {
         <div class="panel">
             <div class="page-head">
                 <button class="ghost" type="button" aria-label=tr!("戻る", "Back") title=tr!("戻る", "Back") on:click=cancel>{icon("chev-left")}</button>
-                <h1>{tr!("スマートフォンから復旧", "Restore from your phone")}</h1>
+                <h1>{tr!("登録した端末から復旧", "Restore from a registered device")}</h1>
             </div>
             <p class="hint">
                 {tr!(
-                    "前のパソコンで登録したスマートフォンから、項目をこの{device}に戻します。",
-                    "Bring your items back to this {device} from the phone you registered on your old computer.",
+                    "前のパソコンで登録したスマートフォンや別のパソコンから、項目をこの{device}に戻します。",
+                    "Bring your items back to this {device} from the phone or computer you registered before.",
                     device = pad(platform().0)
                 )}
             </p>
@@ -796,16 +858,16 @@ fn RestorePhone() -> impl IntoView {
                 Some(RestoreProgress { sas: Some(sas), phone_name, received }) => view! {
                     <p class="small">
                         {tr!(
-                            "「{name}」が参加しました。スマートフォンの画面の 6 桁と同じなら、スマートフォンで送信してください。",
-                            "\u{201c}{name}\u{201d} joined. If these 6 digits match your phone, send from your phone.",
+                            "「{name}」が参加しました。その端末の画面の 6 桁と同じなら、その端末で送信してください。",
+                            "\u{201c}{name}\u{201d} joined. If these 6 digits match that device, send from it.",
                             name = phone_name.unwrap_or_default()
                         )}
                     </p>
                     <p class="sas">{sas}</p>
                     <p class="caption">{if received {
-                        tr!("スマートフォンから受け取りました。", "Received from your phone.")
+                        tr!("受け取りました。", "Received.")
                     } else {
-                        tr!("スマートフォンからの送信を待っています…", "Waiting for your phone to send…")
+                        tr!("端末からの送信を待っています…", "Waiting for the device to send…")
                     }}</p>
                     <button class="primary big" disabled=move || ctx.busy.get() || !received on:click=restore>
                         {tr!("同じ番号でした。復元する", "The digits matched — restore")}
@@ -813,12 +875,11 @@ fn RestorePhone() -> impl IntoView {
                 }
                 .into_any(),
                 Some(_) => view! {
-                    {move || offer.get().and_then(|o| o.qr_svg).map(|svg| view! { <div class="qr" inner_html=svg></div> })}
-                    <p class="caption">{tr!("スマートフォンの NoHack で、この QR を読み取ってください。", "Scan this QR code with NoHack on your phone.")}</p>
+                    <OfferView offer />
                 }
                 .into_any(),
                 None => view! {
-                    <button disabled=move || ctx.busy.get() on:click=move |_| start()>{tr!("QR を表示", "Show the QR code")}</button>
+                    <button disabled=move || ctx.busy.get() on:click=move |_| start()>{tr!("QR とコードを表示", "Show the QR and code")}</button>
                 }
                 .into_any(),
             }}
@@ -915,8 +976,8 @@ fn Restore() -> impl IntoView {
             <PageHead title=tr!("バックアップから復元", "Restore from backup") back=Screen::Setup />
             <p class="hint">
                 {tr!(
-                    "バックアップと、クラウドに預けてある復旧断片で、項目をこの{device}に復元します。入力するものはありません。スマートフォンを登録していた場合は、前の画面の「スマートフォンから復旧」を使ってください。",
-                    "Restore your items to this {device} from the backup and the recovery shares kept in your cloud. There's nothing to type. If you registered a phone, use Restore from your phone on the previous screen.",
+                    "バックアップと、クラウドに預けてある復旧断片で、項目をこの{device}に復元します。入力するものはありません。別の端末を登録していた場合は、前の画面の「登録した端末から復旧」を使ってください。",
+                    "Restore your items to this {device} from the backup and the recovery shares kept in your cloud. There's nothing to type. If you registered another device, use Restore from a registered device on the previous screen.",
                     device = pad(platform().0)
                 )}
             </p>
@@ -1059,18 +1120,18 @@ fn RecoveryStrength() -> impl IntoView {
                 ),
                 "waiting_for_phone" => (
                     "pill warn",
-                    tr!("スマートフォン待ち", "Waiting for phone"),
+                    tr!("端末の受け取り待ち", "Waiting for device"),
                     tr!(
-                        "スマートフォンのアプリを開いてください。スマートフォンが復旧断片を受け取ると、準備が仕上がります。",
-                        "Open the app on your phone. Recovery is ready once your phone has picked up its share."
+                        "登録した端末で NoHack を開いてください。その端末が復旧断片を受け取ると、準備が仕上がります。",
+                        "Open NoHack on your registered device. Recovery is ready once it has picked up its share."
                     ),
                 ),
                 _ => (
                     "pill bad",
                     tr!("まだです", "Not ready"),
                     tr!(
-                        "置き場所が足りません。いま端末を失うと、パスワードを取り戻せません。スマートフォンを登録するか、クラウドのアカウントに接続してください。",
-                        "There aren't enough places yet. If you lose this device now, you can't get your passwords back. Add your phone or connect a cloud account."
+                        "置き場所が足りません。いま端末を失うと、パスワードを取り戻せません。別の端末を登録するか、クラウドのアカウントに接続してください。",
+                        "There aren't enough places yet. If you lose this device now, you can't get your passwords back. Add another device or connect a cloud account."
                     ),
                 ),
             };
@@ -1109,7 +1170,7 @@ fn RecoveryStrength() -> impl IntoView {
                     {places}
                     {(!has_phone).then(|| view! {
                         <button disabled=move || ctx.busy.get() on:click=move |_| ctx.go(Screen::PhoneSetup)>
-                            {icon("plus")}<span>{tr!("スマートフォンを登録", "Add your phone")}</span>
+                            {icon("plus")}<span>{tr!("別の端末を登録", "Add another device")}</span>
                         </button>
                     })}
                     {offered.into_iter().map(|account| {
@@ -1119,7 +1180,7 @@ fn RecoveryStrength() -> impl IntoView {
                         }
                     }).collect_view()}
                     <p class="hint">{tr!(
-                        "スマートフォンの登録・失効や、アカウントの接続・解除をすると、復旧鍵は作り直され、復旧断片は置き直されます。",
+                        "端末の登録・失効や、アカウントの接続・解除をすると、復旧鍵は作り直され、復旧断片は置き直されます。",
                         "Adding or revoking a phone, or connecting or disconnecting an account, makes a new recovery key and places the shares again."
                     )}</p>
                 </section>
@@ -1200,7 +1261,7 @@ fn DevicesSection() -> impl IntoView {
             {move || {
                 let Some(st) = link.get() else {
                     return view! {
-                        <div class="card-head"><span class="chip">{icon("phone")}</span><h2>{tr!("スマートフォンによる承認", "Phone approval")}</h2></div>
+                        <div class="card-head"><span class="chip">{icon("phone")}</span><h2>{tr!("別の端末による承認", "Approval on another device")}</h2></div>
                     }
                     .into_any();
                 };
@@ -1208,7 +1269,7 @@ fn DevicesSection() -> impl IntoView {
                 let head = view! {
                     <div class="card-head">
                         <span class="chip">{icon("phone")}</span>
-                        <h2>{tr!("スマートフォンによる承認", "Phone approval")}</h2>
+                        <h2>{tr!("別の端末による承認", "Approval on another device")}</h2>
                         {registered.then(|| view! { <span class="pill ok">{tr!("登録済み", "Registered")}</span> })}
                     </div>
                 };
@@ -1219,16 +1280,16 @@ fn DevicesSection() -> impl IntoView {
                     )
                 } else {
                     tr!(
-                        "スマートフォンを登録すると、ブラウザ拡張への入力を、スマートフォンの生体認証での承認に限れます。",
-                        "Add your phone to require biometric approval on it before the browser extension fills anything."
+                        "スマートフォンや別のパソコンを登録すると、ログインの許可を、その端末での本人確認に限れます。",
+                        "Add your phone or another computer to require approval and verification there for every sign-in."
                     )
                 };
                 let pairing = match st.pairing.clone() {
                     Some(PairingProgress { sas: Some(sas), phone_name }) => view! {
                         <p class="small">
                             {tr!(
-                                "「{name}」が参加しました。スマートフォンの画面の 6 桁と同じか確かめてください。",
-                                "\u{201c}{name}\u{201d} joined. Check that these 6 digits match your phone.",
+                                "「{name}」が参加しました。その端末の画面の 6 桁と同じか確かめてください。",
+                                "\u{201c}{name}\u{201d} joined. Check that these 6 digits match that device.",
                                 name = phone_name.unwrap_or_default()
                             )}
                         </p>
@@ -1240,15 +1301,14 @@ fn DevicesSection() -> impl IntoView {
                     }
                     .into_any(),
                     Some(_) => view! {
-                        {move || offer.get().and_then(|o| o.qr_svg).map(|svg| view! { <div class="qr" inner_html=svg></div> })}
-                        <p class="caption">{tr!("スマートフォンの NoHack で、この QR を読み取ってください。", "Scan this QR code with NoHack on your phone.")}</p>
+                        <OfferView offer />
                         <button disabled=move || ctx.busy.get() on:click=stop>{tr!("やめる", "Cancel")}</button>
                     }
                     .into_any(),
                     None => view! {
                         <button disabled=move || ctx.busy.get() on:click=start>
                             {icon("plus")}
-                            <span>{if registered { tr!("別の端末を登録", "Add another device") } else { tr!("スマートフォンを登録", "Add your phone") }}</span>
+                            <span>{if registered { tr!("さらに端末を登録", "Add one more device") } else { tr!("別の端末を登録", "Add another device") }}</span>
                         </button>
                     }
                     .into_any(),
@@ -1725,8 +1785,8 @@ fn Import() -> impl IntoView {
                                 "For items you already have, only missing info (2FA, notes, passkeys, …) is added. Current values stay."
                             )}</p> })}
                             {p.passkeys_unsupported.then(|| view! { <div class="callout warn">{icon("alert")}<span>{tr!(
-                                "パソコンと共有の Vault には、パスキーを保存できません。パスキーは取り込まれません。",
-                                "Passkeys can't be stored in the vault shared with your phone. They won't be imported."
+                                "別の端末と共有の Vault には、パスキーを保存できません。パスキーは取り込まれません。",
+                                "Passkeys can't be stored in a vault shared with another device. They won't be imported."
                             )}</span></div> })}
                             {(p.skipped > 0).then(|| view! { <p class="hint">{tr!(
                                 "カード・住所など、ログイン情報とメモ以外の {n} 件は取り込みません。",
@@ -1810,6 +1870,324 @@ fn Import() -> impl IntoView {
     }
 }
 
+#[derive(Clone, PartialEq, Deserialize)]
+struct RemoteRestore {
+    sas: String,
+    phase: String,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+struct Split {
+    code: String,
+    proposal: Option<String>,
+    approved: bool,
+    ready: bool,
+    unlocked: bool,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+struct ApproverStatus {
+    /// "none" | "waiting" | "paired"
+    link: String,
+    sas: Option<String>,
+    problem: Option<String>,
+    holds_recovery: bool,
+    restore: Option<RemoteRestore>,
+    split: Option<Split>,
+}
+
+/// このパソコンを、ほかのパソコンの操作を承認する側として使う。カメラも QR も要らず、コードの貼り付けでつなぐ。
+#[component]
+fn Approver() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let status = RwSignal::new(None::<ApproverStatus>);
+    let code = RwSignal::new(String::new());
+    let refresh = move || {
+        spawn_local(async move {
+            if let Ok(found) = invoke::<ApproverStatus>("approver_status", &NoArgs {}).await {
+                if status.get_untracked().as_ref() != Some(&found) {
+                    status.set(Some(found));
+                }
+            }
+        })
+    };
+    refresh();
+    if let Ok(handle) = set_interval_with_handle(refresh, Duration::from_secs(1)) {
+        on_cleanup(move || handle.clear());
+    }
+    let call = move |cmd: &'static str| ctx.run(cmd, NoArgs {}, move |_: ()| refresh());
+    let join = move |_| {
+        #[derive(Serialize)]
+        struct Args {
+            code: String,
+        }
+        ctx.run("approver_join", Args { code: code.get_untracked() }, move |_: ()| {
+            code.set(String::new());
+            refresh();
+        })
+    };
+    let copy = move |text: String| {
+        #[derive(Serialize)]
+        struct Args {
+            text: String,
+        }
+        ctx.run("copy_text", Args { text }, move |_: ()| ctx.notice.set(Some(tr!("コードをコピーしました。", "Code copied.").into())));
+    };
+    let answer = move |accept: bool| {
+        #[derive(Serialize)]
+        struct Args {
+            accept: bool,
+        }
+        ctx.run("approver_split_answer", Args { accept }, move |_: ()| refresh())
+    };
+    let paste = move |label: &'static str| {
+        view! {
+            <label class="field">
+                <span>{label}</span>
+                <textarea rows="3" placeholder="nhq2-…" spellcheck="false" prop:value=move || code.get() on:input:target=move |ev| code.set(ev.target().value())></textarea>
+            </label>
+            <button class="primary" disabled=move || ctx.busy.get() || code.get().trim().is_empty() on:click=join>{tr!("つなぐ", "Connect")}</button>
+        }
+    };
+    let signing = move |st: &ApproverStatus| {
+        if let Some(RemoteRestore { sas, phase }) = st.restore.clone() {
+            return view! {
+                <p class="small">{tr!("復旧するパソコンの画面の 6 桁と同じか確かめてください。", "Check that these 6 digits match the computer you're restoring.")}</p>
+                <p class="sas">{sas}</p>
+                {match phase.as_str() {
+                    "confirm" => view! {
+                        <div class="inline">
+                            <button disabled=move || ctx.busy.get() on:click=move |_| call("approver_restore_cancel")>{tr!("違う・やめる", "Don't match")}</button>
+                            <button class="primary" disabled=move || ctx.busy.get() on:click=move |_| call("approver_restore_send")>{tr!("同じ。送る", "They match — send")}</button>
+                        </div>
+                    }.into_any(),
+                    "sending" => view! { <p class="caption">{tr!("送っています…", "Sending…")}</p> }.into_any(),
+                    _ => view! {
+                        <p class="caption">{tr!("送りました。相手のパソコンで「復元する」を押してください。", "Sent. Click Restore on the other computer.")}</p>
+                        <button disabled=move || ctx.busy.get() on:click=move |_| call("approver_restore_cancel")>{tr!("やめる", "Cancel")}</button>
+                    }.into_any(),
+                }}
+            }.into_any();
+        }
+        match st.link.as_str() {
+            "waiting" => view! {
+                {st.sas.clone().map(|sas| view! {
+                    <p class="small">{tr!("相手の画面の 6 桁と同じなら、相手のパソコンで「登録する」を押してください。", "If these 6 digits match, click Add on the other computer.")}</p>
+                    <p class="sas">{sas}</p>
+                })}
+                <p class="caption">{tr!("相手のパソコンでの確認を待っています…", "Waiting for the other computer…")}</p>
+                <button disabled=move || ctx.busy.get() on:click=move |_| call("approver_leave")>{tr!("やめる", "Cancel")}</button>
+            }.into_any(),
+            "paired" => view! {
+                <div class="callout">{icon("check")}<span>{if st.holds_recovery {
+                    tr!("登録済みです。要求が届くと、この画面が開きます。相手の復旧の備えも預かっています。", "Registered. This window opens when a request arrives. It also keeps the other computer's recovery data.")
+                } else {
+                    tr!("登録済みです。要求が届くと、この画面が開きます。", "Registered. This window opens when a request arrives.")
+                }}</span></div>
+                <details>
+                    <summary>{tr!("新しいパソコンに復旧する・解除する", "Restore a new computer, or disconnect")}</summary>
+                    <div class="stack">
+                        {paste(tr!("復旧するパソコンのコード", "Code from the computer you're restoring"))}
+                        <p class="hint small">{tr!("解除したら、相手のパソコンの設定でも失効してください。", "After disconnecting, also revoke this device in the other computer's settings.")}</p>
+                        <button disabled=move || ctx.busy.get() on:click=move |_| call("approver_leave")>{tr!("登録を解除", "Disconnect")}</button>
+                    </div>
+                </details>
+            }.into_any(),
+            _ => view! {
+                <p class="hint small">{tr!(
+                    "相手のパソコンの「設定 → 別の端末による承認 → 別の端末を登録」でコードをコピーし、ここに貼り付けます。",
+                    "On the other computer, open Settings → Approval on another device → Add another device, copy the code, and paste it here."
+                )}</p>
+                {paste(tr!("相手のパソコンのコード", "Code from the other computer"))}
+            }.into_any(),
+        }
+    };
+    let splitting = move |st: &ApproverStatus| match st.split.clone() {
+        None => view! {
+            <p class="hint small">{tr!(
+                "相手のパソコンを「別の端末の確認で使う」で始めるときは、こちらです。鍵を 2 台で分けて持ちます。",
+                "Use this if the other computer is set to \u{201c}Approve from another device\u{201d}. The key is split between the two."
+            )}</p>
+            <button disabled=move || ctx.busy.get() on:click=move |_| call("approver_split_start")>{tr!("このパソコンのコードを作る", "Make this computer's code")}</button>
+        }.into_any(),
+        Some(split) if split.ready => view! {
+            <div class="callout">{icon("check")}<span>{tr!("つながっています。項目を開くたびに、この画面に確認が出ます。", "Connected. You'll be asked here each time an item is opened.")}</span></div>
+            {(!split.unlocked).then(|| view! {
+                <p class="hint small">{tr!("一覧を開いておくと、確認に項目の題名も出ます。", "Unlock the list to see item names in requests.")}</p>
+                <button disabled=move || ctx.busy.get() on:click=move |_| call("approver_split_unlock")>{tr!("一覧を開く", "Unlock the list")}</button>
+            })}
+        }.into_any(),
+        Some(Split { proposal: Some(fingerprint), .. }) => view! {
+            <p class="hint small">{tr!("相手の画面の確認コードと同じか確かめてください。違っていたら拒否してください。", "Check that this code matches the other computer. If it doesn't, deny it.")}</p>
+            <div class="share"><span>{tr!("確認コード", "Verification code")}</span><code class="fingerprint">{fingerprint}</code></div>
+            <div class="inline">
+                <button disabled=move || ctx.busy.get() on:click=move |_| answer(false)>{tr!("拒否", "Deny")}</button>
+                <button class="primary" disabled=move || ctx.busy.get() on:click=move |_| answer(true)>{tr!("同じ。承認", "They match — approve")}</button>
+            </div>
+        }.into_any(),
+        Some(split) => {
+            let text = split.code.clone();
+            view! {
+                {if split.approved {
+                    view! { <p class="hint small">{tr!("承認しました。相手のパソコンで「鍵を作成」を押してください。", "Approved. Click Create keys on the other computer.")}</p> }.into_any()
+                } else {
+                    view! {
+                        <p class="hint small">{tr!("このコードを、相手のパソコンの「他の端末のコード」に貼り付けてください。", "Paste this code into the other computer's device code box.")}</p>
+                        <code class="box">{split.code}</code>
+                        <button class="primary" disabled=move || ctx.busy.get() on:click=move |_| copy(text.clone())>{tr!("コードをコピー", "Copy code")}</button>
+                    }.into_any()
+                }}
+                <button disabled=move || ctx.busy.get() on:click=move |_| call("approver_split_cancel")>{tr!("やめる", "Cancel")}</button>
+            }.into_any()
+        }
+    };
+    view! {
+        <div class="panel">
+            <PageHead title=tr!("ほかのパソコンを承認する", "Approve for another computer") back=Screen::Loading />
+            <p class="hint">{tr!(
+                "別のパソコンで AI などがログインするとき、この{device}で内容を見て許可します。要求を受け取るには、NoHack を起動しておいてください。",
+                "When an AI or browser signs in on another computer, you approve it on this {device}. Keep NoHack running to receive requests.",
+                device = pad(platform().0)
+            )}</p>
+            {move || match status.get() {
+                None => view! { <div class="spinner"></div> }.into_any(),
+                Some(st) => view! {
+                    <section class="card">
+                        <div class="card-head"><span class="chip">{icon("laptop")}</span><h2>{tr!("承認する端末になる", "Become an approving device")}</h2></div>
+                        {st.problem.clone().map(|problem| view! { <div class="callout warn">{icon("alert")}<span>{problem}</span></div> })}
+                        {signing(&st)}
+                    </section>
+                    <section class="card">
+                        <div class="card-head"><span class="chip">{icon("key")}</span><h2>{tr!("鍵も分けて持つ", "Hold part of the key")}</h2></div>
+                        {splitting(&st)}
+                    </section>
+                }.into_any(),
+            }}
+        </div>
+    }
+}
+
+/// ほかのパソコンから届いた要求の確認。許可を押すと、このパソコンでの本人確認が出る。
+#[component]
+fn RemoteApprove(request: RemoteRequest) -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let deny = NodeRef::<leptos::html::Button>::new();
+    deny.on_load(|el| {
+        let _ = el.focus();
+    });
+    let problem = RwSignal::new(None::<String>);
+    let sending = RwSignal::new(false);
+    let target = StoredValue::new((request.way.clone(), request.id.clone(), request.hash.clone()));
+    let answer = move |allow: bool| {
+        #[derive(Serialize)]
+        struct Args {
+            way: String,
+            id: String,
+            hash: String,
+            allow: bool,
+        }
+        if sending.get_untracked() {
+            return;
+        }
+        sending.set(true);
+        problem.set(None);
+        let (way, id, hash) = target.get_value();
+        spawn_local(async move {
+            match invoke::<()>("approver_answer", &Args { way, id: id.clone(), hash, allow }).await {
+                // 待っている間に、別の要求へ替わっていることがある。
+                Ok(()) => {
+                    if ctx.remote.get_untracked().is_some_and(|r| r.id == id) {
+                        ctx.remote.set(None);
+                    }
+                }
+                Err(e) => {
+                    let _ = problem.try_set(Some(e));
+                }
+            }
+            let _ = sending.try_set(false);
+        });
+    };
+    let reveal = move |_| {
+        spawn_local(async move {
+            if let Err(e) = invoke::<()>("approver_split_unlock", &NoArgs {}).await {
+                let _ = problem.try_set(Some(e));
+            }
+        })
+    };
+    let heading = match request.kind.as_str() {
+        "agent_signup" => tr!("アカウントの作成を許可しますか？", "Allow creating an account?"),
+        "passkey_create" => tr!("パスキーの作成を許可しますか？", "Allow creating a passkey?"),
+        "agent_fill" | "fill" | "passkey_get" => tr!("ログインを許可しますか？", "Allow this sign-in?"),
+        _ => tr!("この操作を許可しますか？", "Allow this action?"),
+    };
+    let nameless = request.way == "share" && request.title.is_empty();
+    let left = RwSignal::new(request.seconds_left);
+    if let Ok(handle) = set_interval_with_handle(move || left.update(|n| *n = n.saturating_sub(1)), Duration::from_secs(1)) {
+        on_cleanup(move || handle.clear());
+    }
+    // 出た直後は「許可」を押せない（押し間違いを防ぐ）。
+    let armed = RwSignal::new(false);
+    set_timeout(
+        move || {
+            let _ = armed.try_set(true);
+        },
+        Duration::from_millis(700),
+    );
+    let on_key = move |ev: leptos::ev::KeyboardEvent| {
+        if ev.key() == "Escape" {
+            answer(false);
+        }
+    };
+    let row = |label: &'static str, strong: String, note: String| {
+        (!strong.is_empty()).then(|| view! {
+            <div><dt>{label}</dt><dd><span class="row-text"><strong>{strong}</strong><span>{note}</span></span></dd></div>
+        })
+    };
+    view! {
+        <div class="overlay" role="alertdialog" aria-modal="true" aria-labelledby="remote-title" on:keydown=on_key>
+            <div class="dialog">
+                <div class="dialog-body">
+                    <div class="dialog-head">
+                        <span class="tag">{icon("laptop")}{tr!("別のパソコンからの依頼", "Request from another computer")}</span>
+                        <span class="ring" aria-hidden="true">{icon("seal")}</span>
+                        <h1 id="remote-title">{heading}</h1>
+                        <p class="hint">{tr!("覚えがなければ、拒否してください。", "If you don't recognize this, deny it.")}</p>
+                    </div>
+                    {(!request.purpose.is_empty()).then(|| view! {
+                        <figure class="purpose">
+                            <figcaption>{icon("bot")}<span>{tr!("AI の説明", "AI's note")}</span><em>{tr!("AI の申告です", "Reported by the AI")}</em></figcaption>
+                            <blockquote>{request.purpose.clone()}</blockquote>
+                        </figure>
+                    })}
+                    <dl class="request remote">
+                        {row(tr!("サイト", "Site"), request.origin.clone(), String::new())}
+                        {row(tr!("項目", "Item"), request.title.clone(), request.username.clone())}
+                        {row(tr!("内容", "Details"), request.summary.clone(), String::new())}
+                        {row(tr!("依頼元", "Requested by"), request.agent.clone(), tr!("AI が名乗った名前です", "Name given by the AI").to_string())}
+                    </dl>
+                    {nameless.then(|| view! { <button class="link" type="button" on:click=reveal>{tr!("一覧を開いて、項目名を見る", "Unlock the list to see the item name")}</button> })}
+                    <ul class="facts">
+                        <li>{icon("info")}<span>{tr!("サイトと依頼元は、相手のパソコンの申告です。", "The site and requester are reported by the other computer.")}</span></li>
+                    </ul>
+                    {move || problem.get().map(|text| view! { <div class="callout warn" role="alert">{icon("alert")}<span>{text}</span></div> })}
+                </div>
+                <p class="timer">
+                    {icon("clock")}
+                    <span class="left" aria-live="off">{move || if sending.get() {
+                        tr!("本人確認をしてください…", "Verify it's you…").to_string()
+                    } else {
+                        tr!("あと {n} 秒で期限が切れます", "Expires in {n}s", n = left.get())
+                    }}</span>
+                </p>
+                <div class="inline">
+                    <button node_ref=deny disabled=move || sending.get() on:click=move |_| answer(false)>{tr!("拒否", "Deny")}<kbd>"esc"</kbd></button>
+                    <button class="primary" disabled=move || !armed.get() || sending.get() on:click=move |_| answer(true)>{tr!("許可", "Allow")}</button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
 #[component]
 fn Settings() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
@@ -1819,6 +2197,15 @@ fn Settings() -> impl IntoView {
             <PageHead title=tr!("設定", "Settings") back=Screen::List />
             <RecoveryStrength />
             <DevicesSection />
+            <section class="card">
+                <div class="card-head"><span class="chip">{icon("shield")}</span><h2>{tr!("ほかのパソコンを承認する", "Approve for another computer")}</h2></div>
+                <p class="hint">{tr!(
+                    "別のパソコンで AI などがログインするときの確認を、この{device}に出します。",
+                    "Get approval requests here when an AI or browser signs in on another computer. This {device} decides.",
+                    device = pad(platform().0)
+                )}</p>
+                <button type="button" on:click=move |_| ctx.go(Screen::Approver)>{tr!("開く", "Open")}</button>
+            </section>
             <section class="card">
                 <div class="card-head"><span class="chip">{icon("archive")}</span><h2>{tr!("ほかのパスワードマネージャーから移行", "Move from another password manager")}</h2></div>
                 <p class="hint">{tr!(
@@ -1840,8 +2227,8 @@ fn Settings() -> impl IntoView {
                             "pill",
                             tr!("オフ", "Off"),
                             tr!(
-                                "クラウドのフォルダには保存していません。スマートフォンを登録していれば、暗号化したバックアップをスマートフォンに写します。",
-                                "Nothing is saved to a cloud folder. If you've added your phone, an encrypted backup is copied to it."
+                                "クラウドのフォルダには保存していません。別の端末を登録していれば、暗号化したバックアップをその端末に写します。",
+                                "Nothing is saved to a cloud folder. If you've added another device, an encrypted backup is copied to it."
                             ),
                         ),
                     };
@@ -2101,7 +2488,7 @@ fn List() -> impl IntoView {
                     "incomplete" => {
                         let missing = recovery.missing.clone();
                         let detail = match missing.as_str() {
-                            "phone" => tr!("スマートフォンを登録してください", "Add your phone").to_string(),
+                            "phone" => tr!("スマートフォンか別のパソコンを登録してください", "Add your phone or another computer").to_string(),
                             "cloud" => tr!("{name} に接続してください", "Connect your {name}", name = recovery.missing_name),
                             _ => tr!("押すと、復旧の準備をやり直します", "Click to set up recovery again").to_string(),
                         };
@@ -2124,8 +2511,8 @@ fn List() -> impl IntoView {
                         <div class="nudge callout">
                             {icon("phone")}
                             <span>{tr!(
-                                "スマートフォンのアプリを開いてください（復旧の準備を仕上げます）",
-                                "Open the app on your phone (it finishes setting up recovery)"
+                                "登録した端末で NoHack を開いてください（復旧の準備を仕上げます）",
+                                "Open NoHack on your registered device (it finishes setting up recovery)"
                             )}</span>
                         </div>
                     }.into_any()),
@@ -2526,6 +2913,7 @@ fn Approve(approval: Approval) -> impl IntoView {
         ("passkey_get", false) => ("に", "パスキーでログインしますか？", "Sign in with a passkey to", tr!("パスキー", "Passkey"), tr!("許可してログイン", "Allow and sign in")),
         ("passkey_get", true) => ("に", "パスキーでログインしようとしています", "Sign in with a passkey to", tr!("パスキー", "Passkey"), tr!("許可してログイン", "Allow and sign in")),
         ("agent_fill", _) => ("に", "ログインしようとしています", "Sign in to", tr!("項目", "Item"), tr!("許可してログイン", "Allow and sign in")),
+        ("agent_signup", _) => ("に", "アカウントを作ろうとしています", "Create an account on", tr!("新しい項目", "New item"), tr!("許可して登録", "Allow and sign up")),
         _ => ("に", "入力しますか？", "Fill in your login on", tr!("項目", "Item"), tr!("許可して入力", "Allow and fill")),
     };
     // 守られていること・確かめることを、短い行で並べる。
@@ -2533,6 +2921,10 @@ fn Approve(approval: Approval) -> impl IntoView {
         ("agent_fill", _) => vec![
             ("shield", tr!("パスワードは AI に渡さず、NoHack が入力します。", "NoHack fills in your password. The AI never sees it.")),
             ("clock", tr!("許可は、このログインの間（3 分以内）だけです。", "Approval covers this sign-in only (up to 3 minutes).")),
+        ],
+        ("agent_signup", _) => vec![
+            ("shield", tr!("パスワードは NoHack が作って保存し、入力します。AI には渡しません。", "NoHack makes, saves and fills in the password. It isn't given to the AI.")),
+            ("info", tr!("許可すると、このユーザー名で登録を送信します。", "Allowing this submits the sign-up form with this username.")),
         ],
         (_, true) => vec![("shield", tr!("秘密鍵は、ブラウザにも AI にも渡しません。", "Your private key never goes to the browser or the AI."))],
         _ => vec![("info", tr!("ブラウザで自分が選んだ操作か、確かめてください。", "Make sure you started this in your browser."))],
@@ -2658,6 +3050,7 @@ fn App() -> impl IntoView {
         busy: RwSignal::new(false),
         approval: RwSignal::new(None),
         code_request: RwSignal::new(None),
+        remote: RwSignal::new(None),
         pairing: RwSignal::new(None),
         shared: RwSignal::new(false),
         backup: RwSignal::new(String::new()),
@@ -2679,6 +3072,15 @@ fn App() -> impl IntoView {
                     }
                     if ctx.code_request.get_untracked() != status.code_request {
                         ctx.code_request.set(status.code_request);
+                    }
+                    let remote = status.remote.into_iter().next();
+                    let unchanged = match (&ctx.remote.get_untracked(), &remote) {
+                        (Some(shown), Some(now)) => shown.same(now),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !unchanged {
+                        ctx.remote.set(remote);
                     }
                     if ctx.pairing.get_untracked() != status.pairing {
                         ctx.pairing.set(status.pairing);
@@ -2783,7 +3185,7 @@ fn App() -> impl IntoView {
     window_event_listener(leptos::ev::pointerdown, move |_| touch());
     // Esc で、ひとつ前の画面（または通知）に戻る。編集中の内容を失わないよう、編集画面では使わない。
     window_event_listener(leptos::ev::keydown, move |ev| {
-        if ev.key() != "Escape" || ctx.approval.get_untracked().is_some() || ctx.code_request.get_untracked().is_some() {
+        if ev.key() != "Escape" || ctx.approval.get_untracked().is_some() || ctx.code_request.get_untracked().is_some() || ctx.remote.get_untracked().is_some() {
             return;
         }
         if ctx.error.get_untracked().is_some() {
@@ -2792,6 +3194,8 @@ fn App() -> impl IntoView {
         }
         match ctx.screen.get_untracked() {
             Screen::Settings => ctx.go(Screen::List),
+            // 開いた場所（最初の画面・ロック・設定）は、いまの状態から決め直す。
+            Screen::Approver => ctx.go(Screen::Loading),
             Screen::Import => {
                 spawn_local(async { let _ = invoke::<()>("import_cancel", &NoArgs {}).await; });
                 ctx.go(Screen::List)
@@ -2813,7 +3217,7 @@ fn App() -> impl IntoView {
     view! {
         <main>
             // 確認を出している間は、背後の画面をキーボードや読み上げから操作できないようにする。
-            <div class="content" inert=move || ctx.approval.get().is_some() || ctx.code_request.get().is_some()>
+            <div class="content" inert=move || ctx.approval.get().is_some() || ctx.code_request.get().is_some() || ctx.remote.get().is_some()>
             {move || match ctx.screen.get() {
                 Screen::Loading => view! { <div class="spinner"></div> }.into_any(),
                 Screen::Setup => view! { <Setup /> }.into_any(),
@@ -2827,6 +3231,7 @@ fn App() -> impl IntoView {
                 Screen::Settings => view! { <Settings /> }.into_any(),
                 Screen::Edit(item) => view! { <Edit item /> }.into_any(),
                 Screen::Import => view! { <Import /> }.into_any(),
+                Screen::Approver => view! { <Approver /> }.into_any(),
             }}
             </div>
             <div class="toasts">
@@ -2844,6 +3249,8 @@ fn App() -> impl IntoView {
                     </div>
                 </Show>
             </div>
+            // 自分のパソコンの確認が出ている間は、そちらを先に答えてもらう。
+            {move || (ctx.approval.get().is_none() && ctx.code_request.get().is_none()).then(|| ctx.remote.get().map(|request| view! { <RemoteApprove request /> }))}
             {move || ctx.approval.get().map(|approval| view! { <Approve approval /> })}
             {move || ctx.code_request.get().map(|request| view! { <EnterCode request /> })}
             <footer>{tr!("開発版・未監査。実際の認証情報は入れないでください。", "Development build, not audited. Don't store real credentials.")}</footer>

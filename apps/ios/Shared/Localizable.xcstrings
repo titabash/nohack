@@ -58,6 +58,38 @@
         }
       }
     },
+    "%@ に\nアカウントを作ろうとしています": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create an account on %@?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ に\nアカウントを作ろうとしています"
+          }
+        }
+      }
+    },
+    "アカウントを作成": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create an account"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アカウントを作成"
+          }
+        }
+      }
+    },
     "%@ に\nパスキーでログインしようとしています": {
       "localizations": {
         "en": {
@@ -2386,7 +2418,7 @@
         }
       }
     },
-    "パソコンで、もう一度「スマートフォンから復旧」を始めて、QR を読み取り直してください。": {
+    "パソコンで、もう一度「登録した端末から復旧」を始めて、QR を読み取るかコードを貼り付け直してください。": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -2397,7 +2429,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "パソコンで、もう一度「スマートフォンから復旧」を始めて、QR を読み取り直してください。"
+            "value": "パソコンで、もう一度「登録した端末から復旧」を始めて、QR を読み取るかコードを貼り付け直してください。"
           }
         }
       }
@@ -2446,22 +2478,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "パソコンでも使えるようになります。"
-          }
-        }
-      }
-    },
-    "パソコンでパスワードを使うとき、この iPhone の Face ID で承認できます。": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "When your computer uses a password, approve it with Face ID on this iPhone."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "パソコンでパスワードを使うとき、この iPhone の Face ID で承認できます。"
           }
         }
       }
@@ -2834,7 +2850,7 @@
         }
       }
     },
-    "パソコンの NoHack で「スマートフォンの確認で使う」を選ぶ": {
+    "パソコンの NoHack で「別の端末の確認で使う」を選ぶ": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -2845,23 +2861,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "パソコンの NoHack で「スマートフォンの確認で使う」を選ぶ"
-          }
-        }
-      }
-    },
-    "パソコンの NoHack に出ている QR（スマートフォンの登録、またはスマートフォンから復旧）を枠に入れてください": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Fit the QR code shown by NoHack on your computer (register a phone, or restore from a phone) inside the frame"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "パソコンの NoHack に出ている QR（スマートフォンの登録、またはスマートフォンから復旧）を枠に入れてください"
+            "value": "パソコンの NoHack で「別の端末の確認で使う」を選ぶ"
           }
         }
       }
@@ -3066,22 +3066,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "パソコンへ送っています"
-          }
-        }
-      }
-    },
-    "パソコンを失ったときは、新しいパソコンの NoHack で「スマートフォンから復旧」を選び、出てきた QR をここから読み取ります。": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "If you lose your computer, choose \"Restore from phone\" in NoHack on the new computer and scan the QR code it shows from here."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "パソコンを失ったときは、新しいパソコンの NoHack で「スマートフォンから復旧」を選び、出てきた QR をここから読み取ります。"
           }
         }
       }
@@ -5836,6 +5820,118 @@
           "stringUnit": {
             "state": "translated",
             "value": "題名"
+          }
+        }
+      }
+    },
+    "パソコンを失ったときは、新しいパソコンの NoHack で「登録した端末から復旧」を選び、出てきた QR を読み取るか、コードを貼り付けます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If you lose your computer, choose “Restore from a registered device” in NoHack on the new computer, then scan its QR code or paste its code."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンを失ったときは、新しいパソコンの NoHack で「登録した端末から復旧」を選び、出てきた QR を読み取るか、コードを貼り付けます。"
+          }
+        }
+      }
+    },
+    "パソコンの NoHack に出ている QR（端末の登録、または登録した端末から復旧）を枠に入れてください": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fit the QR code shown by NoHack on your computer (add a device, or restore from a registered device) inside the frame"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンの NoHack に出ている QR（端末の登録、または登録した端末から復旧）を枠に入れてください"
+          }
+        }
+      }
+    },
+    "パソコンでパスワードを使うとき、この端末の生体認証で承認できます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When your computer uses a password, approve it with biometrics on this device."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンでパスワードを使うとき、この端末の生体認証で承認できます。"
+          }
+        }
+      }
+    },
+    "コードを貼り付ける": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paste a code"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コードを貼り付ける"
+          }
+        }
+      }
+    },
+    "コードを貼り付けて復旧する": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore with a pasted code"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コードを貼り付けて復旧する"
+          }
+        }
+      }
+    },
+    "コピーされているのは、NoHack の連携用のコードではありません。パソコンで「コードをコピー」を押してください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That isn’t a NoHack pairing code. Click Copy code on your computer first."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コピーされているのは、NoHack の連携用のコードではありません。パソコンで「コードをコピー」を押してください。"
+          }
+        }
+      }
+    },
+    "クリップボードに何もありません。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The clipboard is empty."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "クリップボードに何もありません。"
           }
         }
       }

@@ -16,12 +16,13 @@ use local_ipc::Stream;
 
 use browser_protocol::{
     read_line_message, socket_path, write_line_message, AgentBrowser, Envelope, ErrorCode, FrameError, Request, Response,
-    AGENT_CALLER_PREFIX, CLI_CALLER, tidy_purpose,
+    checked_username, AGENT_CALLER_PREFIX, CLI_CALLER, tidy_purpose,
 };
 use serde_json::{json, Value};
 
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const TOOL: &str = "nohack_fill_login";
+const SIGN_UP_TOOL: &str = "nohack_sign_up";
 const PASSKEY_TOOL: &str = "nohack_passkey";
 const STATUS_TOOL: &str = "nohack_status";
 
@@ -40,6 +41,9 @@ page instead, one step per call, and says so. You never receive the password or 
 back from any page. If the site offers passkey sign-in, prefer it: call nohack_passkey once, then start the site's passkey \
 sign-in; NoHack signs after the user approves and the secret key never reaches the browser or you. NoHack decides \
 which account to use from the page's real address as reported by the browser, never from what you tell it. \
+When the user asks you to create an account on a site, never make up a password yourself: open the sign-up form, fill \
+in everything except the password, then call nohack_sign_up; NoHack makes the password, saves it, types it and submits \
+the form. \
 Always pass purpose: one honest sentence, in the user's language, about what you are doing for the user; it is shown \
 to the user on the approval screen. A call can take a minute or two, because it waits for the user (to unlock NoHack \
 if it is locked, then to approve): wait for it, do not call again in parallel. Every answer is one JSON object with a \
@@ -136,6 +140,45 @@ to a couple of minutes while it waits for the user.",
     })
 }
 
+fn sign_up_tool() -> Value {
+    let mut properties = browser_properties();
+    let extra = json!({
+        "username": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 254,
+            "description": "Required. The email address or username the new account signs in with. Use the one the user \
+gave you; if they did not, ask them. NoHack shows it to the user, saves it, and types it if the form's field is empty."
+        },
+        "max_length": {
+            "type": "integer",
+            "minimum": 12,
+            "description": "Only if the page says passwords have a maximum length. NoHack already follows limits set on the field itself."
+        },
+        "symbols": {
+            "type": "string",
+            "description": "Only if the page says which symbols a password may contain: those symbols, e.g. \"-_!\". An empty string means letters and digits only."
+        },
+        "purpose": purpose_property()
+    });
+    if let (Some(all), Some(extra)) = (properties.as_object_mut(), extra.as_object()) {
+        all.extend(extra.clone());
+    }
+    json!({
+        "name": SIGN_UP_TOOL,
+        "title": "Sign up with NoHack",
+        "description": "Create a new account on the site whose sign-up form is open in the page you are driving, with a \
+strong password that NoHack makes and saves in the user's vault. Use it only when the user asked for a new account. \
+First fill in everything on the form except the password fields (name, email, checkboxes); do not accept terms the user \
+has not agreed to. Do not submit the form yourself. If the site asks for the email first and the password on a later \
+page, go on to the page with the password field, then call this. After the user approves, NoHack saves the login, types \
+the password (and its confirmation) and submits the form. The password is never returned; do not try to read it from the \
+page, and do not touch the page while this runs. Afterwards sign in with nohack_fill_login when needed.",
+        "inputSchema": { "type": "object", "properties": properties, "required": ["username", "purpose"] },
+        "annotations": annotations("Sign up with NoHack", false)
+    })
+}
+
 fn status_tool() -> Value {
     json!({
         "name": STATUS_TOOL,
@@ -178,14 +221,26 @@ debugging address, pass it as cdp_endpoint.",
             "fix_and_retry",
         ),
         ErrorCode::NoField => (
-            "No visible username, password or one-time-code field was found on the page. Open the sign-in form first (click \"Sign in\" if the form is behind a button), then call again.",
+            "NoHack found no form it can fill on the page. To sign in, open the sign-in form (a username, password or one-time-code field must be visible); to sign up, open the form with the new-password field. Then call again.",
             "fix_and_retry",
         ),
         ErrorCode::NoCode => (
             "The page asks for a one-time code. NoHack has no 2FA setup for this account, and the user did not enter the code in the NoHack window. Ask the user to enter the code in the browser, or to enter it in the NoHack window and then call again.",
             "ask_user_first",
         ),
-        ErrorCode::Navigated => ("The page changed while waiting for approval. Go back to the sign-in form and call again.", "fix_and_retry"),
+        ErrorCode::Navigated => ("The page changed while waiting for approval. Nothing was typed. Go back to the form and call again.", "fix_and_retry"),
+        ErrorCode::AccountExists => (
+            "NoHack already has a login for this username on this site, so it did not make a new one. Sign in with nohack_fill_login instead. If that does not work, ask the user what to do.",
+            "no",
+        ),
+        ErrorCode::FormIncomplete => (
+            "The sign-up form still has required fields that are empty or not valid (for example a name, a date or a checkbox). Fill them in, leave the password fields empty, then call again. The user was not asked yet.",
+            "fix_and_retry",
+        ),
+        ErrorCode::OtherUsername => (
+            "The email or username typed on the sign-up form is not the username you passed. Make them the same, then call again. The user was not asked yet.",
+            "fix_and_retry",
+        ),
         ErrorCode::BadRequest | ErrorCode::Excluded => ("NoHack could not understand the request. Check the arguments.", "fix_and_retry"),
     }
 }
@@ -262,7 +317,19 @@ fn request(tool: &str, arguments: &Value) -> Result<Request, String> {
     // 説明は、窓口でも整える（アプリの側でもう一度整える）。利用者が承認画面で判断する手がかりなので、空では頼まない。
     let purpose = tidy_purpose(&text("purpose").unwrap_or_default());
     if purpose.is_empty() {
-        return Err("purpose is required: one short sentence, in the user's language, saying what you are doing for the user that needs this sign-in. It is shown to the user on the approval screen.".into());
+        return Err("purpose is required: one short sentence, in the user's language, saying what you are doing for the user that needs this. It is shown to the user on the approval screen.".into());
+    }
+    if tool == SIGN_UP_TOOL {
+        let username = text("username").and_then(|name| checked_username(&name)).ok_or(
+            "username is required: the email address or username for the new account, as the user gave it (up to 254 characters, no control characters).",
+        )?;
+        let max_length = match arguments.get("max_length") {
+            None | Some(Value::Null) => None,
+            Some(n) => Some(n.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("max_length must be a whole number.")?),
+        };
+        // 空の文字列は「記号を使わない」という指定なので、省いたときと区別する。
+        let symbols = arguments.get("symbols").and_then(Value::as_str).map(str::to_owned);
+        return Ok(Request::AgentSignUp { via, username, max_length, symbols, purpose });
     }
     if tool == PASSKEY_TOOL {
         return Ok(Request::AgentPasskey { via, purpose });
@@ -338,6 +405,26 @@ fn describe(response: &Response) -> (Value, bool) {
                 ),
             };
             (json!({ "result": result, "steps": steps, "site": origin, "account": title, "username": username, "next": next }), failed)
+        }
+        Response::AgentSignedUp { origin, title, username, outcome } => {
+            let (result, next, failed) = match outcome.as_str() {
+                "submitted" => (
+                    "submitted",
+                    "NoHack saved the new login and submitted the sign-up form, and the form is gone. Look at your page: the site may already have signed you in, may ask to confirm the email address (ask the user), or may show an error. If it asks to sign in, call nohack_fill_login. Do not sign up again.",
+                    false,
+                ),
+                "not_submitted" => (
+                    "not_submitted",
+                    "NoHack saved the login and typed the password, but the form could not be submitted (a field is not valid, or the button stays disabled), so NoHack removed the password from the page again. Look at your page, fix what it asks for (pass max_length or symbols if it states a password rule), then call this tool once more: it reuses the saved login.",
+                    true,
+                ),
+                _ => (
+                    "still_on_form",
+                    "NoHack saved the login and submitted the form, but your page still shows a sign-up form. NoHack removed the password from it. Look at your page. If the account was created, continue. If it shows an error you can fix, fix it (pass max_length or symbols if it states a password rule) and call this tool once more: it reuses the saved login. If it says the account already exists, stop and tell the user.",
+                    true,
+                ),
+            };
+            (json!({ "result": result, "saved": true, "site": origin, "account": title, "username": username, "next": next }), failed)
         }
         Response::AgentWatching { seconds: 0, .. } => (
             json!({ "result": "ready", "next": "The NoHack extension handles passkeys in this browser. Start the site's passkey sign-in now; the user will be asked to approve." }),
@@ -447,8 +534,8 @@ impl Server {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": [tool(), passkey_tool(), status_tool()] })),
-            "tools/call" if [TOOL, PASSKEY_TOOL, STATUS_TOOL].iter().any(|known| params["name"] == *known) => {
+            "tools/list" => Ok(json!({ "tools": [tool(), sign_up_tool(), passkey_tool(), status_tool()] })),
+            "tools/call" if [TOOL, SIGN_UP_TOOL, PASSKEY_TOOL, STATUS_TOOL].iter().any(|known| params["name"] == *known) => {
                 let name = params["name"].as_str().unwrap_or(TOOL).to_owned();
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
                 let progress = params["_meta"].get("progressToken").filter(|token| !token.is_null()).cloned();
@@ -609,12 +696,12 @@ mod tests {
         assert_eq!(now(&mut server, json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })), None);
         let tools = now(&mut server, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, [TOOL, PASSKEY_TOOL, STATUS_TOOL]);
+        assert_eq!(names, [TOOL, SIGN_UP_TOOL, PASSKEY_TOOL, STATUS_TOOL]);
         for key in ["browser", "cdp_endpoint", "page", "item_id", "username"] {
             assert!(tools["result"]["tools"][0]["inputSchema"]["properties"][key].is_object(), "{key}");
         }
         // 状態を聞く道具だけが「読むだけ」。
-        assert_eq!(tools["result"]["tools"][2]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools["result"]["tools"][3]["annotations"]["readOnlyHint"], true);
         assert_eq!(tools["result"]["tools"][0]["annotations"]["readOnlyHint"], false);
         assert_eq!(now(&mut server, json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": "dump_all" } })).unwrap()["error"]["code"], -32602);
     }
@@ -742,6 +829,28 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_up_needs_a_username_and_passes_on_the_password_rules() {
+        let asked = |more: Value| {
+            let mut arguments = json!({ "purpose": "p", "username": " me@example.com " });
+            arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            request(SIGN_UP_TOOL, &arguments)
+        };
+        let expected = |max_length, symbols: Option<&str>| {
+            Ok(Request::AgentSignUp { via: AgentBrowser::Auto, username: "me@example.com".into(), max_length, symbols: symbols.map(str::to_owned), purpose: "p".into() })
+        };
+        assert_eq!(asked(json!({})), expected(None, None));
+        assert_eq!(asked(json!({ "max_length": 16, "symbols": "" })), expected(Some(16), Some("")));
+        assert!(asked(json!({ "max_length": "x" })).is_err());
+        assert!(asked(json!({ "username": "" })).is_err());
+        assert!(request(SIGN_UP_TOOL, &json!({ "username": "me" })).is_err());
+        let ended = |outcome: &str| {
+            describe(&Response::AgentSignedUp { origin: "https://shop.example".into(), title: "shop.example".into(), username: "me".into(), outcome: outcome.into() })
+        };
+        assert!(!ended("submitted").1 && ended("not_submitted").1 && ended("still_here").1);
+        assert_eq!(ended("still_here").0["result"], "still_on_form");
+    }
+
+    #[test]
     fn the_browser_can_be_left_to_nohack() {
         let why = || "p".to_owned();
         assert_eq!(request(TOOL, &json!({ "purpose": "p" })), Ok(Request::AgentFill { via: AgentBrowser::Auto, item: None, username: None, submit: true, purpose: why() }));
@@ -790,6 +899,7 @@ mod tests {
             ErrorCode::Unavailable, ErrorCode::NotAllowed, ErrorCode::Locked, ErrorCode::NoVault, ErrorCode::UnsupportedPage,
             ErrorCode::NotFound, ErrorCode::Denied, ErrorCode::NoAnswer, ErrorCode::Busy, ErrorCode::BadRequest, ErrorCode::Excluded,
             ErrorCode::NoBrowser, ErrorCode::NoField, ErrorCode::NoCode, ErrorCode::Navigated,
+            ErrorCode::AccountExists, ErrorCode::FormIncomplete, ErrorCode::OtherUsername,
         ];
         for code in all {
             let (body, failed) = describe(&Response::error(code));

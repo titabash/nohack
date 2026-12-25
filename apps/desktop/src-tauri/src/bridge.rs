@@ -83,7 +83,7 @@ pub fn plan(
         // Vault の作成はアプリが直接扱う。ここには来ない。
         Request::CreateVault => return error(ErrorCode::BadRequest),
         // エージェントの依頼は `agent` が扱う。ここには来ない。
-        Request::AgentFill { .. } | Request::AgentPasskey { .. } | Request::AgentWait | Request::AgentResult { .. } => {
+        Request::AgentFill { .. } | Request::AgentSignUp { .. } | Request::AgentPasskey { .. } | Request::AgentWait | Request::AgentResult { .. } => {
             return error(ErrorCode::BadRequest);
         }
     };

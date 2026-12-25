@@ -25,6 +25,8 @@ p2p-transport = { path = "../../../crates/p2p-transport" }
 storage.workspace = true
 policy-engine.workspace = true
 approval-link.workspace = true
+# このパソコンを、ほかのパソコンの操作を承認する側として使う（スマートフォンと同じ処理）。
+mobile-core.workspace = true
 signed-approval.workspace = true
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }

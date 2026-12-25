@@ -298,6 +298,11 @@ impl Offer {
         }
     }
 
+    /// コードを出したパソコンの識別子（[`crate::Host::id`] と同じ値）。
+    pub fn computer_id(&self) -> Option<[u8; 32]> {
+        decode::<iroh::EndpointAddr>(&self.addr).map(|addr| *addr.id.as_bytes())
+    }
+
     pub fn parse(text: &str) -> Option<Offer> {
         Self::parse_checked(text).ok()
     }

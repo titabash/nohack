@@ -56,6 +56,7 @@ dependencies = [
  "sha2 0.10.9",
  "totp",
  "tungstenite",
+ "zeroize",
 ]
 
 [[package]]
@@ -1398,6 +1399,7 @@ dependencies = [
  "i18n",
  "importer",
  "local-ipc",
+ "mobile-core",
  "p256",
  "p2p-transport",
  "passkey",

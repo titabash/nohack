@@ -428,7 +428,7 @@ private fun qrBitmap(text: String): Bitmap? = runCatching {
     bitmap
 }.getOrNull()
 
-private val agentKinds = setOf("agent_fill", "passkey_get", "passkey_create")
+private val agentKinds = setOf("agent_fill", "agent_signup", "passkey_get", "passkey_create")
 
 /** パソコンからの構成の提案。返事を待つものとして、承認の画面のいちばん上に出す。 */
 @Composable

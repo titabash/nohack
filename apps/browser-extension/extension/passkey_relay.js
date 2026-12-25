@@ -42,6 +42,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   } else if (message?.type === "nohack_where") sendResponse({ origin: location.origin, href: location.href });
   else if (message?.type === "nohack_fill") sendResponse(fillStep(message));
   else if (message?.type === "nohack_wipe") sendResponse(nohackPage.wipe());
+  else if (message?.type === "nohack_locate_new") {
+    sendResponse({ origin: location.origin, doc: NOHACK_DOC, ready: document.readyState === "complete", ...nohackPage.locateNew(message.username) });
+  } else if (message?.type === "nohack_fill_new") {
+    sendResponse(location.origin === message.origin ? nohackPage.fillNew(message.username, message.password) : "navigated");
+  } else if (message?.type === "nohack_submit_new") sendResponse(nohackPage.submitNew());
   return false;
 });
 

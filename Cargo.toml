@@ -31,6 +31,7 @@ cloud-google = { path = "crates/cloud-google" }
 cloud-microsoft = { path = "crates/cloud-microsoft" }
 signed-approval = { path = "crates/signed-approval" }
 approval-link = { path = "crates/approval-link" }
+mobile-core = { path = "crates/mobile-core" }
 agent-gateway = { path = "crates/agent-gateway" }
 local-ipc = { path = "crates/local-ipc" }
 brand-icons = { path = "crates/brand-icons" }

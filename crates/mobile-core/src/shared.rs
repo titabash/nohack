@@ -25,7 +25,7 @@ use storage::Store;
 use sync_engine::shared::SharedVault;
 use sync_engine::{decode, encode, DeviceId, GuardedDecrypt, Node, RecordRef, Refusal, Roster, SyncError, VaultContext};
 
-use crate::{input, platform, Item, ItemForm, ItemSecret, MobileError, Platform, PROTECTION};
+use crate::{input, platform, Item, ItemForm, ItemSecret, DeviceOptions, MobileError, Platform};
 
 const DB_NAME: &str = "shared.db";
 const ADDRESS_BOOK_KEY: &str = "address-book";
@@ -165,6 +165,7 @@ struct Running {
 #[derive(uniffi::Object)]
 pub struct SharedDevice {
     dir: PathBuf,
+    options: DeviceOptions,
     rt: tokio::runtime::Runtime,
     running: Mutex<Option<Arc<Running>>>,
     queue: Arc<Queue>,
@@ -176,6 +177,30 @@ pub struct SharedDevice {
 const PULL_INTERVAL: Duration = Duration::from_secs(15);
 
 impl SharedDevice {
+    /// 置き場所と、鍵の守り方を指定して開く。パソコンのアプリが、確認する側として使うとき用。
+    pub fn open(dir: &Path, options: DeviceOptions) -> Result<Arc<Self>, MobileError> {
+        std::fs::create_dir_all(dir).map_err(|_| failed(i18n::tr!("データ置き場を作れません。", "Could not create the data folder.")))?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|_| failed(i18n::tr!("通信の準備に失敗しました。", "Could not prepare the connection.")))?;
+        Ok(Arc::new(Self { dir: dir.to_owned(), options, rt, running: Mutex::new(None), queue: Arc::new(Queue::default()), last_pull: Mutex::new(None) }))
+    }
+
+    /// 鍵を作る前なら、準備を取りやめて、この端末の鍵を捨てる。鍵の作成が済んでいたら、何もせず偽。
+    pub fn cancel_setup(&self) -> bool {
+        let mut slot = lock(&self.running);
+        if slot.as_ref().is_some_and(|r| lock(&r.node).vault_context().is_some()) {
+            return false;
+        }
+        *slot = None;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.db().display()));
+        }
+        true
+    }
+
     fn db(&self) -> PathBuf {
         self.dir.join(DB_NAME)
     }
@@ -227,14 +252,7 @@ impl SharedDevice {
     /// `data_dir` は、アプリのデータ置き場（なければ作る）。
     #[uniffi::constructor]
     pub fn new(data_dir: String) -> Result<Arc<Self>, MobileError> {
-        let dir = Path::new(&data_dir).to_owned();
-        std::fs::create_dir_all(&dir).map_err(|_| failed(i18n::tr!("データ置き場を作れません。", "Could not create the data folder.")))?;
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|_| failed(i18n::tr!("通信の準備に失敗しました。", "Could not prepare the connection.")))?;
-        Ok(Arc::new(Self { dir, rt, running: Mutex::new(None), queue: Arc::new(Queue::default()), last_pull: Mutex::new(None) }))
+        Self::open(Path::new(&data_dir), DeviceOptions::default())
     }
 
     /// この端末の鍵が保存されているか（アプリの起動時に、続きから始めるかの判断に使う）。
@@ -255,7 +273,7 @@ impl SharedDevice {
         let mut node = match Node::load(platform()?, &store).map_err(|_| fail(i18n::tr!("保存された状態を読めません", "cannot read the saved state")))? {
             Some(node) => node,
             None => {
-                let mut node = Node::new(platform()?, PROTECTION, &mut OsRng).map_err(|_| fail(i18n::tr!("鍵の作成", "creating keys")))?;
+                let mut node = Node::new(platform()?, self.options.protection, &mut OsRng).map_err(|_| fail(i18n::tr!("鍵の作成", "creating keys")))?;
                 // 人が持ち歩く端末は、復号に応じるたびに本人確認を求める。
                 node.guard(&mut OsRng).map_err(|_| fail(i18n::tr!("鍵の作成", "creating keys")))?;
                 node.save(&store, &mut OsRng).map_err(|_| fail(i18n::tr!("状態の保存", "saving the state")))?;

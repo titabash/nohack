@@ -715,6 +715,18 @@ class ApprovalModel(app: Application) : AndroidViewModel(app) {
         if (scanKind(code) == ScanKind.RESTORE) beginRestore(code) else pair(code)
     }
 
+    /** QR の代わりに、コピーしたコードでつなぐ。 */
+    fun paste() {
+        val app = getApplication<Application>()
+        val code = app.getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(app)?.toString()?.trim().orEmpty()
+        when {
+            code.isEmpty() -> message = app.getString(R.string.clipboard_empty)
+            scanKind(code) == ScanKind.UNKNOWN -> message = app.getString(R.string.not_pc_code)
+            else -> scanned(code)
+        }
+    }
+
     // 新しいパソコンへの復旧
 
     fun beginRestore(code: String) {

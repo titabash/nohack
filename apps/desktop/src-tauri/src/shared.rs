@@ -414,18 +414,19 @@ impl SharedMode {
         lock(&self.vault).list(&ctx).map_err(message)
     }
 
-    pub fn save_item(&self, id: Option<&str>, input: &ItemInput) -> Result<(), String> {
+    /// 項目を足す（`id` があれば書き換える）。項目の ID を返す。
+    pub fn save_item(&self, id: Option<&str>, input: &ItemInput) -> Result<String, String> {
         let ctx = self.context()?;
-        {
+        let saved = {
             let vault = lock(&self.vault);
             match id {
-                Some(id) => vault.update(&ctx, id, input, &mut OsRng),
-                None => vault.add(&ctx, input, &mut OsRng).map(|_| ()),
+                Some(id) => vault.update(&ctx, id, input, &mut OsRng).map(|_| id.to_owned()),
+                None => vault.add(&ctx, input, &mut OsRng),
             }
-            .map_err(message)?;
-        }
+            .map_err(message)?
+        };
         self.announce_change(ctx.peers);
-        Ok(())
+        Ok(saved)
     }
 
     pub fn delete_item(&self, id: &str) -> Result<(), String> {

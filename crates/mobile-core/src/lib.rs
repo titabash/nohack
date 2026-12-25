@@ -166,6 +166,24 @@ fn everywhere<'a>(device: &'a dyn ShareStore, clouds: &'a [Box<dyn ShareStore>])
 
 /// 人が使う端末なので、使うたびに本人確認を求める（Face ID / Touch ID、使えなければパスコード）。
 const PROTECTION: KeyProtection = KeyProtection::UserVerification;
+
+/// 承認・確認する端末としての開き方。スマートフォンのアプリは既定のまま使う。
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceOptions {
+    /// 新しく作る鍵の守り方。既定は、使うたびに本人確認を求める。
+    pub protection: KeyProtection,
+    /// 中継を使わず、直接の接続だけにする（検証用）。
+    pub direct_only: bool,
+    /// 預かった復旧断片を、OS の同期される置き場所に置いてよいか。偽なら、この端末の中だけに置く。
+    pub synced_storage: bool,
+}
+
+impl Default for DeviceOptions {
+    fn default() -> Self {
+        Self { protection: PROTECTION, direct_only: false, synced_storage: true }
+    }
+}
+
 fn unlock_reason() -> &'static str {
     i18n::tr!("Vault のロックを解除", "Unlock your vault")
 }

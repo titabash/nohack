@@ -282,7 +282,7 @@ struct SharedRequestCard: View {
     var hero = false
 
     /// サイトへのログイン・パスキーの依頼か（見出しにサイトを出す）。
-    private var forSite: Bool { ["agent_fill", "passkey_get", "passkey_create"].contains(request.kind) }
+    private var forSite: Bool { ["agent_fill", "agent_signup", "passkey_get", "passkey_create"].contains(request.kind) }
     /// AI エージェントの依頼か（ログイン・パスキーの依頼か、エージェントが名乗った名前があるか）。
     private var fromAgent: Bool { forSite || !request.agent.isEmpty }
     /// 見出しは登録ドメインだけ（全体はカードの「サイト」に出す）。
@@ -293,6 +293,7 @@ struct SharedRequestCard: View {
         guard forSite, !site.isEmpty else {
             switch request.kind {
             case "agent_fill": return String(localized: "ログイン")
+            case "agent_signup": return String(localized: "アカウントを作成")
             case "passkey_get": return String(localized: "パスキーでログイン")
             case "passkey_create": return String(localized: "パスキーを作成")
             default: return String(localized: "項目を開く")
@@ -300,6 +301,7 @@ struct SharedRequestCard: View {
         }
         switch request.kind {
         case "agent_fill": return String(localized: "\(site) に\nログインしようとしています")
+        case "agent_signup": return String(localized: "\(site) に\nアカウントを作ろうとしています")
         case "passkey_get": return String(localized: "\(site) に\nパスキーでログインしようとしています")
         default: return String(localized: "\(site) に\nパスキーを作ろうとしています")
         }
@@ -408,7 +410,7 @@ struct SharedSections: View {
         VaultSection(header: title, footer: "コードに秘密は含まれません。") {
             VStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 8) {
-                    StepRow(number: 1, text: "パソコンの NoHack で「スマートフォンの確認で使う」を選ぶ")
+                    StepRow(number: 1, text: "パソコンの NoHack で「別の端末の確認で使う」を選ぶ")
                     StepRow(number: 2, text: "この iPhone のコードを入力する")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

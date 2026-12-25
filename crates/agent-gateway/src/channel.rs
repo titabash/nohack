@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use browser_protocol::PasswordHints;
+
 /// 拡張が最後に「待つ」を出してからこれ以上経っていたら、つながっていないと見なす。
 const ALIVE: Duration = Duration::from_secs(45);
 
@@ -16,6 +18,10 @@ pub enum Job {
     Locate,
     /// タブに入力する。ページが求めているもの（ユーザー名・パスワード・確認コード）だけが入っている。
     Fill { tab: i64, origin: String, username: Option<String>, password: Option<String>, code: Option<String>, submit: bool },
+    /// 登録フォームのあるタブを探す。
+    LocateNew { username: String },
+    /// 登録フォームに新しいパスワードを入れて送信し、欄に残ったものを消す。
+    FillNew { tab: i64, origin: String, username: String, password: String },
     /// `tab` と同じログイン画面を、別のタブで開く。結果の `tab` が、開いたタブ。
     Isolate { tab: i64, origin: String },
     /// 送信のあと、`tab` のページが落ち着くのを待って、求めているものを答える。
@@ -31,6 +37,7 @@ pub struct JobResult {
     pub origin: Option<String>,
     pub tab: Option<i64>,
     pub outcome: Option<String>,
+    pub hints: Option<PasswordHints>,
 }
 
 #[derive(Default)]
@@ -148,7 +155,7 @@ mod tests {
             let (id, job) = c.wait(Duration::from_secs(5)).unwrap();
             assert_eq!(job, Job::Locate);
             c.deliver(id + 1, JobResult { outcome: Some("forged".into()), ..Default::default() });
-            c.deliver(id, JobResult { origin: Some("https://example.com".into()), tab: Some(7), outcome: None });
+            c.deliver(id, JobResult { origin: Some("https://example.com".into()), tab: Some(7), outcome: None, hints: None });
         });
         let result = channel.run(Job::Locate, Duration::from_secs(5)).unwrap();
         extension.join().unwrap();

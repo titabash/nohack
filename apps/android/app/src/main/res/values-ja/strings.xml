@@ -72,7 +72,7 @@
     <string name="guard_updated">最後の更新: %1$s</string>
     <string name="guard_no_backup">Vault のバックアップは、まだ受け取っていません。</string>
     <string name="restore_entry">新しいパソコンに復旧する</string>
-    <string name="restore_entry_text">パソコンを失ったときは、新しいパソコンの NoHack で「スマートフォンから復旧」を選び、出てきた QR をここから読み取ります。</string>
+    <string name="restore_entry_text">パソコンを失ったときは、新しいパソコンの NoHack で「登録した端末から復旧」を選び、出てきた QR を読み取るか、コードを貼り付けます。</string>
     <string name="restore_title">パソコンを復旧</string>
     <string name="restore_joining">パソコンに接続しています</string>
     <string name="restore_same_number">パソコンの画面と同じ番号ですか？</string>
@@ -87,7 +87,7 @@
     <string name="restore_done">パソコンを復旧しました</string>
     <string name="restore_done_text">このスマートフォンは、新しいパソコンに登録されました。これまでどおり、ここで承認できます。</string>
     <string name="restore_failed">復旧できませんでした</string>
-    <string name="restore_failed_text">パソコンで、もう一度「スマートフォンから復旧」を始めて、QR を読み取り直してください。</string>
+    <string name="restore_failed_text">パソコンで、もう一度「登録した端末から復旧」を始めて、QR を読み取るかコードを貼り付け直してください。</string>
     <string name="restore_expired">この復旧は期限切れです。パソコンで、もう一度やり直してください。</string>
 
     <!-- 一覧 -->
@@ -151,13 +151,15 @@
     <!-- パソコンの承認 -->
     <string name="approvals_title">パソコンの承認</string>
     <string name="scan_pc_qr">パソコンの QR を読み取る</string>
-    <string name="scan_pc_qr_hint">パソコンの NoHack に出ている QR（スマートフォンの登録、またはスマートフォンから復旧）を枠に入れてください</string>
+    <string name="scan_pc_qr_hint">パソコンの NoHack に出ている QR（端末の登録、または登録した端末から復旧）を枠に入れてください</string>
     <string name="wrong_pair_qr">これは NoHack のパソコンの QR ではありません</string>
     <string name="pending_count">承認待ち　%1$d</string>
     <string name="unpaired_title">パソコンの操作を\nこの端末で承認</string>
     <string name="unpaired_text">ログインなどを、指紋や顔で承認できます。</string>
-    <string name="pair_step1">パソコンの NoHack で「設定 → スマートフォンによる承認」を開く</string>
-    <string name="pair_step2">表示された QR を、この端末で読み取る</string>
+    <string name="pair_step1">パソコンの NoHack で「設定 → 別の端末による承認」を開く</string>
+    <string name="pair_step2">表示された QR を読み取るか、コードをコピーして貼り付ける</string>
+    <string name="paste_pc_code">コードを貼り付ける</string>
+    <string name="not_pc_code">コピーされているのは、NoHack の連携用のコードではありません。パソコンで「コードをコピー」を押してください。</string>
     <string name="pair_step3">両方の画面で、同じ 6 桁の番号を確かめる</string>
     <string name="connecting_pc">パソコンに接続しています…</string>
     <string name="check_number">番号を確かめてください</string>
@@ -200,6 +202,8 @@
     <string name="headline_admin">設定を変更しようとしています</string>
     <string name="headline_sign_in">ログインしようとしています</string>
     <string name="headline_sign_in_site">%1$s に\nログインしようとしています</string>
+    <string name="headline_sign_up">アカウントを作ろうとしています</string>
+    <string name="headline_sign_up_site">%1$s に\nアカウントを作ろうとしています</string>
     <string name="headline_passkey_get">パスキーでログインしようとしています</string>
     <string name="headline_passkey_get_site">%1$s に\nパスキーでログインしようとしています</string>
     <string name="headline_passkey_create">パスキーを作ろうとしています</string>
@@ -222,7 +226,7 @@
     <string name="split_bullet1">パスワードは、パソコンとこの端末がそろったときだけ開きます。</string>
     <string name="split_bullet2">パソコンの前にいなくても、AI エージェントのログインをこの端末で許可できます。</string>
     <string name="make_code">この端末のコードを作る</string>
-    <string name="split_step1">パソコンの NoHack で「スマートフォンの確認で使う」を選ぶ</string>
+    <string name="split_step1">パソコンの NoHack で「別の端末の確認で使う」を選ぶ</string>
     <string name="split_step2">この端末のコードを入力する</string>
     <string name="code_qr_desc">この端末のコードの QR</string>
     <string name="copied">コピーしました</string>

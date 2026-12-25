@@ -25,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GppMaybe
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Fingerprint
@@ -161,6 +162,7 @@ fun ApprovalScreen(approval: ApprovalModel, shared: SharedModel) {
                             if (approval.busy) stringResource(R.string.connecting_pc) else stringResource(R.string.scan_pc_qr),
                             icon = Icons.Outlined.QrCodeScanner, enabled = !approval.busy && approval.available, loading = approval.busy,
                         ) { scanning = true }
+                        SecondaryButton(stringResource(R.string.paste_pc_code), icon = Icons.Outlined.ContentPaste, enabled = !approval.busy && approval.available) { approval.paste() }
                     }
                 }
                 is PairState.Pairing -> {
@@ -328,6 +330,7 @@ private fun GuardCard(approval: ApprovalModel, scan: () -> Unit) {
             }
         }
         SecondaryButton(stringResource(R.string.restore_entry), icon = Icons.Outlined.QrCodeScanner, enabled = !approval.busy && approval.available, onClick = scan)
+        SecondaryButton(stringResource(R.string.paste_pc_code), icon = Icons.Outlined.ContentPaste, enabled = !approval.busy && approval.available) { approval.paste() }
         Text(stringResource(R.string.restore_entry_text), color = p.faint, style = Type.foot)
     }
 }
@@ -492,6 +495,7 @@ fun DecisionButtons(approveText: String, enabled: Boolean, biometric: Boolean = 
 fun requestHeadline(op: String, site: String?): String = when (op) {
     "admin" -> stringResource(R.string.headline_admin)
     "fill", "agent_fill" -> if (site != null) stringResource(R.string.headline_sign_in_site, site) else stringResource(R.string.headline_sign_in)
+    "agent_signup" -> if (site != null) stringResource(R.string.headline_sign_up_site, site) else stringResource(R.string.headline_sign_up)
     "passkey_create" -> if (site != null) stringResource(R.string.headline_passkey_create_site, site) else stringResource(R.string.headline_passkey_create)
     "passkey_get" -> if (site != null) stringResource(R.string.headline_passkey_get_site, site) else stringResource(R.string.headline_passkey_get)
     "open" -> stringResource(R.string.headline_open_item)
@@ -515,7 +519,7 @@ private fun remaining(expiresAtMs: ULong): Int = ((expiresAtMs.toLong() - System
 /** パソコンからの 1 件。だれが・どのサイトに・何をするかを、行に分けて見せる。 */
 @Composable
 private fun pendingUi(approval: ApprovalModel, item: PendingApproval): RequestUi {
-    val agent = item.op == "agent_fill" || item.agent.isNotEmpty()
+    val agent = item.op == "agent_fill" || item.op == "agent_signup" || item.agent.isNotEmpty()
     // 見出しは登録ドメインだけ（全体はカードの「サイト」に出す）。
     val host = remember(item.origin) { siteName(item.origin) }
     val left = if (item.expiresAtMs > 0u) secondsUntil(item.expiresAtMs) else null

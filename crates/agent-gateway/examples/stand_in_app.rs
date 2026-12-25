@@ -13,7 +13,7 @@ use local_ipc::Listener;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agent_gateway::{Gateway, Host, Item, Record, VaultState};
+use agent_gateway::{Gateway, Host, Item, NewLogin, Record, VaultState};
 use browser_protocol::{
     b64url_decode, b64url_encode, client_data_json, extension_origin, read_line_message, socket_path, write_line_message, ClientDataKind,
     Envelope, ErrorCode, Request, Response, DEV_EXTENSION_ID,
@@ -21,6 +21,7 @@ use browser_protocol::{
 use passkey::Passkey;
 use sha2::{Digest, Sha256};
 
+#[derive(Clone)]
 struct Secret {
     password: String,
     totp: Option<String>,
@@ -28,7 +29,7 @@ struct Secret {
 
 struct StandIn {
     allow: bool,
-    items: Vec<(Item, Secret)>,
+    items: Mutex<Vec<(Item, Secret)>>,
     passkeys: Mutex<Vec<Passkey>>,
 }
 
@@ -37,8 +38,8 @@ fn now() -> u64 {
 }
 
 impl StandIn {
-    fn find(&self, item: &Item) -> Option<&Secret> {
-        self.items.iter().find(|(i, _)| i == item).map(|(_, s)| s)
+    fn find(&self, item: &Item) -> Option<Secret> {
+        self.items.lock().unwrap().iter().find(|(i, _)| i == item).map(|(_, s)| s.clone())
     }
 
     fn passkey_inner(&self, agent: &str, request: &Request) -> Result<Response, ErrorCode> {
@@ -97,18 +98,34 @@ impl Host for StandIn {
         VaultState::Unlocked
     }
     fn items(&self) -> Option<Vec<Item>> {
-        Some(self.items.iter().map(|(i, _)| i.clone()).collect())
+        Some(self.items.lock().unwrap().iter().map(|(i, _)| i.clone()).collect())
     }
     fn approve(&self, agent: &str, purpose: &str, origin: &str, item: &Item) -> agent_gateway::Answer {
         eprintln!("approval asked: agent={agent} purpose={purpose:?} origin={origin} item={} -> {}", item.title, if self.allow { "allow" } else { "deny" });
         if self.allow { agent_gateway::Answer::Allowed } else { agent_gateway::Answer::Denied }
     }
     fn password(&self, item: &Item) -> Option<String> {
-        self.find(item).map(|s| s.password.clone())
+        self.find(item).map(|s| s.password)
     }
     fn code(&self, item: &Item) -> Option<String> {
         let totp = totp::Totp::parse(self.find(item)?.totp.as_deref()?).ok()?;
         Some(totp.at(now()).code)
+    }
+    fn approve_sign_up(&self, agent: &str, purpose: &str, origin: &str, login: &NewLogin, _id: Option<&str>) -> agent_gateway::Answer {
+        eprintln!("approval asked: agent={agent} purpose={purpose:?} origin={origin} new={} -> {}", login.username, if self.allow { "allow" } else { "deny" });
+        if self.allow { agent_gateway::Answer::Allowed } else { agent_gateway::Answer::Denied }
+    }
+    fn save_login(&self, login: &NewLogin, id: Option<&str>) -> Option<String> {
+        let mut items = self.items.lock().unwrap();
+        let id = id.map_or_else(|| format!("new-{}", items.len() + 1), str::to_owned);
+        items.retain(|(i, _)| i.id != id);
+        let item = Item { id: id.clone(), title: login.title.clone(), username: login.username.clone(), url: login.url.clone(), has_totp: false };
+        items.push((item, Secret { password: login.password.to_string(), totp: None }));
+        eprintln!("saved: {id}");
+        Some(id)
+    }
+    fn discard_login(&self, id: &str) {
+        self.items.lock().unwrap().retain(|(i, _)| i.id != id);
     }
     fn passkey(&self, agent: &str, _purpose: &str, request: &Request) -> Response {
         self.passkey_inner(agent, request).unwrap_or_else(Response::error)
@@ -131,7 +148,7 @@ fn main() {
             Some((item, Secret { password, totp }))
         })
         .collect();
-    let host: Arc<dyn Host> = Arc::new(StandIn { allow, items, passkeys: Mutex::default() });
+    let host: Arc<dyn Host> = Arc::new(StandIn { allow, items: Mutex::new(items), passkeys: Mutex::default() });
     let extension = extension_origin(DEV_EXTENSION_ID);
     let gateway = Arc::new(Gateway::new(vec![extension.clone()]));
     let path = socket_path().expect("NOHACK_DATA_DIR or HOME");
