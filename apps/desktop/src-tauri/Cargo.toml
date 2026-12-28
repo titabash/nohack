@@ -22,6 +22,8 @@ cloud-google.workspace = true
 cloud-microsoft.workspace = true
 cloud-oauth.workspace = true
 p2p-transport = { path = "../../../crates/p2p-transport" }
+custody-client = { path = "../../../crates/custody-client" }
+device-sync = { path = "../../../crates/device-sync" }
 storage.workspace = true
 policy-engine.workspace = true
 approval-link.workspace = true
@@ -50,6 +52,8 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [dev-dependencies]
+custody = { path = "../../../services/custody" }
+rusqlite.workspace = true
 ciborium.workspace = true
 p256.workspace = true
 base64 = "0.22"

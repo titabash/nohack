@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assisted;
 pub mod kit;
 pub mod placement;
 

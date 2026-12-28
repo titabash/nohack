@@ -43,7 +43,8 @@ jobs:
             ~/.cargo/bin/trunk.exe
             target
             apps/desktop/ui/target
-          key: windows-cargo-${{ hashFiles('Cargo.lock', 'apps/desktop/ui/Cargo.lock') }}
+            services/custody/web/target
+          key: windows-cargo-${{ hashFiles('Cargo.lock', 'apps/desktop/ui/Cargo.lock', 'services/custody/web/Cargo.lock') }}
           restore-keys: windows-cargo-
 
       - name: trunk（画面のビルドに使う）
@@ -52,6 +53,10 @@ jobs:
 
       - name: 画面をビルドする
         working-directory: apps/desktop/ui
+        run: trunk build --release
+
+      - name: 預かりの Web の画面をビルドする
+        working-directory: services/custody/web
         run: trunk build --release
 
       - name: テスト

@@ -22,12 +22,13 @@ use sha2::{Digest, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::dkg::{GroupPublic, KeyShare};
-use crate::dleq::{self, DleqProof};
+use crate::dleq::{self, DleqProof, SchnorrProof};
 use crate::shamir::lagrange_at_zero;
 use crate::{ParticipantId, ThresholdError};
 
 const CT_DOMAIN: &str = "nohack/tpke/ciphertext/v1";
 const SHARE_DOMAIN: &str = "nohack/tpke/share/v1";
+const HOLDING_DOMAIN: &str = "nohack/tpke/holding/v1";
 const KEM_LABEL: &str = "nohack/tpke/kem/v1";
 
 /// 暗号文の正当性証明に使う第 2 の生成元。離散対数が誰にも分からないようハッシュから作る。
@@ -268,6 +269,26 @@ pub fn combine(
     }
     let key = kem_key(&shared, &group.public_key, &ct.u, label);
     open(&key, label, &ct.sealed).map_err(|_| ThresholdError::Decrypt)
+}
+
+/// 鍵断片を今も持っていることの証明。断片の中身は明かさない。
+///
+/// `context` には、確かめる側が毎回新しく選んだ値を入れること（前の証明の使い回しを防ぐ）。
+pub fn prove_holding(key_share: &KeyShare, context: &[u8], rng: &mut (impl RngCore + CryptoRng)) -> SchnorrProof {
+    let public = RistrettoPoint::mul_base(&key_share.secret);
+    dleq::schnorr_prove(HOLDING_DOMAIN, &holding_context(key_share.id, context), &public, &key_share.secret, rng)
+}
+
+/// [`prove_holding`] の証明が、検証鍵に対応する断片で、この `context` のために作られたことを確かめる。
+pub fn verify_holding(group: &GroupPublic, id: ParticipantId, context: &[u8], proof: &SchnorrProof) -> bool {
+    group
+        .verification_keys
+        .get(&id)
+        .is_some_and(|vk| dleq::schnorr_verify(HOLDING_DOMAIN, &holding_context(id, context), vk, proof))
+}
+
+fn holding_context(id: ParticipantId, context: &[u8]) -> Vec<u8> {
+    encoding::concat(&[&id.get().to_le_bytes(), context])
 }
 
 /// 秘密鍵を 1 か所に持つ場合の復号。復旧鍵の経路（設計書 §9）で使う。

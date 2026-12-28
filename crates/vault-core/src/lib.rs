@@ -28,6 +28,8 @@ pub mod backup;
 pub mod device_store;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod keychain_store;
+pub mod sync;
+mod capsule;
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -193,6 +195,8 @@ struct Header {
     recovery_public: RecoveryPublicKey,
     device_key: KeyHandle,
     sealed_vault_key: DeviceSealed,
+    /// 鍵の世代。端末を外すなどして Vault 鍵を作り直すたびに進む（[`sync`]）。
+    key_epoch: u64,
 }
 
 impl Header {
@@ -227,6 +231,11 @@ impl Header {
             device_key: KeyHandle::from_bytes(KeyPurpose::KeyAgreement, get("device_key")?),
             sealed_vault_key: DeviceSealed::from_bytes(&get("sealed_vault_key")?)
                 .map_err(|_| VaultError::Corrupt("invalid sealed vault key"))?,
+            // 以前の版が作った Vault には無い。
+            key_epoch: match store.header("key_epoch")? {
+                Some(bytes) => u64::from_le_bytes(bytes.try_into().map_err(|_| VaultError::Corrupt("invalid key epoch"))?),
+                None => 1,
+            },
         }))
     }
 
@@ -237,6 +246,7 @@ impl Header {
         store.set_header("recovery_public", self.recovery_public.0.compress().as_bytes())?;
         store.set_header("device_key", self.device_key.as_bytes())?;
         store.set_header("sealed_vault_key", &self.sealed_vault_key.to_bytes())?;
+        store.set_header("key_epoch", &self.key_epoch.to_le_bytes())?;
         Ok(())
     }
 }
@@ -256,7 +266,8 @@ fn recovery_secret_from(shares: &[&str], expected: &RecoveryPublicKey) -> Result
     let mut malformed = false;
     let mut decoded = Vec::new();
     for text in shares.iter().filter(|text| !text.trim().is_empty()) {
-        match RecoveryShare::decode(text) {
+        // クラウドに断片を預けているときは、外側の鍵が添えてある。
+        match RecoveryShare::decode(recovery_engine::assisted::split_outer(text).0) {
             Ok(share) => decoded.push(share),
             Err(_) => malformed = true,
         }
@@ -493,7 +504,7 @@ fn new_keys<P: HardwareKeyProvider>(
         &Zeroizing::new([secret.0.as_bytes().as_slice(), &secret.1].concat()),
         rng,
     )?;
-    let header = Header { vault_id, vault_public, recovery_public, device_key, sealed_vault_key };
+    let header = Header { vault_id, vault_public, recovery_public, device_key, sealed_vault_key, key_epoch: 1 };
     Ok((header, secret, shares))
 }
 
@@ -597,7 +608,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
         let id = random_id(rng);
         let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty(), has_passkey: false, icon: Vec::new() };
         let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone(), passkeys: Vec::new() };
-        self.store.put_record(&self.keys().seal_row(&id, 1, 1, &meta, &secret, rng)?)?;
+        self.store.put_record(&self.keys().seal_row(&id, 1, self.header.key_epoch, &meta, &secret, rng)?)?;
         Ok(id)
     }
 
@@ -952,7 +963,8 @@ impl<P: HardwareKeyProvider> Vault<P> {
         if store.header("format")?.is_some() {
             return Err(VaultError::AlreadyExists);
         }
-        let (header, secret, new_shares) = new_keys(&provider, body.vault_id.clone(), protection, rng)?;
+        let (mut header, secret, new_shares) = new_keys(&provider, body.vault_id.clone(), protection, rng)?;
+        header.key_epoch = body.records.iter().map(|r| r.key_epoch).max().unwrap_or(0).saturating_add(1);
         let old_keys = Keys {
             vault_id: &body.vault_id,
             vault_public: &old_vault_public,
@@ -1024,7 +1036,9 @@ impl<P: HardwareKeyProvider> Vault<P> {
         let old = Header::load(&store)?.ok_or(VaultError::NoVault)?;
         let recovery_secret = recovery_secret_from(shares, &old.recovery_public)?;
 
-        let (header, secret, new_shares) = new_keys(&provider, old.vault_id.clone(), protection, rng)?;
+        let (mut header, secret, new_shares) = new_keys(&provider, old.vault_id.clone(), protection, rng)?;
+        // 鍵が変わるので、世代も進める（同期していた端末の古い鍵と取り違えない）。
+        header.key_epoch = old.key_epoch.saturating_add(1);
         let old_keys = Keys {
             vault_id: &old.vault_id,
             vault_public: &old.vault_public,

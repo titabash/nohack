@@ -12,10 +12,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 thiserror.workspace = true
 serde.workspace = true
 hex.workspace = true
+rand_core.workspace = true
+hardware-security.workspace = true
+vault-core.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
 
 [dev-dependencies]
-hardware-security.workspace = true
+hardware-security = { workspace = true, features = ["insecure-software-keys"] }
 policy-engine.workspace = true
 storage.workspace = true
-vault-core.workspace = true
-rand_core.workspace = true

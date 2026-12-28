@@ -11,6 +11,8 @@
 //!
 //! 未監査。接続の再利用、再接続、バックグラウンド動作、自前のリレーは未対応。
 
+pub mod share;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

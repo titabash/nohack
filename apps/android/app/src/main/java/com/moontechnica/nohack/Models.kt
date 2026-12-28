@@ -37,6 +37,8 @@ import uniffi.mobile_core.RecoveryInfo
 import uniffi.mobile_core.RestorePhase
 import uniffi.mobile_core.ScanKind
 import uniffi.mobile_core.scanKind
+import uniffi.mobile_core.SyncJoin
+import uniffi.mobile_core.SyncState
 import uniffi.mobile_core.TotpCode
 import uniffi.mobile_core.generatePassword
 import java.io.File
@@ -46,6 +48,7 @@ sealed interface Screen {
     data object Setup : Screen
     data object Locked : Screen
     data object Recover : Screen
+    data object Join : Screen
     data object List : Screen
 }
 
@@ -108,6 +111,18 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     /** 自動の復旧を試して、復旧に使うデータが見つからなかった（確かめることを、復旧の画面に出す）。 */
     var recoverNotFound by mutableStateOf(false)
         private set
+
+    /** 端末間の同期の様子と、その画面を開いているか。 */
+    var sync by mutableStateOf(SyncState("off", emptyList(), null))
+        private set
+    var syncOpen by mutableStateOf(false)
+    /** 端末を加えるために見せているコード。 */
+    var inviteCode by mutableStateOf<String?>(null)
+        private set
+    /** 加わる途中の、相手の名前と見比べる番号。 */
+    var join by mutableStateOf<SyncJoin?>(null)
+        private set
+    private var syncJob: Job? = null
 
     /** 書きかけの追加・編集。あれば、一覧の代わりに編集画面を出す。 */
     var draft by mutableStateOf<Draft?>(null)
@@ -218,6 +233,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         if (importFlow != null) endImport()
         iconJob?.cancel()
         iconJob = null
+        endSync()
         vault?.lock()
         items = emptyList()
         if (screen == Screen.List) screen = Screen.Locked
@@ -321,6 +337,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         screen = Screen.List
         reload()
         fetchIcons()
+        startSync()
     }
 
     suspend fun reload() {
@@ -420,11 +437,123 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             reload()
             fetchIcons()
+            startSync()
         }
     }
 
     private fun flashReady(info: RecoveryInfo) {
         flash(str(R.string.recovery_ready, info.storedIn.distinct().joinToString(str(R.string.list_separator))))
+    }
+
+    // 端末間の同期
+
+    /** 解錠している間、ほかの端末の変更を取り込む。知らせが届いたらすぐ、届かなくても 30 秒ごと。 */
+    private fun startSync() {
+        val v = vault ?: return
+        if (syncJob?.isActive == true) return
+        syncJob = viewModelScope.launch {
+            withContext(Dispatchers.IO) { runCatching { v.syncResume() } }
+            var last = 0L
+            while (isActive) {
+                refreshSync()
+                if (sync.state != "on") {
+                    delay(2000)
+                    continue
+                }
+                val told = withContext(Dispatchers.IO) { v.syncWait(1u) }
+                val now = SystemClock.elapsedRealtime()
+                if (!isActive || (!told && last != 0L && now - last < 30_000)) continue
+                last = now
+                // つながらないだけなら知らせない（相手が閉じているのは、ふつうのこと）。
+                val changed = withContext(Dispatchers.IO) { runCatching { v.syncPull() }.getOrDefault(false) }
+                if (changed) quietReload()
+            }
+        }
+    }
+
+    private fun endSync() {
+        syncJob?.cancel()
+        syncJob = null
+        syncOpen = false
+        inviteCode = null
+        sync = SyncState("off", emptyList(), null)
+    }
+
+    fun refreshSync() {
+        if (syncJob == null) return
+        vault?.let { sync = it.syncState() }
+    }
+
+    /** この端末の呼び名（ほかの端末に見せる）。 */
+    private fun deviceName(): String =
+        Settings.Global.getString(getApplication<Application>().contentResolver, Settings.Global.DEVICE_NAME)?.takeIf { it.isNotBlank() } ?: Build.MODEL
+
+    fun startInvite() = viewModelScope.launch {
+        val name = deviceName()
+        inviteCode = core { it.syncInvite(name) }
+        refreshSync()
+    }
+
+    fun confirmInvite(code: String) = viewModelScope.launch {
+        core { it.syncInviteConfirm(code) }
+        refreshSync()
+    }
+
+    fun cancelInvite() {
+        inviteCode = null
+        vault?.syncInviteCancel()
+        refreshSync()
+    }
+
+    fun removeDevice(id: String) = viewModelScope.launch {
+        core { it.syncRemove(id) } ?: return@launch
+        refreshSync()
+        reload()
+        flash(str(R.string.sync_removed_done))
+    }
+
+    fun resetSync() = viewModelScope.launch {
+        val name = deviceName()
+        core { it.syncReset(name) }
+        refreshSync()
+        reload()
+    }
+
+    fun startOverSync() = viewModelScope.launch {
+        core { it.syncStartOver() } ?: return@launch
+        endSync()
+        items = emptyList()
+        screen = Screen.Setup
+    }
+
+    fun startJoin(code: String) = viewModelScope.launch {
+        val name = deviceName()
+        join = core { it.syncJoinStart(code.trim(), name) }
+    }
+
+    /** 加わって、項目を取り込む。相手の確認を待つので、時間がかかることがある。 */
+    fun finishJoin() = viewModelScope.launch {
+        val done = core { it.syncJoinFinish() }
+        join = null
+        if (done == null) return@launch
+        screen = Screen.List
+        reload()
+        fetchIcons()
+        startSync()
+    }
+
+    fun cancelJoin(close: Boolean) {
+        vault?.syncJoinCancel()
+        join = null
+        if (close) go(Screen.Setup)
+    }
+
+    /** 検証用: 同期の画面を、見本の状態で出す（確認用のビルドだけ）。 */
+    fun previewSync(state: SyncState, code: String? = null) {
+        if (!BuildConfig.DEBUG) return
+        sync = state
+        inviteCode = code
+        syncOpen = true
     }
 
     // コピー

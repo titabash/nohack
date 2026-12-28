@@ -2,7 +2,7 @@
 resolver = "2"
 members = ["crates/*", "services/*", "verification/poc", "apps/desktop/src-tauri", "apps/browser-extension/native-host"]
 # UI は WASM 向けに trunk でビルドするので、ワークスペースには入れない。
-exclude = ["apps/desktop/ui"]
+exclude = ["apps/desktop/ui", "services/custody/web"]
 
 [workspace.package]
 version = "0.0.0"
@@ -18,6 +18,10 @@ protocol = { path = "crates/protocol" }
 policy-engine = { path = "crates/policy-engine" }
 license = { path = "crates/license" }
 hardware-security = { path = "crates/hardware-security" }
+custody-client = { path = "crates/custody-client" }
+custody-protocol = { path = "crates/custody-protocol" }
+device-sync = { path = "crates/device-sync" }
+p2p-transport = { path = "crates/p2p-transport" }
 storage = { path = "crates/storage" }
 vault-core = { path = "crates/vault-core" }
 browser-protocol = { path = "crates/browser-protocol" }

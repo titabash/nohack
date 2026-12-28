@@ -114,6 +114,7 @@ struct BrandMark: View {
 
 struct SetupView: View {
     @EnvironmentObject var model: AppModel
+    @State private var joining = false
 
     var body: some View {
         GeometryReader { area in
@@ -145,13 +146,18 @@ struct SetupView: View {
         .scrollBounceBehavior(.basedOnSize)
         }
         .safeAreaInset(edge: .bottom) {
-            Button { Task { await model.create() } } label: {
-                if model.busy { Label { Text("準備しています…") } icon: { ProgressView().tint(Brand.onBrand) } } else { Text("始める") }
+            VStack(spacing: 6) {
+                Button { Task { await model.create() } } label: {
+                    if model.busy { Label { Text("準備しています…") } icon: { ProgressView().tint(Brand.onBrand) } } else { Text("始める") }
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                Button("使っている端末とつなぐ") { model.error = nil; joining = true }.buttonStyle(QuietButtonStyle())
             }
-            .buttonStyle(PrimaryButtonStyle()).disabled(model.busy)
+            .disabled(model.busy)
             .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 12)
             .background { BottomFade() }
         }
+        .sheet(isPresented: $joining) { JoinDeviceView() }
     }
 
     private var divider: some View { Rectangle().fill(Color.white.opacity(0.06)).frame(height: 1).padding(.leading, 66) }

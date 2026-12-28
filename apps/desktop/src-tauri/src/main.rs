@@ -19,6 +19,8 @@ mod link;
 mod platform;
 mod shared;
 mod site_icons;
+mod custody;
+mod sync;
 mod updates;
 
 use std::path::PathBuf;
@@ -63,12 +65,18 @@ type DeviceVault = Vault<PlatformKeys>;
 
 struct Inner {
     vault: Option<DeviceVault>,
+    /// 端末間の同期の名簿。使っていなければ None。
+    group: Option<device_sync::Group>,
     last_activity: Instant,
 }
 
 struct AppState {
     vault_path: PathBuf,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
+    /// 端末間の同期。使い始めるまで通信は始めない。
+    sync: Mutex<Option<Arc<sync::DesktopEngine>>>,
+    /// この端末を、別の端末の Vault に加えている途中。
+    joining: Mutex<Option<device_sync::Join>>,
     /// クリップボードへの書き込みの通し番号。後から別のものをコピーしたら古い消去を取りやめる。
     clipboard_generation: AtomicU64,
     /// ブラウザ拡張への入力の確認待ち。
@@ -805,6 +813,10 @@ fn cloud_stores(state: &AppState) -> Vec<Box<dyn ShareStore + Send + Sync>> {
     #[cfg(not(target_os = "macos"))]
     let mut stores: Vec<Box<dyn ShareStore + Send + Sync>> = Vec::new();
     stores.extend(Account::ALL.into_iter().map(|account| account_store(state, account)));
+    #[cfg(test)]
+    if let Some(dir) = state.backup_dir.as_ref().map(|d| d.join("outside")).filter(|d| d.is_dir()) {
+        stores.push(Box::new(tests::FolderStore(dir)));
+    }
     stores
 }
 
@@ -828,6 +840,8 @@ struct PlacedSummary {
 }
 
 const PLACED_FILE: &str = "recovery-places.json";
+/// 預け入れの記録に書く、NoHack のクラウドの名前。
+const CUSTODY_LABEL: &str = "NoHack のクラウド";
 
 fn placed_summary(state: &AppState) -> Option<PlacedSummary> {
     let bytes = std::fs::read(state.vault_path.parent()?.join(PLACED_FILE)).ok()?;
@@ -848,7 +862,18 @@ fn place_shares(state: &AppState, vault_id: &str, shares: Vec<Zeroizing<String>>
     let clouds = cloud_stores(state);
     // 複数の端末で使うモードでは、復旧鍵を作り直せないので、スマートフォンには預けない（これまでどおり）。
     let phone = state.link().filter(|_| state.shared().is_none()).map(|link| link.phone_store());
-    let placed = off_runtime(|| {
+    // NoHack のクラウドに預ける場合は、1 個を先に取り分ける。途中で止まっても「備えがまだ」と分かるように、
+    // 先に印を付ける（全部預けられたら消える）。
+    let (shares, custody) = if custody::active(state) {
+        if let Some(dir) = state.vault_path.parent() {
+            kit::mark_pending(dir);
+        }
+        let (kept, sent) = custody::deposit(state, vault_id, shares);
+        (kept, Some(sent))
+    } else {
+        (shares, None)
+    };
+    let mut placed = off_runtime(|| {
         // スマートフォンを先頭にする: スマートフォンとクラウドがあれば 1 個ずつ、スマートフォンだけなら 2 個。
         let mut outside: Vec<&dyn ShareStore> = phone.iter().map(|p| p as &dyn ShareStore).collect();
         outside.extend(as_refs(&clouds));
@@ -858,6 +883,15 @@ fn place_shares(state: &AppState, vault_id: &str, shares: Vec<Zeroizing<String>>
         // （途中で止まっても、預け先が空にならないように）。
         placement::replace(vault_id, shares, &device, &outside, &everywhere)
     });
+    let mut not_sent = 0;
+    match custody {
+        Some(Ok(())) => placed.stored_in.push(CUSTODY_LABEL.to_owned()),
+        Some(Err(e)) => {
+            eprintln!("custody: {e}");
+            not_sent = 1;
+        }
+        None => {}
+    }
     // スマートフォンの分を、ひとまとまりの預け入れとして見せる（次の問い合わせで渡る）。
     if let Some(phone) = &phone {
         phone.publish();
@@ -865,12 +899,12 @@ fn place_shares(state: &AppState, vault_id: &str, shares: Vec<Zeroizing<String>>
     #[cfg(test)]
     DROPPED.lock().unwrap_or_else(|e| e.into_inner()).push((vault_id.to_owned(), placed.manual.iter().map(|s| s.to_string()).collect()));
     if let Some(dir) = state.vault_path.parent() {
-        if placed.manual.is_empty() {
+        if placed.manual.is_empty() && not_sent == 0 {
             kit::clear_pending(dir);
         } else {
             kit::mark_pending(dir);
         }
-        let summary = PlacedSummary { vault_id: vault_id.to_owned(), stored_in: placed.stored_in.clone(), unplaced: placed.manual.len() };
+        let summary = PlacedSummary { vault_id: vault_id.to_owned(), stored_in: placed.stored_in.clone(), unplaced: placed.manual.len() + not_sent };
         if let Ok(json) = serde_json::to_vec(&summary) {
             let _ = write_private(&dir.join(PLACED_FILE), &json);
         }
@@ -895,6 +929,7 @@ fn store_label(label: &str) -> String {
         "iCloud キーチェーン" => "iCloud Keychain",
         "この端末のキーチェーン" => "This device's keychain",
         "登録したスマートフォン" => return tr!("登録した端末", "Your registered device").to_owned(),
+        CUSTODY_LABEL => "NoHack cloud",
         "Google アカウント" | "google" => "Google account",
         "Microsoft アカウント" | "microsoft" => "Microsoft account",
         _ => label,
@@ -917,7 +952,11 @@ fn collect_shares(state: &AppState, vault_id: &str) -> Result<Vec<Zeroizing<Stri
 
 /// 復旧鍵を作り直して、いま使える置き場所に預け直す。置き場所が増減したときに呼ぶ。
 fn replace_recovery(state: &AppState) -> Result<RecoveryInfo, String> {
-    let (vault_id, shares) = with_vault(state, |v| Ok((v.vault_id().to_owned(), v.rotate_recovery(&mut OsRng)?)))?;
+    // 端末間で同期しているときは、鍵を全て作り直して、ほかの端末にも配る（名簿の世代とそろえるため）。
+    let (vault_id, shares) = match sync::rekey(state) {
+        Some(shares) => (with_vault(state, |v| Ok(v.vault_id().to_owned()))?, shares?),
+        None => with_vault(state, |v| Ok((v.vault_id().to_owned(), v.rotate_recovery(&mut OsRng)?)))?,
+    };
     let info = place_shares(state, &vault_id, shares)?;
     OVEREXPOSED.store(false, Ordering::SeqCst);
     backup_now(state);
@@ -986,6 +1025,10 @@ fn recovery_status(state: &AppState, detail: bool) -> RecoveryStatus {
     if state.shared().is_some() {
         return RecoveryStatus { state: "ready", missing: "", missing_name: String::new(), places: Vec::new() };
     }
+    // 同期している別の端末が、復旧の備えを受け持っている。
+    if placed_summary(state).is_none() && state.has_peers() {
+        return RecoveryStatus { state: "ready", missing: "", missing_name: String::new(), places: Vec::new() };
+    }
     // まだ Vault がなければ、備えるものもない。
     if state.inner.lock().unwrap_or_else(|e| e.into_inner()).vault.is_none() && !DeviceVault::exists(&state.vault_path) {
         return RecoveryStatus { state: "ready", missing: "", missing_name: String::new(), places: Vec::new() };
@@ -1033,7 +1076,14 @@ fn recovery_status(state: &AppState, detail: bool) -> RecoveryStatus {
         places.push(Place { kind: "cloud", name: name.clone(), state: if held(label) > 0 { "ok" } else { "unused" }, shares: held(label) });
     }
 
-    let (state_name, missing, missing_name) = if unplaced {
+    if held(CUSTODY_LABEL) > 0 {
+        places.push(Place { kind: "cloud", name: store_label(CUSTODY_LABEL), state: "ok", shares: 1 });
+    }
+
+    let (state_name, missing, missing_name) = if unplaced && custody::active(state) && held(CUSTODY_LABEL) == 0 {
+        // クラウドに届かなかった。
+        ("incomplete", "retry", String::new())
+    } else if unplaced {
         match (&phone, unused_cloud) {
             (None, _) => ("incomplete", "phone", String::new()),
             // スマートフォンがあるのに置き切れなかった: つないであるクラウドに書けなかった。
@@ -1081,7 +1131,9 @@ fn check_health<R: Runtime>(app: &AppHandle<R>) {
         OVEREXPOSED.store(!placement::overexposed(&vault_id, &everywhere).is_empty(), Ordering::SeqCst);
         // 登録したスマートフォンがあるのに、そのスマートフォン宛ての預け入れが出ていない
         // （以前の版で登録した・預け直しの途中でアプリが終了した）なら、預け直す。
-        if let Some(link) = state.link().filter(|l| l.recovery_phone().is_some()) {
+        // 復旧の備えを同期先の端末が受け持っているときは、何もしない（端末どうしで作り直し合わないように）。
+        let elsewhere = state.has_peers() && placed_summary(&state).is_none();
+        if let Some(link) = state.link().filter(|l| !elsewhere && l.recovery_phone().is_some()) {
             let outbox = link.outbox().status();
             if outbox.unsettled || (!outbox.delivered() && outbox.pending == 0) {
                 rotate_for_phone(&state);
@@ -1237,8 +1289,17 @@ fn connect_account(state: &AppState, account: Account) -> Result<(), String> {
         .map_err(|_| tr!("接続の情報を保存できませんでした。", "Couldn't save the connection.").to_string())
 }
 
-fn finish_in_browser(sign_in: SignIn) -> Result<Zeroizing<String>, cloud_oauth::OAuthError> {
-    // 利用者の既定のブラウザで開く。
+/// 自動テストだけが使う: ブラウザで開くはずだった住所。
+#[cfg(test)]
+static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// 利用者の既定のブラウザで開く。
+fn open_in_browser(url: &str) {
+    #[cfg(test)]
+    OPENED.lock().unwrap().push(url.to_owned());
+    if cfg!(test) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     let mut opener = std::process::Command::new("open");
     #[cfg(windows)]
@@ -1250,7 +1311,11 @@ fn finish_in_browser(sign_in: SignIn) -> Result<Zeroizing<String>, cloud_oauth::
     };
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut opener = std::process::Command::new("xdg-open");
-    let _ = opener.arg(&sign_in.url).status();
+    let _ = opener.arg(url).status();
+}
+
+fn finish_in_browser(sign_in: SignIn) -> Result<Zeroizing<String>, cloud_oauth::OAuthError> {
+    open_in_browser(&sign_in.url);
     sign_in.finish(Duration::from_secs(180))
 }
 
@@ -1270,6 +1335,8 @@ fn cloud_disconnect(state: State<'_, AppState>, account: Account) -> Result<Reco
 /// 同じものを、登録したスマートフォンにも写す（スマートフォンが次に問い合わせてきたときに渡る）。
 /// このパソコンを失ったときに、Vault のデータをスマートフォンから戻せるようにするため。
 fn backup_now(state: &AppState) {
+    sync::announce(state);
+    custody::touched();
     let link = state.link().filter(|_| state.shared().is_none());
     if state.backup_dir.is_none() && link.is_none() {
         return;
@@ -1388,7 +1455,13 @@ fn restore_from_phone(state: State<'_, AppState>) -> Result<RecoveryInfo, String
     let mut shares = payload.shares.clone();
     shares.extend(collect_shares(&state, &payload.vault_id)?);
     let refs: Vec<&str> = shares.iter().map(|s| s.as_str()).collect();
-    let restored = Vault::restore_from_backup(&state.vault_path, provider()?, &payload.backup, &refs, state.protection, &mut OsRng);
+    let mut restored = Vault::restore_from_backup(&state.vault_path, provider()?, &payload.backup, &refs, state.protection, &mut OsRng);
+    if matches!(restored, Err(VaultError::Recovery(RecoveryError::NotEnoughShares { .. }))) {
+        // もう 1 個を NoHack のクラウドに預けてあり、待機も終わっていれば、それと合わせて開く。
+        if let Some(released) = custody::released(&state).filter(|r| r.vault_id == payload.vault_id) {
+            restored = Ok(custody::restore(&state, &released, &shares)?);
+        }
+    }
     let (vault, new_shares) = restored.map_err(|e| match e {
         // スマートフォンには 1 個しかなく、残りはクラウドにある。
         VaultError::Recovery(RecoveryError::NotEnoughShares { .. }) => {
@@ -1477,6 +1550,7 @@ fn unlock<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>) -> Result<(
     let mut vault = Vault::open(&state.vault_path, provider()?).map_err(message)?;
     vault.unlock(unlock_reason()).map_err(message)?;
     state.lock().vault = Some(vault);
+    sync::resume(&state);
     fetch_missing_icons(&app);
     check_health(&app);
     Ok(())
@@ -1521,11 +1595,14 @@ fn recover(state: State<'_, AppState>, shares: Vec<String>) -> Result<RecoveryIn
     let mut inner = state.lock();
     // 復旧はファイルを開き直すので、開いている Vault を先に閉じる。
     inner.vault = None;
+    inner.group = None;
     let refs: Vec<&str> = shares.iter().map(|s| s.as_str()).collect();
     let (vault, new_shares) =
         Vault::recover(&state.vault_path, provider()?, &refs, state.protection, &mut OsRng).map_err(message)?;
     inner.vault = Some(vault);
     drop(inner);
+    // 鍵が全て変わったので、ほかの端末とはつながらない。足し直してもらう。
+    sync::forget(&state);
     let info = place_shares(&state, &vault_id, new_shares)?;
     backup_now(&state);
     Ok(info)
@@ -2007,6 +2084,26 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         shared_reject,
         shared_create,
         sync_now,
+        custody::custody_status,
+        custody::custody_begin,
+        custody::custody_enable,
+        custody::custody_disable,
+        custody::custody_cancel,
+        custody::custody_recover_begin,
+        custody::custody_recover_status,
+        custody::custody_recover_cancel,
+        custody::custody_recover_finish,
+        sync::sync_status,
+        sync::sync_invite,
+        sync::sync_invite_confirm,
+        sync::sync_invite_cancel,
+        sync::sync_remove,
+        sync::sync_pull,
+        sync::sync_join_start,
+        sync::sync_join_finish,
+        sync::sync_join_cancel,
+        sync::sync_reset,
+        sync::sync_start_over,
         link_status,
         link_start_pairing,
         link_confirm,
@@ -2106,7 +2203,9 @@ fn main() {
 
             let state = AppState {
                 vault_path: vault_path(app.handle())?,
-                inner: Mutex::new(Inner { vault: None, last_activity: Instant::now() }),
+                inner: Arc::new(Mutex::new(Inner { vault: None, group: None, last_activity: Instant::now() })),
+                sync: Mutex::new(None),
+                joining: Mutex::new(None),
                 clipboard_generation: AtomicU64::new(0),
                 approvals: Default::default(),
                 protection: KeyProtection::UserVerification,
@@ -2228,6 +2327,24 @@ fn main() {
                         shared.wait_and_pull(Duration::from_secs(2));
                     }
                     None => std::thread::sleep(Duration::from_secs(2)),
+                }
+            });
+
+            // NoHack のクラウドに預けた断片の見回り。
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut last = (None, None);
+                loop {
+                    custody::watch(&handle.state::<AppState>(), &mut last);
+                }
+            });
+
+            // 端末間の同期の見回り。
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut last = None;
+                loop {
+                    sync::watch(&handle.state::<AppState>(), &mut last);
                 }
             });
 
@@ -2386,7 +2503,9 @@ mod tests {
         let app = with_commands(mock_builder()).build(mock_context(noop_assets())).unwrap();
         app.manage(AppState {
             vault_path: dir.join("vault.db"),
-            inner: Mutex::new(Inner { vault: None, last_activity: Instant::now() }),
+            inner: Arc::new(Mutex::new(Inner { vault: None, group: None, last_activity: Instant::now() })),
+                sync: Mutex::new(None),
+                joining: Mutex::new(None),
             clipboard_generation: AtomicU64::new(0),
             approvals: Default::default(),
             protection: KeyProtection::DeviceOnly,
@@ -2583,7 +2702,9 @@ mod tests {
         let app = with_commands(mock_builder()).build(mock_context(noop_assets())).unwrap();
         let state = AppState {
             vault_path: dir.join("vault.db"),
-            inner: Mutex::new(Inner { vault: None, last_activity: Instant::now() }),
+            inner: Arc::new(Mutex::new(Inner { vault: None, group: None, last_activity: Instant::now() })),
+                sync: Mutex::new(None),
+                joining: Mutex::new(None),
             clipboard_generation: AtomicU64::new(0),
             approvals: Default::default(),
             protection: KeyProtection::DeviceOnly,
@@ -3382,6 +3503,216 @@ mod tests {
         assert!(matches!(rt.block_on(link.fetch_backup(Some(&hash))).unwrap(), BackupFetch::New { .. }), "the backup was re-made under the new keys");
         // 既に Vault があるパソコンでは、もう始められない。
         assert!(call::<Value>(&new, "restore_phone_start", json!({})).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// どの端末でも単独で開ける同期: 足す → 同期 → 外す、を画面のコマンドで通す。
+    #[test]
+    fn devices_sync_and_open_alone_through_the_ui_commands() {
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("nohack-desktop-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (mac, w) = device(&root.join("mac"));
+        let (pc, p) = device(&root.join("pc"));
+        let form = |title: &str, password: &str| json!({ "title": title, "username": "u", "url": format!("https://{title}.example"), "password": password, "notes": "" });
+        let titles = |w: &WebviewWindow<MockRuntime>| -> Vec<String> {
+            let mut t: Vec<String> = call::<Vec<Value>>(w, "list_items", json!({})).unwrap().iter().map(|i| i["title"].as_str().unwrap().to_owned()).collect();
+            t.sort();
+            t
+        };
+        call::<Value>(&w, "create_vault", json!({})).unwrap();
+        call::<()>(&w, "save_item", json!({ "id": null, "form": form("one", "pw-one") })).unwrap();
+        assert_eq!(call::<Value>(&w, "sync_status", json!({})).unwrap()["state"], "off");
+
+        // 足す。6 桁が両方の画面で同じになり、違うコードでは進まない。
+        let offer: Value = call(&w, "sync_invite", json!({})).unwrap();
+        assert!(call::<Value>(&p, "sync_join_start", json!({ "code": "nhs1-00" })).is_err());
+        let seen: Value = call(&p, "sync_join_start", json!({ "code": offer["code"] })).unwrap();
+        let invite = call::<Value>(&w, "sync_status", json!({})).unwrap()["invite"].clone();
+        assert_eq!((invite["state"].as_str(), &invite["code"]), (Some("check"), &seen["code"]));
+        assert!(call::<()>(&w, "sync_invite_confirm", json!({ "code": "x" })).is_err());
+        call::<()>(&w, "sync_invite_confirm", json!({ "code": seen["code"] })).unwrap();
+        call::<()>(&p, "sync_join_finish", json!({})).unwrap();
+        assert_eq!(titles(&p), ["one"]);
+
+        // それぞれ単独で開けて、変更は両方へ届く。
+        call::<()>(&p, "lock", json!({})).unwrap();
+        call::<()>(&p, "unlock", json!({})).unwrap();
+        let id = call::<Vec<Value>>(&p, "list_items", json!({})).unwrap()[0]["id"].clone();
+        assert_eq!(call::<(String, String)>(&p, "reveal_item", json!({ "id": id })).unwrap().0, "pw-one");
+        call::<()>(&p, "save_item", json!({ "id": null, "form": form("two", "pw-two") })).unwrap();
+        assert_eq!(call::<usize>(&w, "sync_pull", json!({})).unwrap(), 1);
+        assert_eq!(titles(&w), ["one", "two"]);
+
+        // 復旧の備えは 1 台が受け持つ。加わった端末は、勝手に作り直さない。
+        let on: Value = call(&w, "sync_status", json!({})).unwrap();
+        assert_eq!((on["state"].as_str(), on["recovery_here"].as_bool()), (Some("on"), Some(true)));
+        assert_eq!(call::<Value>(&p, "sync_status", json!({})).unwrap()["recovery_here"], false);
+        assert_eq!(call::<String>(&p, "recovery_state", json!({})).unwrap(), "ready");
+        // 加わった端末で作り直すと、受け持ちが移り、相手の古い断片は片付く。
+        call::<Value>(&p, "refresh_recovery", json!({})).unwrap();
+        call::<usize>(&w, "sync_pull", json!({})).unwrap();
+        assert_eq!(call::<Value>(&w, "sync_status", json!({})).unwrap()["recovery_here"], false);
+        assert_eq!(titles(&w), ["one", "two"]);
+
+        // 外す。外した端末には、以後の変更が届かない。
+        let peer = call::<Value>(&w, "sync_status", json!({})).unwrap()["peers"][0]["id"].clone();
+        call::<Value>(&w, "sync_remove", json!({ "id": peer })).unwrap();
+        call::<()>(&w, "save_item", json!({ "id": null, "form": form("three", "pw") })).unwrap();
+        assert!(call::<usize>(&p, "sync_pull", json!({})).is_err());
+        assert_eq!(call::<Value>(&p, "sync_status", json!({})).unwrap()["state"], "removed");
+        assert_eq!(titles(&p), ["one", "two"]);
+        assert_eq!(call::<Value>(&w, "sync_status", json!({})).unwrap()["state"], "off");
+
+        // 外された端末は、前の Vault をファイルとして残したまま、もう一度参加できる。
+        call::<()>(&p, "sync_start_over", json!({})).unwrap();
+        let kept = std::fs::read_dir(root.join("pc")).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("vault-old-")).count();
+        assert!(kept >= 1);
+        let offer: Value = call(&w, "sync_invite", json!({})).unwrap();
+        let seen: Value = call(&p, "sync_join_start", json!({ "code": offer["code"] })).unwrap();
+        call::<()>(&w, "sync_invite_confirm", json!({ "code": seen["code"] })).unwrap();
+        call::<()>(&p, "sync_join_finish", json!({})).unwrap();
+        assert_eq!(titles(&p), ["one", "three", "two"]);
+        for app in [&mac, &pc] {
+            if let Some(engine) = app.state::<AppState>().engine() {
+                engine.stop();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 利用者のクラウドに見立てたフォルダ（提供元から中身が見える種類）。
+    pub struct FolderStore(pub std::path::PathBuf);
+
+    impl ShareStore for FolderStore {
+        fn label(&self) -> &str {
+            "Google アカウント"
+        }
+        fn provider(&self) -> placement::Provider {
+            placement::Provider::Google
+        }
+        fn is_available(&self) -> bool {
+            self.0.is_dir()
+        }
+        fn put(&self, vault_id: &str, slot: u8, share: &str) -> Result<(), placement::StoreError> {
+            std::fs::write(self.0.join(format!("{vault_id}-{slot}")), share).map_err(|e| placement::StoreError::Failed(e.to_string()))
+        }
+        fn get(&self, vault_id: &str, slot: u8) -> Result<Option<Zeroizing<String>>, placement::StoreError> {
+            Ok(std::fs::read_to_string(self.0.join(format!("{vault_id}-{slot}"))).ok().map(Zeroizing::new))
+        }
+        fn remove(&self, vault_id: &str, slot: u8) -> Result<(), placement::StoreError> {
+            let _ = std::fs::remove_file(self.0.join(format!("{vault_id}-{slot}")));
+            Ok(())
+        }
+    }
+
+    /// クラウドに断片を預け、端末を失い、新しい端末で復旧するまでを、本物のサーバーと通す。
+    #[test]
+    fn a_share_kept_in_the_cloud_restores_a_new_device() {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        if PlatformKeys::new().is_err() {
+            eprintln!("the hardware key store is not available here; skipping");
+            return;
+        }
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let un_b64 = |v: &Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(v.as_str().unwrap()).unwrap();
+        let root = std::env::temp_dir().join(format!("nohack-desktop-custody-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("cloud/outside")).unwrap();
+
+        // サーバーを立てる。
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+        let db = root.join("custody.db");
+        let server = Arc::new(::custody::Custody::open(Some(&db), &origin, [9; 32]).unwrap());
+        runtime.spawn(::custody::http::serve(listener, ::custody::http::router(Arc::clone(&server))));
+        *crate::custody::TEST_ORIGIN.lock().unwrap() = Some(origin.clone());
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let client_data = |kind: &str, challenge: &Value| serde_json::to_vec(&json!({ "type": kind, "challenge": challenge, "origin": origin, "crossOrigin": false })).unwrap();
+        let opened = |what: &str| OPENED.lock().unwrap().iter().rev().find_map(|u| u.split_once(what).map(|(_, rest)| rest.to_owned())).unwrap();
+
+        let (_mac, w) = device(&root.join("mac"));
+        assert_eq!(call::<Value>(&w, "custody_status", json!({})).unwrap()["state"], "off");
+        call::<Value>(&w, "create_vault", json!({})).unwrap();
+        let form = json!({ "title": "GitHub", "username": "tester", "url": "https://github.com", "password": "SECRET-PASSWORD", "notes": "" });
+        call::<()>(&w, "save_item", json!({ "id": null, "form": form })).unwrap();
+
+        // 預け始める。パスキーを登録するまでは、断片を渡さない。
+        call::<()>(&w, "custody_begin", json!({})).unwrap();
+        assert!(call::<Value>(&w, "custody_enable", json!({})).is_err());
+        let (ceremony, options) = server.register_start(&opened("/#register="), None, now()).unwrap();
+        let options = serde_json::to_value(&options).unwrap()["publicKey"].clone();
+        let data = client_data("webauthn.create", &options["challenge"]);
+        let (key, made) = passkey::Passkey::create("localhost", "NoHack", "NoHack", &un_b64(&options["user"]["id"]), &Sha256::digest(&data), now(), &mut OsRng).unwrap();
+        let id = b64(&made.credential_id);
+        let answer = json!({ "id": id, "rawId": id, "type": "public-key", "response": { "attestationObject": b64(&made.attestation_object), "clientDataJSON": b64(&data) } });
+        server.register_finish(&ceremony, &serde_json::from_value(answer).unwrap(), now()).unwrap();
+        let info: Value = call(&w, "custody_enable", json!({})).unwrap();
+        assert_eq!((info["state"].as_str(), &info["stored_in"]), (Some("ready"), &json!(["この端末", "Google アカウント", "NoHack のクラウド"])));
+        assert_eq!(call::<Value>(&w, "custody_status", json!({})).unwrap()["state"], "on");
+
+        // 預けたあとの変更も、控えに入る。
+        let form = json!({ "title": "Later", "username": "u", "url": "https://later.example", "password": "SECRET-LATER", "notes": "" });
+        call::<()>(&w, "save_item", json!({ "id": null, "form": form })).unwrap();
+        crate::custody::watch(&w.state::<AppState>(), &mut (None, None));
+        assert_eq!(call::<Value>(&w, "custody_status", json!({})).unwrap()["state"], "on");
+
+        // 端末を失う。新しい端末で、パスキーで本人確認をして要求する。
+        let (_new, n) = device(&root.join("new"));
+        call::<()>(&n, "custody_recover_begin", json!({})).unwrap();
+        let asking: Value = call(&n, "custody_recover_status", json!({})).unwrap();
+        assert_eq!(asking["state"], "asking");
+        let public: [u8; 32] = (0..32).map(|i| u8::from_str_radix(&opened("/#recover=")[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(asking["code"], custody_client::check_code(&public));
+        let (ceremony, options) = server.sign_in_start(now()).unwrap();
+        let data = client_data("webauthn.get", &serde_json::to_value(&options).unwrap()["publicKey"]["challenge"]);
+        let made = key.assert(&Sha256::digest(&data)).unwrap();
+        let id = b64(&made.credential_id);
+        let answer = json!({ "id": id, "rawId": id, "type": "public-key", "response": {
+            "authenticatorData": b64(&made.authenticator_data), "clientDataJSON": b64(&data), "signature": b64(&made.signature), "userHandle": b64(&made.user_handle) } });
+        let session = server.sign_in_finish(&ceremony, &serde_json::from_value(answer).unwrap(), now()).unwrap();
+        server.request_recovery(&session, public, now()).unwrap();
+        assert_eq!(call::<Value>(&n, "custody_recover_status", json!({})).unwrap()["state"], "waiting");
+        assert!(call::<Value>(&n, "custody_recover_finish", json!({})).is_err());
+
+        // 前の端末からは、要求が見える。
+        crate::custody::watch(&w.state::<AppState>(), &mut (None, None));
+        assert_eq!(call::<Value>(&w, "custody_status", json!({})).unwrap()["pending"].as_array().unwrap().len(), 1);
+
+        // 72 時間たったことにする。
+        rusqlite::Connection::open(&db).unwrap().execute("UPDATE requests SET release_at = requested_at", []).unwrap();
+        assert_eq!(call::<Value>(&n, "custody_recover_status", json!({})).unwrap()["state"], "ready");
+        // 外側の鍵の付いた断片が手元になければ、クラウドの計算結果があっても開けない。
+        std::fs::rename(root.join("cloud/outside"), root.join("cloud/away")).unwrap();
+        assert!(call::<Value>(&n, "custody_recover_finish", json!({})).is_err());
+        std::fs::rename(root.join("cloud/away"), root.join("cloud/outside")).unwrap();
+        call::<Value>(&n, "custody_recover_finish", json!({})).unwrap();
+        let mut found: Vec<(String, String)> = call::<Vec<Value>>(&n, "list_items", json!({}))
+            .unwrap()
+            .iter()
+            .map(|i| (i["title"].as_str().unwrap().to_owned(), call::<(String, String)>(&n, "reveal_item", json!({ "id": i["id"] })).unwrap().0))
+            .collect();
+        found.sort();
+        assert_eq!(found, [("GitHub".into(), "SECRET-PASSWORD".into()), ("Later".into(), "SECRET-LATER".into())]);
+
+        // クラウドのファイルを全て調べても、断片・外側の鍵・題名・パスワードは平文では出てこない。
+        let mut stolen = std::fs::read(&db).unwrap();
+        stolen.extend(std::fs::read(root.join("custody.db-wal")).unwrap_or_default());
+        for secret in ["SECRET-PASSWORD", "SECRET-LATER", "GitHub", "nhr1-", "nho1-"] {
+            assert!(!stolen.windows(secret.len()).any(|w| w == secret.as_bytes()), "{secret}");
+        }
+
+        // やめると、クラウドの分は消える。
+        let info: Value = call(&w, "custody_disable", json!({})).unwrap();
+        assert!(!info["stored_in"].to_string().contains("NoHack"));
+        assert_eq!(rusqlite::Connection::open(&db).unwrap().query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        *crate::custody::TEST_ORIGIN.lock().unwrap() = None;
+        drop(runtime);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

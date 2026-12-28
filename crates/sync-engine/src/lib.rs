@@ -29,6 +29,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod group;
 pub mod shared;
 
 use std::collections::BTreeMap;
@@ -442,6 +443,13 @@ pub enum SyncError {
     Vault(String),
     #[error("key setup is already running on this device")]
     Busy,
+    #[error("this device is not part of the group")]
+    NotAMember,
+    /// 2 台が同時に端末の名簿を変えた。どちらを残すかは利用者が決める。
+    #[error("the device list has split into two versions")]
+    Forked,
+    #[error("the other device sent an unexpected reply")]
+    UnexpectedReply,
 }
 
 impl From<HardwareError> for SyncError {
@@ -2637,5 +2645,29 @@ mod tests {
         let request = Request::Decrypt { record: record("github"), envelope: vec![1, 2, 3], purpose: None };
         assert_eq!(decode::<Request>(&encode(&request)), Some(request));
         assert_eq!(decode::<Request>(b"garbage"), None);
+    }
+}
+
+#[cfg(test)]
+mod proved_rank {
+    use super::*;
+
+    /// Lean で「どの順で取り込んでも同じ行に落ち着く」と証明した順位と、同じ順位であること
+    /// （`verification/lean/NoHack/Rank.lean`）。
+    #[test]
+    fn rows_rank_like_the_proved_model() {
+        let head = |n: &[u64]| {
+            let mut digest = [0u8; 16];
+            digest[15] = n[3] as u8;
+            SyncHead { id: String::new(), version: n[0], deleted: n[1] == 0, updated_at: n[2], digest }
+        };
+        let mut checked = 0;
+        for line in include_str!("../../../verification/lean/vectors/rank.txt").lines() {
+            let (numbers, expected) = line.split_once(" -> ").unwrap();
+            let n: Vec<u64> = numbers.split(' ').map(|x| x.parse().unwrap()).collect();
+            assert_eq!(head(&n[..4]).rank() <= head(&n[4..]).rank(), expected == "1", "{line}");
+            checked += 1;
+        }
+        assert_eq!(checked, 500);
     }
 }

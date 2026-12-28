@@ -9,6 +9,9 @@ import uniffi.mobile_core.DecryptRequest
 import uniffi.mobile_core.Item
 import uniffi.mobile_core.PendingApproval
 import uniffi.mobile_core.RecoveryGuardStatus
+import uniffi.mobile_core.SyncInvite
+import uniffi.mobile_core.SyncPeer
+import uniffi.mobile_core.SyncState
 import uniffi.mobile_core.TotpCode
 import uniffi.mobile_core.brandIcon
 
@@ -47,6 +50,13 @@ internal fun showPreview(context: Context, name: String, model: AppModel, approv
             // 共有の区画があると空の案内は出ないので、共有はまだ始めていない状態にする。
             shared.preview(SharedStage.Off)
         }
+        "sync", "sync-invite", "sync-check" -> {
+            model.preview(Screen.List, previewItems(context))
+            val peers = listOf(SyncPeer("a", "MacBook Air", (System.currentTimeMillis() / 1000 - 120).toULong()), SyncPeer("b", "iPhone", null))
+            val invite = if (name == "sync-check") SyncInvite("check", "MacBook Air", "482913") else null
+            model.previewSync(SyncState("on", peers, invite), if (name == "sync") null else "nhs1-" + "0123456789abcdef".repeat(12))
+        }
+        "join" -> model.preview(Screen.Join)
         "list" -> model.preview(Screen.List, previewItems(context))
         "list-long" -> model.preview(
             Screen.List,

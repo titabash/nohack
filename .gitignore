@@ -1,6 +1,7 @@
 target/
 .DS_Store
 apps/desktop/ui/dist/
+services/custody/web/dist/
 apps/desktop/src-tauri/gen/
 .env.local
 apps/android/.gradle/

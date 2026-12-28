@@ -22,3 +22,6 @@ passkey.workspace = true
 thiserror.workspace = true
 rand_core.workspace = true
 hex.workspace = true
+
+[dev-dependencies]
+hardware-security = { workspace = true, features = ["insecure-software-keys"] }

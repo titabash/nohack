@@ -1,0 +1,9 @@
+name = "nohack"
+defaultTargets = ["NoHack", "vectors"]
+
+[[lean_lib]]
+name = "NoHack"
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"

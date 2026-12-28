@@ -302,6 +302,10 @@ enum Screen {
     Import,
     /// このパソコンを、ほかのパソコンの操作を承認する側として使う。
     Approver,
+    /// 別の端末の Vault を、このパソコンでも使えるようにする。
+    Join,
+    /// NoHack のクラウドに預けた断片で、新しい端末に復旧する。
+    CloudRecover,
 }
 
 #[derive(Clone, Copy)]
@@ -453,6 +457,13 @@ fn PageHead(title: &'static str, back: Screen) -> impl IntoView {
 #[component]
 fn Setup() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
+    // クラウドが設定されているビルドだけで出す。
+    let cloud_recovery = RwSignal::new(false);
+    spawn_local(async move {
+        if let Ok(found) = invoke::<CustodyStatus>("custody_status", &NoArgs {}).await {
+            let _ = cloud_recovery.try_set(found.state != "unavailable");
+        }
+    });
     // 作成したら、続けてスマートフォンを登録する（復旧断片の置き場所になる）。
     let create = move |_| ctx.run("create_vault", NoArgs {}, move |_: RecoveryInfo| ctx.go(Screen::PhoneSetup));
     let share = move |_| ctx.run("shared_start", NoArgs {}, move |_: ()| ctx.go(Screen::Pairing));
@@ -511,11 +522,29 @@ fn Setup() -> impl IntoView {
                     </span>
                     {icon("chev-right")}
                 </button>
-                <button class="option" disabled=move || ctx.busy.get() on:click=share>
+                <Show when=move || cloud_recovery.get()>
+                    <button class="option" disabled=move || ctx.busy.get() on:click=move |_| ctx.go(Screen::CloudRecover)>
+                        {icon("cloud")}
+                        <span class="option-text">
+                            <strong>{tr!("NoHack のクラウドを使って復旧", "Recover using the NoHack cloud")}</strong>
+                            <span>{tr!("パスキーで本人確認をして、72 時間後に項目を戻します。", "Verify with your passkey, then get your items back after 72 hours.")}</span>
+                        </span>
+                        {icon("chev-right")}
+                    </button>
+                </Show>
+                <button class="option" disabled=move || ctx.busy.get() on:click=move |_| ctx.go(Screen::Join)>
                     {icon("devices")}
                     <span class="option-text">
-                        <strong>{tr!("複数の端末で始める", "Use multiple devices")}</strong>
-                        <span>{tr!("鍵を分けて持ちます。1 台を失っても開けません。", "Your key is split across devices, so one lost device can't open it.")}</span>
+                        <strong>{tr!("使っている端末とつなぐ", "Connect to a device you already use")}</strong>
+                        <span>{tr!("別の端末の項目を、この{device}でも使えるようにします。どちらも単独で開けます。", "Use the same items on this {device}. Each device opens on its own.", device = pad(platform().0))}</span>
+                    </span>
+                    {icon("chev-right")}
+                </button>
+                <button class="option" disabled=move || ctx.busy.get() on:click=share>
+                    {icon("key")}
+                    <span class="option-text">
+                        <strong>{tr!("鍵を分けて持つ", "Split the key across devices")}</strong>
+                        <span>{tr!("開くたびに 2 台が必要です。1 台を盗まれても開けません。", "Opening needs two devices each time, so one stolen device can't open it.")}</span>
                     </span>
                     {icon("chev-right")}
                 </button>
@@ -1352,6 +1381,487 @@ fn DevicesSection() -> impl IntoView {
                 view! { {head} <p class="hint">{intro}</p> {devices} {mode} {pairing} }.into_any()
             }}
         </section>
+    }
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+struct RecoveryRequest {
+    id: String,
+    requested_at: u64,
+    release_at: u64,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+struct CustodyStatus {
+    state: String,
+    has_place: bool,
+    pending: Vec<RecoveryRequest>,
+}
+
+/// 「12月31日(木) 15:04」のような、この端末の時刻。
+fn moment(at: u64) -> String {
+    let date = js_sys::Date::new(&JsValue::from_f64(at as f64 * 1000.0));
+    let options = js_sys::Object::new();
+    for (key, value) in [("month", "short"), ("day", "numeric"), ("weekday", "short"), ("hour", "numeric"), ("minute", "2-digit")] {
+        let _ = js_sys::Reflect::set(&options, &key.into(), &value.into());
+    }
+    date.to_locale_string(i18n::tag(), &options).into()
+}
+
+/// 状態を 1 秒ごとに読み、変わったときだけ描き直す。
+fn custody_state() -> RwSignal<Option<CustodyStatus>> {
+    let status = RwSignal::new(None::<CustodyStatus>);
+    let refresh = move || {
+        spawn_local(async move {
+            if let Ok(found) = invoke::<CustodyStatus>("custody_status", &NoArgs {}).await {
+                if status.try_get_untracked().is_some_and(|shown| shown.as_ref() != Some(&found)) {
+                    status.set(Some(found));
+                }
+            }
+        })
+    };
+    refresh();
+    if let Ok(handle) = set_interval_with_handle(refresh, Duration::from_secs(1)) {
+        on_cleanup(move || handle.clear());
+    }
+    status
+}
+
+/// 身に覚えのない復旧の要求の知らせ（一覧と設定に出す）。
+#[component]
+fn RecoveryRequests(status: RwSignal<Option<CustodyStatus>>) -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    move || {
+        status.get().map(|st| st.pending).unwrap_or_default().into_iter().map(|p| {
+            let id = p.id.clone();
+            view! {
+                <div class="callout warn">{icon("alert")}<span>{tr!(
+                    "{asked}に、NoHack のクラウドを使った復旧が要求されました。{at}から復旧できるようになります。身に覚えがなければ取り消してください。",
+                    "Someone asked to recover your vault using the NoHack cloud ({asked}). It can go ahead from {at}. If this wasn't you, cancel it.",
+                    asked = moment(p.requested_at),
+                    at = moment(p.release_at)
+                )}</span></div>
+                <button class="danger" disabled=move || ctx.busy.get() on:click=move |_| {
+                    ctx.run("custody_cancel", IdArgs { id: id.clone() }, move |_: ()| ctx.notice.set(Some(tr!("要求を取り消しました。", "Request cancelled.").into())))
+                }>{tr!("復旧の要求を取り消す", "Cancel the recovery request")}</button>
+            }
+        }).collect_view()
+    }
+}
+
+/// NoHack のクラウドに、復旧断片を 1 個だけ預ける。クラウドが設定されていないビルドでは出さない。
+#[component]
+fn CustodySection() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let status = custody_state();
+    let sure = RwSignal::new(false);
+    let begin = move |_| ctx.run("custody_begin", NoArgs {}, move |_: ()| ctx.notice.set(Some(tr!("ブラウザが開きます。パスキーを登録してください。", "Your browser will open. Add a passkey there.").into())));
+    let enable = move |_| {
+        ctx.run("custody_enable", NoArgs {}, move |_: RecoveryInfo| {
+            ctx.refresh_cloud();
+            ctx.notice.set(Some(tr!("復旧断片を 1 個預けました。", "One recovery share is now in the cloud.").into()));
+        })
+    };
+    let disable = move |_| {
+        if !sure.get_untracked() {
+            sure.set(true);
+            return;
+        }
+        ctx.run("custody_disable", NoArgs {}, move |_: RecoveryInfo| {
+            sure.set(false);
+            ctx.refresh_cloud();
+            ctx.notice.set(Some(tr!("クラウドに預けたものを消しました。", "Removed from the cloud.").into()));
+        })
+    };
+    let quit = move || view! {
+        <button class="link" type="button" disabled=move || ctx.busy.get() on:click=disable>
+            {move || if sure.get() { tr!("もう一度押すと、クラウドから消します", "Click again to delete from the cloud") } else { tr!("預けるのをやめる", "Stop using the cloud") }}
+        </button>
+    };
+    move || {
+        let st = status.get().filter(|st| st.state != "unavailable")?;
+        let (class, pill) = match st.state.as_str() {
+            "on" => ("pill ok", tr!("預けています", "On")),
+            "failed" => ("pill bad", tr!("確認できません", "Not verified")),
+            "stale" => ("pill warn", tr!("止まっています", "Paused")),
+            "linking" => ("pill warn", tr!("パスキー待ち", "Needs passkey")),
+            _ => ("pill", tr!("オフ", "Off")),
+        };
+        let body = match st.state.as_str() {
+            "on" | "failed" => view! {
+                <p class="hint">{if st.state == "on" {
+                    tr!("端末を失ったら、パスキーでの本人確認と 72 時間の待機のあと、もう 1 つの置き場所と合わせて復旧できます。", "If you lose this device, you can recover with your passkey, a 72-hour wait, and your other place.")
+                } else {
+                    tr!("預けた断片を確かめられませんでした。通信を確かめるか、預け直してください。", "The share couldn't be verified. Check your connection, or store it again.")
+                }}</p>
+                {(st.state == "failed").then(|| view! { <button disabled=move || ctx.busy.get() on:click=enable>{tr!("預け直す", "Store it again")}</button> })}
+                <button disabled=move || ctx.busy.get() on:click=begin>{tr!("パスキーを追加", "Add another passkey")}</button>
+                {quit()}
+            }.into_any(),
+            "stale" => view! {
+                <p class="hint">{tr!("別の端末が鍵を作り直したので、クラウドの分は古くなりました。この端末でもう一度預けられます。", "Another device made new keys, so the cloud's share is out of date. You can store it again from this device.")}</p>
+                <button disabled=move || ctx.busy.get() on:click=enable>{tr!("預け直す", "Store it again")}</button>
+                {quit()}
+            }.into_any(),
+            "linking" => view! {
+                <p class="hint">{tr!("ブラウザの画面で、復旧用のパスキーを登録してください。", "Add a recovery passkey in your browser.")}</p>
+                <button class="primary" disabled=move || ctx.busy.get() on:click=enable>{tr!("登録が済んだので預ける", "I've added it — continue")}</button>
+                <button disabled=move || ctx.busy.get() on:click=begin>{tr!("ブラウザの画面を開き直す", "Open the page again")}</button>
+                {quit()}
+            }.into_any(),
+            _ => view! {
+                <p class="hint">{tr!(
+                    "復旧断片を 1 個だけ預けます。クラウドが全て盗まれても、パスワードは開けません。開くための鍵は、クラウドに送りません。",
+                    "Stores just one recovery share. Even if the whole cloud is stolen, your passwords can't be opened: the key needed for that is never sent there."
+                )}</p>
+                {(!st.has_place).then(|| view! { <p class="hint small">{tr!("先に、別の端末を登録するか、クラウドのアカウントに接続してください。", "First add another device or connect a cloud account.")}</p> })}
+                <button disabled=move || ctx.busy.get() || !st.has_place on:click=begin>{tr!("預け始める", "Get started")}</button>
+            }.into_any(),
+        };
+        Some(view! {
+            <section class="card">
+                <div class="card-head"><span class="chip">{icon("cloud")}</span><h2>{tr!("NoHack のクラウド", "NoHack cloud")}</h2><span class=class>{pill}</span></div>
+                <RecoveryRequests status />
+                {body}
+            </section>
+        })
+    }
+}
+
+/// NoHack のクラウドに預けた断片で、新しい端末に復旧する。待機の間、アプリを閉じてもよい。
+#[component]
+fn CloudRecover() -> impl IntoView {
+    #[derive(Clone, PartialEq, Deserialize)]
+    struct Progress {
+        state: String,
+        code: String,
+        until: Option<u64>,
+    }
+    let ctx = expect_context::<Ctx>();
+    let progress = RwSignal::new(None::<Progress>);
+    let refresh = move || {
+        spawn_local(async move {
+            match invoke::<Progress>("custody_recover_status", &NoArgs {}).await {
+                Ok(found) if progress.try_get_untracked().is_some_and(|shown| shown.as_ref() != Some(&found)) => progress.set(Some(found)),
+                Err(e) if progress.try_get_untracked() == Some(None) => ctx.error.set(Some(e)),
+                _ => {}
+            }
+        })
+    };
+    refresh();
+    if let Ok(handle) = set_interval_with_handle(refresh, Duration::from_secs(5)) {
+        on_cleanup(move || handle.clear());
+    }
+    let begin = move |_| ctx.run("custody_recover_begin", NoArgs {}, move |_: ()| refresh());
+    let cancel = move |_| ctx.run("custody_recover_cancel", NoArgs {}, move |_: ()| refresh());
+    let finish = move |_| ctx.run("custody_recover_finish", NoArgs {}, move |info: RecoveryInfo| ctx.show_recovery(info));
+    let connect = move |account: String| ctx.run("cloud_connect_for_restore", AccountArgs { account }, move |_: ()| ctx.refresh_cloud());
+    ctx.refresh_cloud();
+    view! {
+        <div class="panel">
+            <PageHead title=tr!("NoHack のクラウドを使って復旧", "Recover using the NoHack cloud") back=Screen::Setup />
+            {move || match progress.get() {
+                None => view! { <div class="spinner"></div> }.into_any(),
+                Some(p) => match p.state.as_str() {
+                    "asking" => view! {
+                        <p class="hint">{tr!("ブラウザの画面で、この 6 桁を入力し、パスキーで本人確認をしてください。", "In your browser, enter these 6 digits and verify with your passkey.")}</p>
+                        <p class="sas">{p.code}</p>
+                        <button disabled=move || ctx.busy.get() on:click=begin>{tr!("ブラウザの画面を開き直す", "Open the page again")}</button>
+                        <button class="link" type="button" disabled=move || ctx.busy.get() on:click=cancel>{tr!("やめる", "Cancel")}</button>
+                    }.into_any(),
+                    "waiting" => view! {
+                        <div class="callout">{icon("clock")}<span>{tr!("{at}から復旧できます。それまで、アプリを閉じてかまいません。", "You can recover from {at}. You can close the app until then.", at = moment(p.until.unwrap_or_default()))}</span></div>
+                        <p class="hint">{tr!("この待ち時間は、他人が勝手に復旧しようとしたときに、気付いて取り消すためのものです。", "The wait gives you time to notice and cancel if someone else is trying to get in.")}</p>
+                    }.into_any(),
+                    "ready" => view! {
+                        <p class="hint">{tr!("クラウドの準備ができました。もう 1 つの置き場所の復旧断片と合わせて開きます。前に登録したスマートフォンや別のパソコンに預けている場合は、「登録した端末から復旧」に進んでください。", "The cloud is ready. Your vault opens together with the share in your other place. If that's a phone or computer you registered, use Restore from a registered device.")}</p>
+                        <button class="primary big" disabled=move || ctx.busy.get() on:click=finish>{tr!("復旧する", "Recover")}</button>
+                        <button disabled=move || ctx.busy.get() on:click=move |_| ctx.go(Screen::RestorePhone)>{icon("phone")}<span>{tr!("登録した端末から復旧", "Restore from a registered device")}</span></button>
+                        {move || ctx.cloud.get().map(|c| c.accounts.into_iter().filter(|a| a.configured && !a.connected).map(|a| {
+                            let id = a.id.clone();
+                            view! { <button disabled=move || ctx.busy.get() on:click=move |_| connect(id.clone())>{tr!("{name}を接続", "Connect {name}", name = a.name)}</button> }
+                        }).collect_view())}
+                    }.into_any(),
+                    "closed" => view! {
+                        <div class="callout warn">{icon("alert")}<span>{tr!("この要求は、取り消されたか、期限が過ぎました。", "This request was cancelled or has expired.")}</span></div>
+                        <button disabled=move || ctx.busy.get() on:click=cancel>{tr!("最初からやり直す", "Start over")}</button>
+                    }.into_any(),
+                    _ => view! {
+                        <p class="hint">{tr!(
+                            "預けたときに登録したパスキーと、もう 1 つの置き場所（登録した端末、iCloud キーチェーンなど）が要ります。安全のため、要求してから 72 時間待ちます。",
+                            "You'll need the passkey you added, plus your other place (a registered device, iCloud Keychain and so on). For safety there's a 72-hour wait."
+                        )}</p>
+                        <button class="primary big" disabled=move || ctx.busy.get() on:click=begin>{tr!("始める", "Get started")}</button>
+                    }.into_any(),
+                },
+            }}
+        </div>
+    }
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+struct SyncPeer {
+    id: String,
+    name: String,
+    synced_at: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+struct SyncInvite {
+    state: String,
+    name: String,
+    code: String,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+struct SyncStatus {
+    state: String,
+    peers: Vec<SyncPeer>,
+    invite: Option<SyncInvite>,
+    recovery_here: bool,
+}
+
+#[derive(Serialize)]
+struct CodeArgs {
+    code: String,
+}
+
+/// 「3 分前」のような言い方。
+fn ago(at: Option<u64>) -> String {
+    let Some(at) = at else { return tr!("まだ同期していません", "Not synced yet").into() };
+    match (js_sys::Date::now() / 1000.0) as u64 {
+        now if now < at + 90 => tr!("同期済み", "Up to date").into(),
+        now if now < at + 5400 => tr!("{n} 分前に同期", "Synced {n} min ago", n = (now - at) / 60),
+        now if now < at + 129_600 => tr!("{n} 時間前に同期", "Synced {n} h ago", n = (now - at) / 3600),
+        now => tr!("{n} 日前に同期", "Synced {n} days ago", n = (now - at) / 86_400),
+    }
+}
+
+/// 端末間の同期。どの端末でも単独で開ける。端末を足す・外す。
+#[component]
+fn SyncSection() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let status = RwSignal::new(None::<SyncStatus>);
+    let offer = RwSignal::new(None::<PairingOffer>);
+    // 外す前に、もう一度確かめている端末。
+    let removing = RwSignal::new(None::<String>);
+    let refresh = move || {
+        spawn_local(async move {
+            if let Ok(found) = invoke::<SyncStatus>("sync_status", &NoArgs {}).await {
+                // 変わったときだけ描き直す（押している途中のボタンを作り直さない）。
+                if status.try_get_untracked().is_some_and(|shown| shown.as_ref() != Some(&found)) {
+                    status.set(Some(found));
+                }
+            }
+        })
+    };
+    refresh();
+    if let Ok(handle) = set_interval_with_handle(refresh, Duration::from_secs(1)) {
+        on_cleanup(move || handle.clear());
+    }
+    let start = move |_| {
+        ctx.run("sync_invite", NoArgs {}, move |made: PairingOffer| {
+            offer.set(Some(made));
+            refresh();
+        })
+    };
+    let stop = move |_| {
+        offer.set(None);
+        ctx.run("sync_invite_cancel", NoArgs {}, move |_: ()| refresh());
+    };
+    let copy = move |_| {
+        #[derive(Serialize)]
+        struct Args {
+            text: String,
+        }
+        let Some(made) = offer.get_untracked() else { return };
+        ctx.run("copy_text", Args { text: made.code }, move |_: ()| {
+            ctx.notice.set(Some(tr!("コードをコピーしました。使えるのは 10 分以内に 1 台だけです。", "Code copied. It works for one device, within 10 minutes.").into()))
+        });
+    };
+    let recovered = move |info: RecoveryInfo| {
+        removing.set(None);
+        refresh();
+        ctx.refresh_cloud();
+        ctx.notice.set(Some(if info.state == "ready" {
+            tr!("鍵を作り直しました。", "New keys are in place.").into()
+        } else {
+            tr!("鍵を作り直しました。復旧の備えも確かめてください。", "New keys are in place. Check your recovery setup too.").into()
+        }));
+    };
+    let invite = move |st: &SyncStatus| match st.invite.clone() {
+        Some(SyncInvite { state, name, code }) if state == "check" => {
+            let shown = code.clone();
+            view! {
+                <p class="small">{tr!(
+                    "「{name}」が参加しようとしています。その端末の画面の 6 桁と同じか確かめてください。",
+                    "\u{201c}{name}\u{201d} wants to join. Check that these 6 digits match that device.",
+                    name = name
+                )}</p>
+                <p class="sas">{shown}</p>
+                <div class="inline">
+                    <button disabled=move || ctx.busy.get() on:click=stop>{tr!("違う", "Don't match")}</button>
+                    <button class="primary" disabled=move || ctx.busy.get()
+                        on:click=move |_| ctx.run("sync_invite_confirm", CodeArgs { code: code.clone() }, move |_: ()| { offer.set(None); refresh() })>
+                        {tr!("同じ。加える", "They match — add")}
+                    </button>
+                </div>
+            }
+            .into_any()
+        }
+        Some(SyncInvite { state, name, .. }) if state == "confirmed" => view! {
+            <p class="caption">{tr!("「{name}」に渡しています…", "Setting up \u{201c}{name}\u{201d}…", name = name)}</p>
+        }
+        .into_any(),
+        Some(SyncInvite { state, .. }) if state == "waiting" => view! {
+            {move || offer.get().and_then(|o| o.qr_svg).map(|svg| view! { <div class="qr" inner_html=svg></div> })}
+            <p class="caption">{tr!(
+                "新しい端末の NoHack で「使っている端末とつなぐ」を開き、このコードを読み取るか貼り付けてください。",
+                "On the new device, open \u{201c}Connect to a device you already use\u{201d} in NoHack, then scan or paste this code."
+            )}</p>
+            <button type="button" disabled=move || ctx.busy.get() || offer.get().is_none() on:click=copy>{tr!("コードをコピー", "Copy code")}</button>
+            <button disabled=move || ctx.busy.get() on:click=stop>{tr!("やめる", "Cancel")}</button>
+        }
+        .into_any(),
+        _ => view! {
+            <button disabled=move || ctx.busy.get() on:click=start>{icon("plus")}<span>{tr!("端末を加える", "Add a device")}</span></button>
+        }
+        .into_any(),
+    };
+    let peers = move |st: &SyncStatus| {
+        st.peers
+            .iter()
+            .cloned()
+            .map(|peer| {
+                let (ask, remove, asked) = (peer.id.clone(), peer.id.clone(), peer.id.clone());
+                let name = peer.name.clone();
+                view! {
+                    <div class="status-line">
+                        {icon("devices")}
+                        <span>{peer.name}<small class="muted">{" · "}{ago(peer.synced_at)}</small></span>
+                        <button class="link" type="button" disabled=move || ctx.busy.get() on:click=move |_| removing.set(Some(ask.clone()))>{tr!("外す", "Remove")}</button>
+                    </div>
+                    {move || (removing.get().as_ref() == Some(&asked)).then(|| {
+                        let id = remove.clone();
+                        view! {
+                            <div class="callout warn">{icon("alert")}<span>{tr!(
+                                "「{name}」には、以後の変更が届かなくなります。その端末に既にある項目は消せません。失くした・盗まれたときは、大事なサイトのパスワードも変えてください。",
+                                "\u{201c}{name}\u{201d} won't get any further changes. Items already on it can't be erased, so if it was lost or stolen, also change your important passwords.",
+                                name = name.clone()
+                            )}</span></div>
+                            <div class="inline">
+                                <button disabled=move || ctx.busy.get() on:click=move |_| removing.set(None)>{tr!("やめる", "Cancel")}</button>
+                                <button class="danger" disabled=move || ctx.busy.get()
+                                    on:click=move |_| ctx.run("sync_remove", IdArgs { id: id.clone() }, recovered)>{tr!("外して鍵を作り直す", "Remove and make new keys")}</button>
+                            </div>
+                        }
+                    })}
+                }
+            })
+            .collect_view()
+    };
+    view! {
+        <section class="card">
+            {move || {
+                let found = status.get();
+                let on = found.as_ref().is_some_and(|st| st.state == "on");
+                let head = view! {
+                    <div class="card-head">
+                        <span class="chip">{icon("devices")}</span>
+                        <h2>{tr!("端末間の同期", "Sync across devices")}</h2>
+                        {on.then(|| view! { <span class="pill ok">{tr!("オン", "On")}</span> })}
+                    </div>
+                };
+                let Some(st) = found else { return head.into_any() };
+                let body = match st.state.as_str() {
+                    "removed" => view! {
+                        <div class="callout warn">{icon("alert")}<span>{tr!(
+                            "この端末は、別の端末から外されました。新しい変更は届きません。もう一度使うには、最初からつなぎ直してください。",
+                            "This device was removed from another device and no longer gets changes. To use it again, start over and reconnect."
+                        )}</span></div>
+                        <button disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_start_over", NoArgs {}, move |_: ()| ctx.go(Screen::Setup))>{tr!("最初からつなぎ直す", "Start over")}</button>
+                        <p class="hint small">{tr!("今の項目は消さず、ファイルとして残します。", "Your current items are kept as a file.")}</p>
+                    }.into_any(),
+                    "forked" => view! {
+                        <div class="callout warn">{icon("alert")}<span>{tr!(
+                            "端末の一覧が 2 通りに分かれたので、同期を止めました。2 台で同時に端末を加えたり外したりすると起きます。心当たりがなければ、見覚えのない端末がないか確かめてください。",
+                            "Your devices disagree about the device list, so syncing has stopped. This happens when two devices change the list at once. If you didn't do that, check for devices you don't recognize."
+                        )}</span></div>
+                        <button disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_reset", NoArgs {}, recovered)>{tr!("この端末を正として作り直す", "Reset using this device")}</button>
+                        <button disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_start_over", NoArgs {}, move |_: ()| ctx.go(Screen::Setup))>{tr!("別の端末につなぎ直す", "Reconnect to another device")}</button>
+                    }.into_any(),
+                    _ => view! {
+                        <p class="hint">{tr!(
+                            "どの端末でも単独で開けます。項目は、端末どうしで暗号化したままやり取りします。",
+                            "Every device opens on its own. Items travel between your devices end-to-end encrypted."
+                        )}</p>
+                        {peers(&st)}
+                        {(on && !st.recovery_here).then(|| view! { <p class="hint small">{tr!("復旧の備えは、別の端末が受け持っています。", "Another device takes care of recovery.")}</p> })}
+                        {invite(&st)}
+                    }.into_any(),
+                };
+                view! { {head} {body} }.into_any()
+            }}
+        </section>
+    }
+}
+
+/// 別の端末の Vault を、このパソコンでも使えるようにする（最初の画面から開く）。
+#[component]
+fn JoinVault() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let code = RwSignal::new(String::new());
+    let check = RwSignal::new(None::<(String, String)>);
+    let start = move |ev: SubmitEvent| {
+        ev.prevent_default();
+        #[derive(Deserialize)]
+        struct Seen {
+            name: String,
+            code: String,
+        }
+        ctx.run("sync_join_start", CodeArgs { code: code.get_untracked().trim().to_owned() }, move |seen: Seen| check.set(Some((seen.name, seen.code))))
+    };
+    let cancel = move |_| {
+        check.set(None);
+        ctx.run("sync_join_cancel", NoArgs {}, |_: ()| {});
+    };
+    let finish = move |_| {
+        ctx.run("sync_join_finish", NoArgs {}, move |_: ()| {
+            ctx.go(Screen::List);
+            ctx.notice.set(Some(tr!("つながりました。この端末だけでも開けます。", "Connected. This device can open your vault on its own.").into()));
+        })
+    };
+    view! {
+        <form class="panel" on:submit=start>
+            <PageHead title=tr!("使っている端末とつなぐ", "Connect to a device you already use") back=Screen::Setup />
+            {move || match check.get() {
+                None => view! {
+                    <p class="hint">{tr!(
+                        "使っている端末の「設定 → 端末間の同期 → 端末を加える」でコードを出し、ここに貼り付けてください。",
+                        "On the device you already use, open Settings → Sync across devices → Add a device, then paste the code here."
+                    )}</p>
+                    <label class="field">
+                        <span>{tr!("使っている端末のコード", "Code from your other device")}</span>
+                        <textarea rows="3" placeholder="nhs1-…" spellcheck="false" prop:value=move || code.get() on:input:target=move |ev| code.set(ev.target().value())></textarea>
+                    </label>
+                    <div class="actions"><button class="primary big" type="submit" disabled=move || ctx.busy.get() || code.get().trim().is_empty()>{tr!("つなぐ", "Connect")}</button></div>
+                }.into_any(),
+                Some((name, digits)) => view! {
+                    <p class="hint">{tr!(
+                        "「{name}」の画面の 6 桁と同じか確かめてください。同じなら、両方の端末で「同じ」を押します。",
+                        "Check that these 6 digits match \u{201c}{name}\u{201d}. If they do, confirm on both devices.",
+                        name = name
+                    )}</p>
+                    <p class="sas">{digits}</p>
+                    <div class="inline">
+                        <button type="button" disabled=move || ctx.busy.get() on:click=cancel>{tr!("違う", "Don't match")}</button>
+                        <button type="button" class="primary" disabled=move || ctx.busy.get() on:click=finish>
+                            {move || if ctx.busy.get() { tr!("相手の端末での確認を待っています…", "Waiting for the other device…") } else { tr!("同じ", "They match") }}
+                        </button>
+                    </div>
+                }.into_any(),
+            }}
+        </form>
     }
 }
 
@@ -2197,6 +2707,7 @@ fn Settings() -> impl IntoView {
         <div class="panel">
             <PageHead title=tr!("設定", "Settings") back=Screen::List />
             <RecoveryStrength />
+            <Show when=move || !ctx.shared.get()><CustodySection /><SyncSection /></Show>
             <DevicesSection />
             <section class="card">
                 <div class="card-head"><span class="chip">{icon("shield")}</span><h2>{tr!("ほかのパソコンを承認する", "Approve for another computer")}</h2></div>
@@ -2243,9 +2754,9 @@ fn Settings() -> impl IntoView {
                 <div class="card-head"><span class="chip">{icon("laptop")}</span><h2>{tr!("この端末", "This device")}</h2></div>
                 <p class="hint">
                     {move || if ctx.shared.get() {
-                        tr!("複数の端末で使うモードです。", "Multi-device mode.")
+                        tr!("鍵を分けて持つモードです。開くには、もう 1 台の確認が必要です。", "Split-key mode. Opening needs another device.")
                     } else {
-                        tr!("この端末だけで使うモードです。", "Single-device mode.")
+                        tr!("この端末だけで開けるモードです。", "This device opens your vault on its own.")
                     }}
                 </p>
             </section>
@@ -2289,6 +2800,7 @@ fn avatar(title: &str) -> (String, String) {
 #[component]
 fn List() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
+    let custody = custody_state();
     let items = RwSignal::new(Vec::<Item>::new());
     let query = RwSignal::new(String::new());
     let loaded = RwSignal::new(false);
@@ -2520,6 +3032,7 @@ fn List() -> impl IntoView {
                     _ => None,
                 }
             }}
+            <RecoveryRequests status=custody />
             {move || (can_strengthen(ctx) && recovery_state(ctx) == "ready").then(|| view! {
                 <button class="nudge option slim" on:click=move |_| ctx.go(Screen::Settings)>
                     {icon("shield")}
@@ -3211,7 +3724,12 @@ fn App() -> impl IntoView {
                 ctx.go(Screen::List)
             }
             Screen::Recover => ctx.go(Screen::Locked),
-            Screen::Restore => ctx.go(Screen::Setup),
+            Screen::Restore | Screen::CloudRecover => ctx.go(Screen::Setup),
+            // 確認を待っている間は、途中でやめない（相手の画面とずれるため）。
+            Screen::Join if !ctx.busy.get_untracked() => {
+                spawn_local(async { let _ = invoke::<()>("sync_join_cancel", &NoArgs {}).await; });
+                ctx.go(Screen::Setup)
+            }
             Screen::RestorePhone => {
                 spawn_local(async { let _ = invoke::<()>("restore_phone_cancel", &NoArgs {}).await; });
                 ctx.go(Screen::Setup)
@@ -3242,6 +3760,8 @@ fn App() -> impl IntoView {
                 Screen::Edit(item) => view! { <Edit item /> }.into_any(),
                 Screen::Import => view! { <Import /> }.into_any(),
                 Screen::Approver => view! { <Approver /> }.into_any(),
+                Screen::Join => view! { <JoinVault /> }.into_any(),
+                Screen::CloudRecover => view! { <CloudRecover /> }.into_any(),
             }}
             </div>
             <div class="toasts">

@@ -1,0 +1,33 @@
+[package]
+name = "custody"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+crypto-core.workspace = true
+custody-protocol.workspace = true
+hex.workspace = true
+rand_core.workspace = true
+recovery-engine.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+url.workspace = true
+uuid = "1"
+webauthn-rs = { version = "0.6.3", default-features = false, features = ["conditional-ui", "danger-credential-internals"] }
+webauthn-rs-proto = "0.6.3"
+zeroize.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+passkey.workspace = true
+threshold.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

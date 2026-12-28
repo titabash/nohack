@@ -5967,6 +5967,758 @@
           }
         }
       }
+    },
+    "別の端末で読み取る QR コード": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "QR code to scan with your other device"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "別の端末で読み取る QR コード"
+          }
+        }
+      }
+    },
+    "端末間の同期": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Device sync"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末間の同期"
+          }
+        }
+      }
+    },
+    "この端末を外しますか？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove this device?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この端末を外しますか？"
+          }
+        }
+      }
+    },
+    "外して鍵を作り直す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove and make new keys"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外して鍵を作り直す"
+          }
+        }
+      }
+    },
+    "鍵を全て作り直すので、外した端末にはこれからの変更が届きません。外した端末に既にある項目は消せません。失くした端末なら、大切なパスワードも変更してください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All keys are replaced, so the removed device won't get future changes. Items already on it can't be erased. If you lost it, change your important passwords too."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "鍵を全て作り直すので、外した端末にはこれからの変更が届きません。外した端末に既にある項目は消せません。失くした端末なら、大切なパスワードも変更してください。"
+          }
+        }
+      }
+    },
+    "この iPhone の内容を正しいものとして、作り直しますか？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start fresh from this iPhone?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この iPhone の内容を正しいものとして、作り直しますか？"
+          }
+        }
+      }
+    },
+    "作り直す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作り直す"
+          }
+        }
+      }
+    },
+    "ほかの端末は、加え直してください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You'll need to add your other devices again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかの端末は、加え直してください。"
+          }
+        }
+      }
+    },
+    "最初の画面からやり直しますか？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start over from the first screen?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最初の画面からやり直しますか？"
+          }
+        }
+      }
+    },
+    "やり直す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start over"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "やり直す"
+          }
+        }
+      }
+    },
+    "今の Vault は消さずに、別のファイルとして残します。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your current vault is kept as a separate file."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今の Vault は消さずに、別のファイルとして残します。"
+          }
+        }
+      }
+    },
+    "項目は暗号化したまま、端末どうしで直接やり取りします。どの端末も単独で開けます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Items travel between your devices encrypted. Every device can open them on its own."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "項目は暗号化したまま、端末どうしで直接やり取りします。どの端末も単独で開けます。"
+          }
+        }
+      }
+    },
+    "まだ、この iPhone だけです。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only this iPhone so far."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まだ、この iPhone だけです。"
+          }
+        }
+      }
+    },
+    "最後の同期: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last synced: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最後の同期: %@"
+          }
+        }
+      }
+    },
+    "まだ同期していません": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not synced yet"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まだ同期していません"
+          }
+        }
+      }
+    },
+    "外す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外す"
+          }
+        }
+      }
+    },
+    "端末を加える": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add a device"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末を加える"
+          }
+        }
+      }
+    },
+    "「%@」の画面と同じ番号ですか？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Does “%@” show the same number?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」の画面と同じ番号ですか？"
+          }
+        }
+      }
+    },
+    "同じ番号のときだけ進めてください。相手の端末で、全ての項目を開けるようになります。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue only if the numbers match. The other device will be able to open all your items."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同じ番号のときだけ進めてください。相手の端末で、全ての項目を開けるようになります。"
+          }
+        }
+      }
+    },
+    "同じです。鍵を渡す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "They match. Share my vault"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同じです。鍵を渡す"
+          }
+        }
+      }
+    },
+    "相手の端末での確認を待っています": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for the other device"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相手の端末での確認を待っています"
+          }
+        }
+      }
+    },
+    "「%@」を加えました": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” was added"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」を加えました"
+          }
+        }
+      }
+    },
+    "完了": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Done"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完了"
+          }
+        }
+      }
+    },
+    "加える端末で NoHack を開き、「使っている端末とつなぐ」を選ぶ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open NoHack on the new device and choose “Connect to a device you use”"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加える端末で NoHack を開き、「使っている端末とつなぐ」を選ぶ"
+          }
+        }
+      }
+    },
+    "この QR を読み取る（パソコンでは、コードを貼り付ける）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan this QR code (on a computer, paste the code)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この QR を読み取る（パソコンでは、コードを貼り付ける）"
+          }
+        }
+      }
+    },
+    "コード": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Code"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コード"
+          }
+        }
+      }
+    },
+    "コードを送る": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send code"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コードを送る"
+          }
+        }
+      }
+    },
+    "コードだけでは加われません。次の画面で、両方に出る番号を見比べます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The code alone isn't enough to join. Next, you'll compare a number on both screens."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コードだけでは加われません。次の画面で、両方に出る番号を見比べます。"
+          }
+        }
+      }
+    },
+    "相手の端末を待っています": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for the other device to connect"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相手の端末を待っています"
+          }
+        }
+      }
+    },
+    "この iPhone は、ほかの端末から外されました。これからの変更は届きません。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This iPhone was removed by another device. It won't get future changes."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この iPhone は、ほかの端末から外されました。これからの変更は届きません。"
+          }
+        }
+      }
+    },
+    "最初の画面からやり直す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start over from the first screen"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最初の画面からやり直す"
+          }
+        }
+      }
+    },
+    "端末の一覧が 2 通りに分かれたため、同期を止めました。身に覚えのない端末が加えられたおそれがあります。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncing stopped because your devices disagree about the device list. A device you don't recognize may have been added."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末の一覧が 2 通りに分かれたため、同期を止めました。身に覚えのない端末が加えられたおそれがあります。"
+          }
+        }
+      }
+    },
+    "この iPhone を正しいものとして作り直す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset from this iPhone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この iPhone を正しいものとして作り直す"
+          }
+        }
+      }
+    },
+    "同じ番号なら、両方の端末で進めてください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If they match, continue on both devices."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同じ番号なら、両方の端末で進めてください。"
+          }
+        }
+      }
+    },
+    "同じです。つなぐ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "They match. Connect"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同じです。つなぐ"
+          }
+        }
+      }
+    },
+    "使っている端末のパスワードとパスキーを、この iPhone でも開けるようにします。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open the passwords and passkeys from a device you already use on this iPhone too."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使っている端末のパスワードとパスキーを、この iPhone でも開けるようにします。"
+          }
+        }
+      }
+    },
+    "使っている端末で NoHack を開き、「端末間の同期」から「端末を加える」を選ぶ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On the device you use, open NoHack and choose Device sync, then Add a device"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使っている端末で NoHack を開き、「端末間の同期」から「端末を加える」を選ぶ"
+          }
+        }
+      }
+    },
+    "出てきた QR を、この iPhone で読み取る": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan the QR code with this iPhone"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "出てきた QR を、この iPhone で読み取る"
+          }
+        }
+      }
+    },
+    "相手の端末に接続しています": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connecting to the other device"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相手の端末に接続しています"
+          }
+        }
+      }
+    },
+    "使っている端末とつなぐ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect to a device you use"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使っている端末とつなぐ"
+          }
+        }
+      }
+    },
+    "使っている端末の NoHack に出ている QR コードを枠に入れてください": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Point at the QR code shown in NoHack on the device you use"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使っている端末の NoHack に出ている QR コードを枠に入れてください"
+          }
+        }
+      }
+    },
+    "これは端末を加えるための QR コードではありません": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This isn't a QR code for adding a device"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "これは端末を加えるための QR コードではありません"
+          }
+        }
+      }
+    },
+    "設定アプリの NoHack でカメラを許可するか、コードを貼り付けてください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow the camera for NoHack in Settings, or paste the code."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定アプリの NoHack でカメラを許可するか、コードを貼り付けてください。"
+          }
+        }
+      }
+    },
+    "端末を外し、鍵を作り直しました。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Device removed. New keys are in place."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末を外し、鍵を作り直しました。"
+          }
+        }
+      }
+    },
+    "同期が止まっています。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncing has stopped."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同期が止まっています。"
+          }
+        }
+      }
+    },
+    "ほかの端末でも、同じ項目を開けるようにします。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open the same items on your other devices."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかの端末でも、同じ項目を開けるようにします。"
+          }
+        }
+      }
+    },
+    "%lld 台と同期しています。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncing with %lld device(s)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 台と同期しています。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

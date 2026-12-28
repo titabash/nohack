@@ -11,6 +11,8 @@ struct ListView: View {
     @State private var openShared: String?
     /// ほかのパスワードマネージャーからの移行の画面。
     @State private var importing = false
+    /// 端末間の同期の画面。
+    @State private var syncing = false
 
     private func matching(_ items: [Item]) -> [Item] {
         let q = query.lowercased()
@@ -46,6 +48,8 @@ struct ListView: View {
                                 .buttonStyle(PrimaryButtonStyle()).frame(maxWidth: 300).padding(.top, 24)
                             Button { importing = true } label: { Text("ほかのパスワードマネージャーから移行") }
                                 .buttonStyle(SecondaryButtonStyle()).frame(maxWidth: 300).padding(.top, 10)
+                            Button { syncing = true } label: { Text("端末間の同期") }
+                                .buttonStyle(QuietButtonStyle()).padding(.top, 6)
                         }
                         .padding(.horizontal, 32)
                         Spacer()
@@ -82,7 +86,7 @@ struct ListView: View {
                         }
                         if query.isEmpty {
                             Section {
-                                importRow
+                                VStack(spacing: 10) { syncRow; importRow }
                                     .listRowInsets(EdgeInsets(top: 18, leading: 20, bottom: 24, trailing: 20))
                                     .listRowBackground(Color.clear).listRowSeparator(.hidden)
                             }
@@ -115,6 +119,7 @@ struct ListView: View {
             .sheet(item: Binding(get: { model.draft }, set: { _ in })) { draft in EditView(draft: draft) }
             .navigationDestination(item: $openShared) { id in SharedItemView(id: id) }
             .sheet(isPresented: $importing) { importSheet }
+            .sheet(isPresented: $syncing) { DeviceSyncView() }
             // ほかのアプリから直接受け取るものが届いたら（解錠の前に届いたものも）、移行の画面で引き取る。
             .onChange(of: inbox.pending) { _, pending in if pending != nil { importing = true } }
             .onAppear { if inbox.pending != nil { importing = true } }
@@ -126,6 +131,7 @@ struct ListView: View {
                 if Preview.name == "edit" { model.startDraft(Preview.items[0]) }
                 if Preview.name == "edit-new" || Preview.name == "scanner" { model.startDraft(nil) }
                 if Preview.name?.hasPrefix("import") == true { importing = true }
+                if Preview.name?.hasPrefix("sync") == true { syncing = true }
             }
             #endif
         }
@@ -168,6 +174,33 @@ struct ListView: View {
         }
         .buttonStyle(.plain).disabled(model.busy)
         .accessibilityHint("確かめ直す")
+    }
+
+    /// 一覧の下の、端末間の同期の入り口。外された・分かれたときは、ここで知らせる。
+    private var syncRow: some View {
+        let trouble = model.sync.state == "removed" || model.sync.state == "forked"
+        return Button { model.error = nil; syncing = true } label: {
+            HStack(spacing: 12) {
+                IconBox(systemName: trouble ? "exclamationmark.triangle.fill" : "laptopcomputer.and.iphone", tint: trouble ? Brand.warn : Brand.muted,
+                        background: trouble ? Brand.warnSoft : Brand.surface3, size: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("端末間の同期").font(.subheadline.weight(.semibold)).foregroundStyle(Brand.text)
+                    Group {
+                        if trouble { Text("同期が止まっています。") }
+                        else if model.sync.peers.isEmpty { Text("ほかの端末でも、同じ項目を開けるようにします。") }
+                        else { Text("\(model.sync.peers.count) 台と同期しています。") }
+                    }
+                    .font(.footnote).foregroundStyle(trouble ? Brand.warn : Brand.muted)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Brand.faint)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .vaultCard(radius: Brand.radius)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     /// 一覧のいちばん下の、移行の入り口。

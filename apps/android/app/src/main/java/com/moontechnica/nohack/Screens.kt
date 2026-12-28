@@ -79,6 +79,7 @@ fun Root(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
             }
             Screen.Locked -> LockedScreen(model, approval)
             Screen.Recover -> RecoverScreen(model)
+            Screen.Join -> JoinScreen(model)
             Screen.List -> ListScreen(model, approval, shared)
         }
         // パソコンの承認。Vault を解錠していなくても使える。下からそっと出す。
@@ -144,7 +145,8 @@ fun SetupScreen(model: AppModel) {
         }
         Spacer(Modifier.weight(1f).heightIn(min = 28.dp))
         PrimaryButton(if (model.busy) stringResource(R.string.preparing) else stringResource(R.string.get_started), enabled = !model.busy, loading = model.busy) { model.create() }
-        Spacer(Modifier.height(16.dp))
+        LinkButton(stringResource(R.string.sync_join_title), Modifier.padding(top = 6.dp), enabled = !model.busy) { model.go(Screen.Join) }
+        Spacer(Modifier.height(10.dp))
     }
 }
 

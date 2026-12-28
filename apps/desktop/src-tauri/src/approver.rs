@@ -125,7 +125,7 @@ fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 }
 
 /// 相手の画面に出す、このパソコンの名前。
-fn computer_name() -> String {
+pub fn computer_name() -> String {
     #[cfg(target_os = "macos")]
     let found = std::process::Command::new("/usr/sbin/scutil")
         .args(["--get", "ComputerName"])

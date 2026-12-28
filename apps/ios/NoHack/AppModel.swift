@@ -53,6 +53,9 @@ final class AppModel: ObservableObject {
     @Published var busy = false
     /// 復旧に使うデータを預け切れていない（一覧の上で知らせる）。利用者が保存するものはない。
     @Published var recoveryPending = false
+    /// 端末間の同期の様子。
+    @Published var sync = SyncState(state: "off", peers: [], invite: nil)
+    private var syncLoop: Task<Void, Never>?
     /// 書きかけの追加・編集。あれば、一覧の上に編集画面を出す。
     @Published private(set) var draft: Draft?
 
@@ -85,7 +88,10 @@ final class AppModel: ObservableObject {
 
     /// 施錠する。`manual` は利用者が押したとき。その場で本人確認を始めたりはしない（前面に戻ったときだけ始める）。
     func lockNow(manual: Bool = false) {
+        syncLoop?.cancel()
+        syncLoop = nil
         vault?.lock()
+        sync = SyncState(state: "off", peers: [], invite: nil)
         items = []
         if screen == .list { screen = .locked }
         didAutoUnlock = manual
@@ -180,6 +186,7 @@ final class AppModel: ObservableObject {
         screen = .list
         await reload()
         fetchIcons()
+        startSyncLoop()
     }
 
     func reload() async {
@@ -341,7 +348,7 @@ final class AppModel: ObservableObject {
     private func showRecovery(_ info: RecoveryInfo) {
         screen = .list
         if info.tier != "incomplete" { flashReady(info) }
-        Task { await reload(); fetchIcons() }
+        Task { await reload(); fetchIcons(); startSyncLoop() }
     }
 
     private func flashReady(_ info: RecoveryInfo) {
@@ -349,6 +356,107 @@ final class AppModel: ObservableObject {
         for name in info.storedIn where !places.contains(name) { places.append(name) }
         flash(String(localized: "復旧の準備ができました（保存先: \(places.formatted(.list(type: .and)))）。"))
     }
+
+    // MARK: 端末間の同期
+
+    /// 解錠している間、ほかの端末の変更を取り込む。知らせが届いたらすぐ、届かなくても 30 秒ごと。
+    private func startSyncLoop() {
+        #if DEBUG
+        if Preview.active { return }
+        #endif
+        guard let vault, syncLoop == nil else { return }
+        syncLoop = Task { [weak self] in
+            _ = await Task.detached { try? vault.syncResume() }.value
+            var last = Date.distantPast
+            while !Task.isCancelled {
+                self?.refreshSync()
+                if self?.sync.state != "on" {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    continue
+                }
+                let told = await Task.detached { vault.syncWait(seconds: 1) }.value
+                if Task.isCancelled { return }
+                guard told || Date().timeIntervalSince(last) >= 30 else { continue }
+                last = Date()
+                // つながらないだけなら知らせない（相手が閉じているのは、ふつうのこと）。
+                let changed = await Task.detached { (try? vault.syncPull()) ?? false }.value
+                if changed, !Task.isCancelled, self?.screen == .list { await self?.refreshList() }
+            }
+        }
+    }
+
+    /// 取り込んだあとに一覧を読み直す（ほかの処理の途中なら、終わるのを待つ）。
+    private func refreshList() async {
+        while busy { try? await Task.sleep(nanoseconds: 40_000_000) }
+        if screen == .list { await reload(); fetchIcons() }
+    }
+
+    func refreshSync() {
+        #if DEBUG
+        if Preview.active { return }
+        #endif
+        guard let vault else { return }
+        let now = vault.syncState()
+        if now != sync { sync = now }
+    }
+
+    func startInvite() async -> String? {
+        let name = thisDeviceName
+        let code = await run { try $0.syncInvite(name: name) }
+        refreshSync()
+        return code
+    }
+
+    func confirmInvite(_ code: String) async {
+        _ = await run { try $0.syncInviteConfirm(code: code) }
+        refreshSync()
+    }
+
+    func cancelInvite() {
+        vault?.syncInviteCancel()
+        refreshSync()
+    }
+
+    func removeDevice(_ id: String) async {
+        guard await run({ try $0.syncRemove(id: id) }) != nil else { return }
+        refreshSync()
+        await reload()
+        flash(String(localized: "端末を外し、鍵を作り直しました。"))
+    }
+
+    func resetSync() async {
+        let name = thisDeviceName
+        _ = await run { try $0.syncReset(name: name) }
+        refreshSync()
+        await reload()
+    }
+
+    func startOverSync() async -> Bool {
+        guard await run({ try $0.syncStartOver(); return true }) == true else { return false }
+        syncLoop?.cancel()
+        syncLoop = nil
+        items = []
+        sync = SyncState(state: "off", peers: [], invite: nil)
+        screen = .setup
+        return true
+    }
+
+    func startJoin(code: String) async -> SyncJoin? {
+        let name = thisDeviceName
+        return await run { try $0.syncJoinStart(code: code, name: name) }
+    }
+
+    /// 加わって、項目を取り込む。相手の確認を待つので、時間がかかることがある。
+    func finishJoin() async -> Bool {
+        guard await run({ try $0.syncJoinFinish(); return true }) == true else { return false }
+        screen = .list
+        await reload()
+        fetchIcons()
+        startSyncLoop()
+        return true
+    }
+
+    func cancelJoin() { vault?.syncJoinCancel() }
 
     // MARK: コピー
 

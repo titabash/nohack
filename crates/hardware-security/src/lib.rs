@@ -17,6 +17,7 @@
 
 use zeroize::Zeroizing;
 
+pub mod hybrid;
 pub mod sealing;
 
 #[cfg(any(windows, test))]

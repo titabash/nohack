@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+protocol.workspace = true
 crypto-core.workspace = true
 threshold.workspace = true
 policy-engine.workspace = true
@@ -22,3 +23,6 @@ vault-core.workspace = true
 recovery-engine.workspace = true
 curve25519-dalek.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+hardware-security = { workspace = true, features = ["insecure-software-keys"] }

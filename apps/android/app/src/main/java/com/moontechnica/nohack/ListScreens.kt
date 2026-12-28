@@ -241,6 +241,11 @@ fun ListScreen(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
         ImportScreen(model, shared, flow)
         return
     }
+    // 端末間の同期。
+    if (model.syncOpen) {
+        DeviceSyncScreen(model)
+        return
+    }
     // 書きかけは AppModel が持つ（裏に回って施錠されても残り、解錠するとここへ戻る）。
     model.draft?.let { draft ->
         EditScreen(model, remember(model) { LocalEditStore(model) }, draft) { model.endDraft() }
@@ -278,6 +283,9 @@ fun ListScreen(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
             MoreMenu(model)
         }
         if (model.recoveryPending) RecoveryCard(model)
+        if (model.sync.state == "removed" || model.sync.state == "forked") {
+            Box(Modifier.padding(horizontal = 20.dp).padding(top = 8.dp).clickable(role = Role.Button) { model.syncOpen = true }) { Notice(stringResource(R.string.sync_stopped)) }
+        }
         AutofillSetupCard()
         UpdateCard()
 
@@ -337,6 +345,11 @@ private fun MoreMenu(model: AppModel) {
                 { Text(stringResource(R.string.import_entry)) },
                 leadingIcon = { Icon(Icons.Outlined.FileOpen, null, tint = p.muted) },
                 onClick = { open = false; model.startImport() },
+            )
+            DropdownMenuItem(
+                { Text(stringResource(R.string.sync_title)) },
+                leadingIcon = { Icon(Icons.Outlined.Laptop, null, tint = p.muted) },
+                onClick = { open = false; model.error = null; model.syncOpen = true },
             )
         }
     }

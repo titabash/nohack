@@ -112,6 +112,12 @@ enum Preview {
         case "restore-done": model.screen = .locked; approval.state = .paired; approval.restore = .done; approval.sheet = true
         case "restore-failed": model.screen = .locked; approval.state = .unpaired; approval.restore = .failed(message: nil); approval.sheet = true
         case "list-empty": model.screen = .list
+        case "sync", "sync-invite":
+            model.screen = .list; model.items = items
+            model.sync = SyncState(state: "on", peers: [SyncPeer(id: "a", name: "MacBook Air", syncedAt: UInt64(Date().timeIntervalSince1970) - 120), SyncPeer(id: "b", name: "Pixel 9", syncedAt: nil)], invite: nil)
+        case "sync-check":
+            model.screen = .list; model.items = items
+            model.sync = SyncState(state: "off", peers: [], invite: SyncInvite(state: "check", name: "MacBook Air", code: "482913"))
         case "toast":
             model.screen = .list; model.items = items
             model.notice = String(localized: "\(String(localized: "パスワード"))をコピーしました。\(30) 秒後に消去します。")

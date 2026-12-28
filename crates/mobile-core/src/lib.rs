@@ -34,12 +34,14 @@ mod cloud_store;
 mod guard;
 mod import;
 mod shared;
+mod sync;
 #[cfg(target_os = "android")]
 pub use android_keys::*;
 pub use approval::*;
 #[cfg(target_os = "android")]
 pub use cloud_store::*;
 pub use shared::*;
+pub use sync::*;
 
 uniffi::setup_scaffolding!();
 
@@ -381,7 +383,8 @@ pub struct RecoveryInfo {
 #[derive(uniffi::Object)]
 pub struct MobileVault {
     dir: PathBuf,
-    vault: Mutex<Option<Vault<Platform>>>,
+    inner: Arc<Mutex<sync::Inner>>,
+    sync: sync::SyncSlot,
     /// テスト用の OS のクラウド（Block Store の代わり）。
     #[cfg(test)]
     cloud: Option<Arc<dyn cloud_store::PlatformCloudStore>>,
@@ -392,14 +395,21 @@ impl MobileVault {
         self.dir.join("vault.db")
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, Option<Vault<Platform>>> {
-        self.vault.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_state(&self) -> MutexGuard<'_, sync::Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn with_vault<T>(&self, f: impl FnOnce(&mut Vault<Platform>) -> Result<T, VaultError>) -> Result<T, MobileError> {
         let mut state = self.lock_state();
-        let vault = state.as_mut().ok_or(MobileError::Locked)?;
+        let vault = state.vault.as_mut().ok_or(MobileError::Locked)?;
         f(vault).map_err(Into::into)
+    }
+
+    /// 項目を変える。変えられたら、同期しているほかの端末に知らせる。
+    fn edit<T>(&self, f: impl FnOnce(&mut Vault<Platform>) -> Result<T, VaultError>) -> Result<T, MobileError> {
+        let done = self.with_vault(f)?;
+        self.changed();
+        Ok(done)
     }
 
     /// 端末の外の置き場所（OS のクラウド）。テストでは、実物のキーチェーンにも Block Store にも触れない。
@@ -459,21 +469,22 @@ impl MobileVault {
         std::fs::create_dir_all(&dir).map_err(|_| MobileError::failed(i18n::tr!("データ置き場を作れません。", "Could not create the data folder.")))?;
         Ok(Arc::new(Self {
             dir,
-            vault: Mutex::new(None),
+            inner: Arc::default(),
+            sync: sync::SyncSlot::default(),
             #[cfg(test)]
             cloud: None,
         }))
     }
 
     pub fn status(&self) -> VaultStatus {
-        VaultStatus { exists: Vault::<Platform>::exists(&self.path()), unlocked: self.lock_state().is_some() }
+        VaultStatus { exists: Vault::<Platform>::exists(&self.path()), unlocked: self.lock_state().vault.is_some() }
     }
 
     /// 新しい Vault を作る（解錠済みになる）。
     pub fn create(&self) -> Result<RecoveryInfo, MobileError> {
         let (vault, shares) = Vault::create(&self.path(), platform()?, PROTECTION, &mut OsRng)?;
         let vault_id = vault.vault_id().to_owned();
-        *self.lock_state() = Some(vault);
+        self.lock_state().vault = Some(vault);
         self.place_shares(&vault_id, shares)
     }
 
@@ -481,12 +492,12 @@ impl MobileVault {
     pub fn unlock(&self) -> Result<(), MobileError> {
         let mut vault = Vault::open(&self.path(), platform()?)?;
         vault.unlock(unlock_reason())?;
-        *self.lock_state() = Some(vault);
+        self.lock_state().vault = Some(vault);
         Ok(())
     }
 
     pub fn lock(&self) {
-        *self.lock_state() = None;
+        self.close();
     }
 
     pub fn list(&self) -> Result<Vec<Item>, MobileError> {
@@ -511,13 +522,13 @@ impl MobileVault {
     /// 画像として読めなければ false を返し、何も変えない。
     pub fn set_icon(&self, id: String, bytes: Vec<u8>) -> Result<bool, MobileError> {
         let Some(png) = site_icon::sanitize(&bytes) else { return Ok(false) };
-        self.with_vault(|v| v.set_icon(&id, &png, &mut OsRng))?;
+        self.edit(|v| v.set_icon(&id, &png, &mut OsRng))?;
         Ok(true)
     }
 
     pub fn add(&self, form: ItemForm) -> Result<String, MobileError> {
         let input = input(form)?;
-        self.with_vault(|v| v.add(&input, &mut OsRng))
+        self.edit(|v| v.add(&input, &mut OsRng))
     }
 
     /// 移行: 書き出しファイル、または OS から直接受け取った CXF の JSON を読み、この端末の Vault の
@@ -550,7 +561,7 @@ impl MobileVault {
     pub fn import_commit(&self, conflicts: import::ImportChoice) -> Result<u32, MobileError> {
         use importer::merge::Step;
         let planned = import::take()?;
-        self.with_vault(|v| {
+        self.edit(|v| {
             let mut saved = 0u32;
             for p in &planned {
                 match p.step(conflicts.into()) {
@@ -581,7 +592,7 @@ impl MobileVault {
 
     pub fn update(&self, id: String, form: ItemForm) -> Result<(), MobileError> {
         let input = input(form)?;
-        self.with_vault(|v| v.update(&id, &input, &mut OsRng))
+        self.edit(|v| v.update(&id, &input, &mut OsRng))
     }
 
     /// 登録済みのパスキー（OS の候補に出すため）。
@@ -609,7 +620,7 @@ impl MobileVault {
         user_handle: Vec<u8>,
         client_data_hash: Vec<u8>,
     ) -> Result<PasskeyRegistration, MobileError> {
-        let registration = self.with_vault(|v| {
+        let registration = self.edit(|v| {
             v.create_passkey(&rp_id, &user_name, &display_name, &user_handle, &client_data_hash, now(), &mut OsRng)
         })?;
         Ok(PasskeyRegistration { credential_id: registration.credential_id, attestation_object: registration.attestation_object })
@@ -622,11 +633,11 @@ impl MobileVault {
     }
 
     pub fn remove_passkey(&self, item_id: String, credential_id: Vec<u8>) -> Result<(), MobileError> {
-        self.with_vault(|v| v.remove_passkey(&item_id, &credential_id, &mut OsRng))
+        self.edit(|v| v.remove_passkey(&item_id, &credential_id, &mut OsRng))
     }
 
     pub fn delete(&self, id: String) -> Result<(), MobileError> {
-        self.with_vault(|v| v.delete(&id))
+        self.edit(|v| v.delete(&id))
     }
 
     /// 項目のパスワードとメモ。編集画面を開いたときと、コピーするときにだけ呼ぶ。
@@ -662,7 +673,7 @@ impl MobileVault {
             let device = DeviceShareStore::new(platform()?, &self.dir);
             placement::clear(&vault_id, &everywhere(&device, &self.clouds()));
         }
-        *self.lock_state() = None;
+        self.close();
         std::fs::remove_dir_all(&self.dir).map_err(|_| MobileError::failed(i18n::tr!("データを消せません。", "Could not delete the data.")))
     }
 
@@ -691,10 +702,11 @@ impl MobileVault {
         let device = DeviceShareStore::new(platform()?, &self.dir);
         shares.extend(placement::collect(&vault_id, &everywhere(&device, &self.clouds())));
         // 復旧はファイルを開き直すので、開いている Vault を先に閉じる。
-        *self.lock_state() = None;
+        self.close();
         let refs: Vec<&str> = shares.iter().map(|s| s.as_str()).collect();
         let (vault, new_shares) = Vault::recover(&self.path(), platform()?, &refs, PROTECTION, &mut OsRng)?;
-        *self.lock_state() = Some(vault);
+        self.lock_state().vault = Some(vault);
+        self.forget_group();
         self.place_shares(&vault_id, new_shares)
     }
 
@@ -708,7 +720,8 @@ impl MobileVault {
     /// 画面ロックを設定した）を確かめ直すために、一覧の知らせから呼ぶ。
     /// これまでの断片は使えなくなる。解錠していること。
     pub fn refresh_recovery(&self) -> Result<RecoveryInfo, MobileError> {
-        let (vault_id, shares) = self.with_vault(|v| Ok((v.vault_id().to_owned(), v.rotate_recovery(&mut OsRng)?)))?;
+        let vault_id = self.with_vault(|v| Ok(v.vault_id().to_owned()))?;
+        let shares = self.renew_recovery()?;
         self.place_shares(&vault_id, shares)
     }
 }
@@ -748,14 +761,14 @@ mod tests {
     /// OS のクラウド（Block Store の代わりの見本）をつないだ Vault。
     fn with_cloud(dir: &Path, cloud: &Arc<cloud_store::fake::FakeCloud>) -> MobileVault {
         std::fs::create_dir_all(dir).unwrap();
-        MobileVault { dir: dir.to_owned(), vault: Mutex::new(None), cloud: Some(cloud.clone() as Arc<dyn cloud_store::PlatformCloudStore>) }
+        MobileVault { dir: dir.to_owned(), inner: Arc::default(), sync: sync::SyncSlot::default(), cloud: Some(cloud.clone() as Arc<dyn cloud_store::PlatformCloudStore>) }
     }
 
     /// 以前の版と同じ形で Vault を作り、断片を返す（1 個目だけを端末に預ける。残りは「復旧キット」にあった分）。
     fn create_like_an_old_version(vault: &MobileVault) -> Vec<Zeroizing<String>> {
         let (opened, shares) = Vault::create(&vault.path(), platform().unwrap(), PROTECTION, &mut OsRng).unwrap();
         let vault_id = opened.vault_id().to_owned();
-        *vault.lock_state() = Some(opened);
+        vault.lock_state().vault = Some(opened);
         let info = vault.place_shares(&vault_id, shares.iter().map(|s| Zeroizing::new(s.to_string())).collect()).unwrap();
         assert_eq!(info.stored_in.len(), 1);
         shares
