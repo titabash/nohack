@@ -813,7 +813,7 @@ fn cloud_stores(state: &AppState) -> Vec<Box<dyn ShareStore + Send + Sync>> {
     #[cfg(not(target_os = "macos"))]
     let mut stores: Vec<Box<dyn ShareStore + Send + Sync>> = Vec::new();
     stores.extend(Account::ALL.into_iter().map(|account| account_store(state, account)));
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     if let Some(dir) = state.backup_dir.as_ref().map(|d| d.join("outside")).filter(|d| d.is_dir()) {
         stores.push(Box::new(tests::FolderStore(dir)));
     }
@@ -1290,12 +1290,12 @@ fn connect_account(state: &AppState, account: Account) -> Result<(), String> {
 }
 
 /// 自動テストだけが使う: ブラウザで開くはずだった住所。
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// 利用者の既定のブラウザで開く。
 fn open_in_browser(url: &str) {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     OPENED.lock().unwrap().push(url.to_owned());
     if cfg!(test) {
         return;

@@ -52,9 +52,12 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [dev-dependencies]
-custody = { path = "../../../services/custody" }
-rusqlite.workspace = true
 ciborium.workspace = true
 p256.workspace = true
 base64 = "0.22"
 tauri = { version = "2", features = ["test"] }
+
+# main.rs の通しのテスト（macOS だけ）が使う。
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+custody = { path = "../../../services/custody" }
+rusqlite.workspace = true
