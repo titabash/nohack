@@ -447,6 +447,8 @@ mod tests {
         for d in [&mac, &phone, &pc] {
             d.engine.stop();
         }
-        std::fs::remove_dir_all(&root).unwrap();
+        // Windows では、開いているファイルのあるフォルダーは消せない。先に閉じる。
+        drop((mac, phone, pc));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
