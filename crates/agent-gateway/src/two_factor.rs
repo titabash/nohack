@@ -274,6 +274,7 @@ impl Gateway {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use browser_protocol::{Envelope, Request};
@@ -350,9 +351,13 @@ mod tests {
             self.gateway.channel.wait(Duration::from_millis(1));
             let host: Arc<dyn Host> = self.fake.clone();
             let (gateway, worker, fake) = (Arc::clone(&self.gateway), Arc::clone(&host), Arc::clone(&self.fake));
+            let done = Arc::new(AtomicBool::new(false));
+            let finished = Arc::clone(&done);
             let extension = std::thread::spawn(move || {
                 let wait = Envelope { caller: EXTENSION.into(), request: Request::AgentWait };
-                while let Response::AgentJob { job, action, origin, code, .. } = gateway.handle(&worker, &wait).unwrap() {
+                // 本物の拡張と同じく、仕事がなくても待ち直す（コードが切り替わる直前は、次のコードまで数秒空く）。
+                while !finished.load(Ordering::SeqCst) {
+                    let Response::AgentJob { job, action, origin, code, .. } = gateway.handle(&worker, &wait).unwrap() else { continue };
                     let (origin, outcome, setup) = if action.starts_with("locate_setup") {
                         assert!(code.is_none());
                         (Some(SITE.to_owned()), None, Some(seen.clone()))
@@ -369,6 +374,7 @@ mod tests {
             });
             let request = Request::AgentTwoFactor { via: AgentBrowser::Extension, item: None, username: username.map(str::to_owned), purpose: "p".into() };
             let response = self.gateway.handle(&host, &Envelope { caller: "agent:test".into(), request }).unwrap();
+            done.store(true, Ordering::SeqCst);
             extension.join().unwrap();
             assert!(!serde_json::to_string(&response).unwrap().contains(KEY));
             response

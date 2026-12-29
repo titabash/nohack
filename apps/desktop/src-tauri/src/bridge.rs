@@ -146,6 +146,9 @@ fn serve_connection(stream: Stream, handler: &(dyn Fn(Envelope) -> Response + Se
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut writer = stream.try_clone()?;
+    let peer = stream.try_clone()?;
+    // 拡張を名乗る相手は、本物のブラウザが起動した中継プログラムかを確かめる（接続ごとに 1 回）。
+    let genuine = std::cell::OnceCell::new();
     let mut reader = BufReader::new(stream);
     loop {
         let line = match read_line_message(&mut reader) {
@@ -157,6 +160,10 @@ fn serve_connection(stream: Stream, handler: &(dyn Fn(Envelope) -> Response + Se
             }
         };
         let response = match serde_json::from_slice::<Envelope>(&line) {
+            Ok(envelope) if envelope.caller.starts_with("chrome-extension:") && !*genuine.get_or_init(|| peer.is_browser_host()) => {
+                eprintln!("browser bridge: refused a program posing as the browser extension");
+                Response::error(ErrorCode::NotAllowed)
+            }
             Ok(envelope) => handler(envelope),
             Err(_) => Response::error(ErrorCode::BadRequest),
         };
@@ -408,5 +415,25 @@ mod tests {
             Response::Status { exists: true, unlocked: true }
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 細工した JSON で、アプリごと落ちないこと（serde_json 1.0.156 以前の不具合。RUSTSEC-2026-0650）。
+    /// Tauri が有効にする機能（raw_value）と組み合わさったときだけ起きるので、このクレートで確かめる。
+    #[test]
+    fn crafted_json_does_not_overflow_the_stack() {
+        let mut nested = "1".to_string();
+        for _ in 0..200 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120)).replace('\\', "\\u005c").replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let _ = serde_json::from_str::<serde_json::Value>(&nested);
+                let _ = serde_json::from_str::<Envelope>(&nested);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

@@ -20,8 +20,10 @@ window.addEventListener("message", (event) => {
 // エージェントの依頼による入力。デスクトップアプリが利用者の許可を取ったあと、バックグラウンドが頼んでくる。
 // 受け付けるのは、この拡張のバックグラウンドからの依頼だけ。ページからは呼べない。
 // 欄を見分けて入力する部品は agent_page.js（nohackPage）。
+// サイトが隔離して出しているページ（CSP の sandbox）は、location.origin がそのサイトでも、中身はそのサイトの
+// ものではない。文書の本当のオリジン（self.origin。隔離されていれば "null"）を使う。
 function fillStep({ origin, username, password, code, submit }) {
-  if (window.top !== window || location.origin !== origin) return "navigated";
+  if (window.top !== window || self.origin !== origin) return "navigated";
   const step = typeof password === "string" ? "password" : typeof code === "string" ? "code" : "username";
   const outcome = nohackPage.fill(step, { username: username ?? "", password, code }, submit === true);
   return outcome === "changed" ? "navigated" : outcome;
@@ -34,28 +36,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || sender.tab || window.top !== window) return false;
   if (message?.type === "nohack_locate") {
     sendResponse({
-      origin: location.origin,
+      origin: self.origin,
       step: nohackPage.locate(),
       doc: NOHACK_DOC,
       ready: document.readyState === "complete",
     });
-  } else if (message?.type === "nohack_where") sendResponse({ origin: location.origin, href: location.href });
+  } else if (message?.type === "nohack_where") sendResponse({ origin: self.origin, href: location.href });
   else if (message?.type === "nohack_fill") sendResponse(fillStep(message));
   else if (message?.type === "nohack_wipe") sendResponse(nohackPage.wipe());
   else if (message?.type === "nohack_locate_new") {
-    sendResponse({ origin: location.origin, doc: NOHACK_DOC, ready: document.readyState === "complete", ...nohackPage.locateNew(message.username) });
+    sendResponse({ origin: self.origin, doc: NOHACK_DOC, ready: document.readyState === "complete", ...nohackPage.locateNew(message.username) });
   } else if (message?.type === "nohack_fill_new") {
-    sendResponse(location.origin === message.origin ? nohackPage.fillNew(message.username, message.password) : "navigated");
+    sendResponse(self.origin === message.origin ? nohackPage.fillNew(message.username, message.password) : "navigated");
   } else if (message?.type === "nohack_read_setup") {
     nohackPage.readSetup().then(
-      (setup) => sendResponse({ origin: location.origin, setup }),
+      (setup) => sendResponse({ origin: self.origin, setup }),
       () => sendResponse(null),
     );
     return true;
   } else if (message?.type === "nohack_asks_code") {
     sendResponse({ doc: NOHACK_DOC, ready: document.readyState === "complete", asks: nohackPage.asksCode() });
   } else if (message?.type === "nohack_fill_code") {
-    sendResponse(location.origin === message.origin ? nohackPage.fillCode(message.code) : "navigated");
+    sendResponse(self.origin === message.origin ? nohackPage.fillCode(message.code) : "navigated");
   } else if (message?.type === "nohack_submit_code") sendResponse(nohackPage.submitCode());
   else if (message?.type === "nohack_clear_code") sendResponse(nohackPage.clearCode());
   else if (message?.type === "nohack_submit_new") sendResponse(nohackPage.submitNew());

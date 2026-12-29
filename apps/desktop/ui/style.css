@@ -371,7 +371,7 @@ code.box { background: var(--bg); max-height: 96px; overflow-y: auto; display: b
 .timer .ic { width: 14px; height: 14px; }
 .timer > .left { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .countdown { height: 2px; border-radius: 2px; background: var(--line); overflow: hidden; }
-.countdown::after { content: ""; display: block; height: 100%; background: var(--brand); transform-origin: left; animation: drain 30s linear forwards; }
+.countdown > i { display: block; height: 100%; background: var(--brand); transform-origin: left; transition: transform 1s linear; }
 .dialog .inline { display: grid; grid-template-columns: 1fr 1.6fr; }
 .dialog .inline > button { min-height: 44px; border-radius: 13px; font-size: 14.5px; }
 /* 最初に選ばれている「拒否」の枠は、進む色（緑）にしない。 */
@@ -386,7 +386,6 @@ footer { color: var(--faint); font-size: 11px; text-align: center; padding: 7px 
 
 /* 透明からは始めない（背面のウィンドウでは動きが止まり、透明のまま残るため）。 */
 @keyframes rise { from { opacity: 0.6; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-@keyframes drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 @keyframes spin { to { transform: rotate(360deg); } }
 .content > .panel, .content > .list { animation: rise 0.16s ease-out; }
 @media (prefers-reduced-motion: reduce) {

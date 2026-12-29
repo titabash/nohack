@@ -31,6 +31,8 @@ pub struct ApprovalView {
     pub agent: String,
     /// AI エージェントが申告した作業の説明。確かめる手段はない。
     pub purpose: String,
+    /// 自動で拒否する時刻（UNIX 時刻、ミリ秒）。画面の残り時間は、これから出す。
+    pub deadline: u64,
 }
 
 /// 確認の結果。
@@ -217,7 +219,8 @@ impl Approvals {
             if pending.is_some() || self.code_pending().is_some() {
                 return Outcome::Busy;
             }
-            let view = ApprovalView { id, origin: origin.to_owned(), site: site_icon::site_name(origin), title: title.to_owned(), username: username.to_owned(), kind, agent: agent.to_owned(), purpose: purpose.to_owned() };
+            let deadline = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default() + timeout;
+            let view = ApprovalView { deadline: deadline.as_millis() as u64, id, origin: origin.to_owned(), site: site_icon::site_name(origin), title: title.to_owned(), username: username.to_owned(), kind, agent: agent.to_owned(), purpose: purpose.to_owned() };
             *pending = Some(Pending { view, reply });
         }
         notify();
@@ -324,6 +327,18 @@ mod tests {
         assert_eq!(approvals.view(), None);
         assert_eq!(approvals.request_outcome("agent_fill", "a", "", "https://a.example", "x", "y", Duration::from_millis(50), || {}), Outcome::NoAnswer);
         assert!(!approvals.answer(view.id, true));
+    }
+
+    #[test]
+    fn the_screen_is_told_the_real_deadline() {
+        let approvals = Arc::new(Approvals::default());
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let before = now();
+        let (handle, view) = ask(&approvals, LONG);
+        let wait = LONG.as_millis() as u64;
+        assert!((before + wait..=now() + wait).contains(&view.deadline));
+        approvals.cancel();
+        assert!(!handle.join().unwrap());
     }
 
     #[test]
