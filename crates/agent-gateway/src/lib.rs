@@ -183,6 +183,8 @@ type Seen = (Option<String>, Option<Step>);
 
 /// エージェントが動かしているページ。
 trait Page {
+    /// どのブラウザの、どのタブか。許可は、このページにだけ効く。
+    fn key(&self) -> String;
     /// ブラウザが報告した、ページの場所と、ページが求めているもの。
     fn locate(&mut self) -> Result<(String, Step), ErrorCode>;
     /// `secret` は、パスワードか確認コード。ユーザー名だけの画面では None。
@@ -222,6 +224,10 @@ impl ExtensionPage<'_> {
 }
 
 impl Page for ExtensionPage<'_> {
+    fn key(&self) -> String {
+        self.tab.map_or_else(String::new, |tab| tab.to_string())
+    }
+
     fn locate(&mut self) -> Result<(String, Step), ErrorCode> {
         if !self.channel.await_connection(CONNECT) {
             return Err(ErrorCode::NoBrowser);
@@ -436,15 +442,18 @@ fn via_name(via: &AgentBrowser) -> &'static str {
 struct Grant {
     agent: String,
     via: &'static str,
+    /// 許可したときのページ（[`Page::key`]）。別のブラウザや別のタブには使えない。
+    page: String,
     origin: String,
     item: String,
     until: Instant,
+    /// もう渡した段階。渡す前に書く（失敗しても、同じ許可で 2 度は渡さない）。
     used: Vec<Step>,
 }
 
 impl Grant {
-    fn covers(&self, agent: &str, via: &'static str, origin: &str, step: Step) -> bool {
-        self.agent == agent && self.via == via && self.origin == origin && Instant::now() < self.until && !self.used.contains(&step)
+    fn covers(&self, agent: &str, via: &'static str, page: &str, origin: &str, step: Step) -> bool {
+        self.agent == agent && self.via == via && self.page == page && self.origin == origin && Instant::now() < self.until && !self.used.contains(&step)
     }
 }
 
@@ -686,6 +695,10 @@ impl Gateway {
         record.step = Some(step.name());
         // 施錠中なら、ログイン画面が開いていると分かってから、利用者に解錠を頼んで待つ
         // （欄のないページのために、利用者を呼び出さない）。
+        if host.state() == VaultState::Locked {
+            // 施錠をまたいで、前の許可を使わせない。
+            self.set_grant(None);
+        }
         self.unlocked(host, agent)?;
         let mut matching: Vec<Item> = host
             .items()
@@ -706,10 +719,15 @@ impl Gateway {
             _ => None,
         };
         let wanted = wanted.id.or(named.as_deref());
-        // すでに許可されたログインの続きなら、その項目を使う。
+        // すでに許可されたログインの続きなら、その項目を使う。この段階は、ここで使い切る
+        // （同時に来た依頼や、失敗したあとのやり直しに、同じ許可で 2 度は渡さない）。
+        let key = page.key();
         let granted = {
-            let grant = self.grant.lock().unwrap_or_else(|e| e.into_inner());
-            grant.as_ref().filter(|g| g.covers(agent, via, &origin, step) && wanted.is_none_or(|w| w == g.item)).map(|g| g.item.clone())
+            let mut grant = self.grant.lock().unwrap_or_else(|e| e.into_inner());
+            grant.as_mut().filter(|g| g.covers(agent, via, &key, &origin, step) && wanted.is_none_or(|w| w == g.item)).map(|g| {
+                g.used.push(step);
+                g.item.clone()
+            })
         };
         let item = match (granted.as_deref().or(wanted), matching.len()) {
             // 別のサイトの項目を指定されても、存在しないのと同じ応答にする。
@@ -730,20 +748,14 @@ impl Gateway {
                 Answer::NoAnswer => return Err(ErrorCode::NoAnswer),
                 Answer::Busy => return Err(ErrorCode::Busy),
             }
-            let grant = Grant { agent: agent.to_owned(), via, origin: origin.clone(), item: item.id.clone(), until: Instant::now() + GRANT, used: Vec::new() };
-            *self.grant.lock().unwrap_or_else(|e| e.into_inner()) = Some(grant);
+            // 前のログインの許可は、ここで終わり。
+            self.set_grant(None);
         }
         // 許可をもらったばかりなら、エージェントが見ていない別のタブで最後まで進める。
         if granted.is_none() {
-            let apart = sign_in_apart(host, page.as_mut(), agent, purpose, &origin, &item, step);
-            if apart.is_err() {
-                // 途中で止まった許可を、残さない（続きを頼まれたら、もう一度利用者に聞く）。
-                *self.grant.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            }
-            match apart? {
+            match sign_in_apart(host, page.as_mut(), agent, purpose, &origin, &item, step)? {
                 Apart::Done(filled, end) => {
-                    // このログインは終わり。続きを頼まれたら、もう一度利用者に聞く。
-                    *self.grant.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    // このログインは終わり。許可は残さない（続きを頼まれたら、もう一度利用者に聞く）。
                     record.step = filled.last().map(|s| s.name());
                     let steps = filled.iter().map(|s| s.name().to_owned()).collect();
                     return Ok(Response::AgentSignedIn { origin, title: item.title, username: item.username, steps, outcome: end.name().into() });
@@ -753,24 +765,37 @@ impl Gateway {
                     record.step = Some(step.name());
                 }
             }
+            // エージェントのページに 1 段階ずつ入れる。続きの段階のために、許可を覚えておく。
+            self.set_grant(Some(Grant { agent: agent.to_owned(), via, page: key, origin: origin.clone(), item: item.id.clone(), until: Instant::now() + GRANT, used: vec![step] }));
         }
+        let done = self.fill_in_place(host, page.as_mut(), agent, purpose, &origin, &item, step);
+        if done.is_err() {
+            // 途中で止まった許可を、残さない。
+            self.set_grant(None);
+        }
+        Ok(Response::AgentFilled { origin, title: item.title, username: item.username, step: step.name().into(), outcome: done? })
+    }
+
+    fn set_grant(&self, grant: Option<Grant>) {
+        *self.grant.lock().unwrap_or_else(|e| e.into_inner()) = grant;
+    }
+
+    /// エージェントのページに、1 段階だけ入力する。
+    #[allow(clippy::too_many_arguments)]
+    fn fill_in_place(&self, host: &dyn Host, page: &mut dyn Page, agent: &str, purpose: &str, origin: &str, item: &Item, step: Step) -> Result<String, ErrorCode> {
         let secret = match step {
             Step::Username => None,
-            Step::Password => Some(host.password(&item).ok_or_else(|| gone(host))?),
-            Step::Code => Some(code_for(host, agent, purpose, &origin, &item).ok_or(ErrorCode::NoCode)?),
+            Step::Password => Some(host.password(item).ok_or_else(|| gone(host))?),
+            Step::Code => Some(code_for(host, agent, purpose, origin, item).ok_or(ErrorCode::NoCode)?),
         };
-        let filled = page.fill(&origin, step, &item.username, secret.as_deref());
+        let filled = page.fill(origin, step, &item.username, secret.as_deref());
         // エージェントのページに秘密を残さない。途中で失敗したときも消す。
         let left = secret.is_some() && page.wipe();
         let mut outcome = filled?;
         if secret.is_some() && (left || outcome == "filled") {
             outcome = "not_submitted".into();
         }
-        // 同じものを、同じ許可で 2 度は入れない。
-        if let Some(grant) = self.grant.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|g| g.item == item.id) {
-            grant.used.push(step);
-        }
-        Ok(Response::AgentFilled { origin, title: item.title, username: item.username, step: step.name().into(), outcome })
+        Ok(outcome)
     }
 
     /// エージェントのページで、パスキーの依頼を受け付け始める。
@@ -1190,6 +1215,47 @@ mod tests {
             ]
         );
         assert!(!serde_json::to_string(&*fake.records.lock().unwrap()).unwrap().contains("123456"));
+    }
+
+    #[test]
+    fn an_approval_does_not_reach_another_page() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (fake, host) = fake(true);
+        let ext = extension(&gateway, "https://shop.example", &["username", "password"]);
+        gateway.handle(&host, &fill_request(None)).unwrap();
+        // 許可したのは、別のタブだったことにする。同じ名前・同じサイトでも、もう一度聞く。
+        gateway.grant.lock().unwrap().as_mut().unwrap().page = "another tab".into();
+        gateway.handle(&host, &fill_request(None)).unwrap();
+        assert_eq!(fake.asked.lock().unwrap().len(), 2);
+        assert_eq!(ext.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_step_ends_the_approval() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let (fake, host) = fake(true);
+        let ext = extension(&gateway, "https://bank.example", &["username", "code", "password"]);
+        gateway.handle(&host, &fill_request(Some("2"))).unwrap();
+        // 確認コードは入力されなかった。
+        assert_eq!(gateway.handle(&host, &fill_request(Some("2"))), Some(Response::error(ErrorCode::NoCode)));
+        assert!(gateway.grant.lock().unwrap().is_none());
+        let before = fake.asked.lock().unwrap().len();
+        gateway.handle(&host, &fill_request(Some("2"))).unwrap();
+        assert_eq!(fake.asked.lock().unwrap().len(), before + 1, "the password needs a new approval");
+        ext.join().unwrap();
+    }
+
+    #[test]
+    fn locking_ends_the_approval() {
+        let gateway = Arc::new(Gateway::new(vec![EXTENSION.into()]));
+        let fake = Arc::new(FakeHost { state: Mutex::new(VaultState::Unlocked), unlocks: true, allow: true, typed: None, asked: Mutex::default(), records: Mutex::default() });
+        let host: Arc<dyn Host> = fake.clone();
+        let ext = extension(&gateway, "https://shop.example", &["username", "password"]);
+        gateway.handle(&host, &fill_request(None)).unwrap();
+        *fake.state.lock().unwrap() = VaultState::Locked;
+        gateway.handle(&host, &fill_request(None)).unwrap();
+        assert_eq!(*fake.asked.lock().unwrap(), ["test https://shop.example Shop", "unlock for test", "test https://shop.example Shop"]);
+        ext.join().unwrap();
     }
 
     #[test]

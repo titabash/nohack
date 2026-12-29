@@ -336,8 +336,7 @@ impl CdpPage {
 
     /// いまのページの登録フォーム: 場所、様子、パスワード欄の決まり。
     fn locate_new(&mut self, username: &str) -> Result<(String, String, PasswordHints), ErrorCode> {
-        let (id, loader, origin) = self.top_frame()?;
-        let context = self.isolated_world(&id)?;
+        let (id, loader, origin, context) = self.top_frame()?;
         let seen = self.page(context, &format!("locateNew({})", quoted(username)?))?;
         self.frame = Some((id, loader));
         let hints = serde_json::from_value(seen["hints"].clone()).unwrap_or_default();
@@ -380,12 +379,11 @@ impl CdpPage {
     /// 登録フォームにユーザー名と新しいパスワードを入れて、送信する。送信できたら真。
     fn type_new(&mut self, origin: &str, username: &str, password: &str) -> Result<bool, ErrorCode> {
         // 許可を待つ間に、ページが切り替わっていないか確かめる。
-        let (id, loader, now) = self.top_frame()?;
-        if self.frame.as_ref() != Some(&(id.clone(), loader)) || now != origin {
+        let (id, loader, now, context) = self.top_frame()?;
+        if self.frame.as_ref() != Some(&(id, loader)) || now != origin {
             return Err(ErrorCode::Navigated);
         }
         self.call("Page.bringToFront", json!({}))?;
-        let context = self.isolated_world(&id)?;
         let name = quoted(username)?;
         let mut index = 0;
         loop {
@@ -451,8 +449,7 @@ impl CdpPage {
     }
 
     fn locate_setup(&mut self) -> Result<(String, TwoFactorPage), ErrorCode> {
-        let (id, loader, origin) = self.top_frame()?;
-        let context = self.isolated_world(&id)?;
+        let (id, loader, origin, context) = self.top_frame()?;
         // 画像を描き直すので、答えは後から届く。
         let expression = format!("(async () => {{ {PAGE_JS}\nreturn JSON.stringify(await nohackPage.readSetup()); }})()");
         let result = self.call(
@@ -467,12 +464,11 @@ impl CdpPage {
     /// 確認コードを打ち込んで、送信する。送信できたら真。
     fn type_code(&mut self, origin: &str, code: &str) -> Result<bool, ErrorCode> {
         // 許可を待つ間に、ページが切り替わっていないか確かめる。
-        let (id, loader, now) = self.top_frame()?;
-        if self.frame.as_ref() != Some(&(id.clone(), loader)) || now != origin {
+        let (id, loader, now, context) = self.top_frame()?;
+        if self.frame.as_ref() != Some(&(id, loader)) || now != origin {
             return Err(ErrorCode::Navigated);
         }
         self.call("Page.bringToFront", json!({}))?;
-        let context = self.isolated_world(&id)?;
         let first = self.page(context, "prepareCode(0)")?;
         if first["state"] != "ready" {
             return Err(ErrorCode::NoField);
@@ -579,6 +575,9 @@ impl CdpPage {
             return Some(Look { frame, origin: None, complete: true, step: None });
         };
         let context = self.isolated_world(&id).ok()?;
+        if !self.is_really(context, &origin).ok()? {
+            return Some(Look { frame, origin: None, complete: true, step: None });
+        }
         let complete = self.evaluate(context, "document.readyState").ok()?.as_str() == Some("complete");
         let step = self.page(context, "locate()").ok()?.as_str().and_then(Step::parse);
         Some(Look { frame, origin: Some(origin), complete, step })
@@ -646,10 +645,24 @@ impl CdpPage {
         Ok((text("id")?, text("loaderId")?, text("url")?))
     }
 
-    /// 一番上のフレームの（ID、読み込みの ID、オリジン）。
-    fn top_frame(&mut self) -> Result<(String, String, String), ErrorCode> {
+    /// 一番上のフレームの（ID、読み込みの ID、オリジン、隔離された実行の場）。
+    ///
+    /// サイトは、利用者の投稿した HTML などを、自分の URL のまま隔離して（CSP の sandbox）出すことがある。
+    /// URL はそのサイトでも、中身はそのサイトのものではない。ブラウザが報告する URL や securityOrigin では
+    /// 見分けられないので、文書の本当のオリジン（`self.origin`。隔離されていれば "null"）と突き合わせる。
+    fn top_frame(&mut self) -> Result<(String, String, String, u64), ErrorCode> {
         let (id, loader, url) = self.frame()?;
-        Ok((id, loader, web_origin(&url).ok_or(ErrorCode::UnsupportedPage)?))
+        let origin = web_origin(&url).ok_or(ErrorCode::UnsupportedPage)?;
+        let context = self.isolated_world(&id)?;
+        if !self.is_really(context, &origin)? {
+            return Err(ErrorCode::UnsupportedPage);
+        }
+        Ok((id, loader, origin, context))
+    }
+
+    /// この実行の場の文書が、本当にそのオリジンのものか。
+    fn is_really(&mut self, context: u64, origin: &str) -> Result<bool, ErrorCode> {
+        Ok(self.evaluate(context, "self.origin")?.as_str().and_then(web_origin).as_deref() == Some(origin))
     }
 
     /// `nohackPage` の関数を、隔離された世界で呼ぶ。
@@ -722,14 +735,14 @@ impl CdpPage {
         }
     }
 
-    /// ページからのパスキーの依頼 1 件。オリジンは、ブラウザが報告する一番上のフレームの URL から取る。
+    /// ページからのパスキーの依頼 1 件。オリジンは、ブラウザが報告する一番上のフレームから取る。
     fn passkey_request(&mut self, world: Option<&String>, request: &Value, watches: &Watches) -> Option<Response> {
-        let (top, _, url) = self.frame().ok()?;
+        let (top, _, origin, _) = self.top_frame().ok()?;
         if world != Some(&top) {
             return None;
         }
         let mut request = request.clone();
-        request.as_object_mut()?.insert("origin".into(), json!(web_origin(&url)?));
+        request.as_object_mut()?.insert("origin".into(), json!(origin));
         let request: Request = serde_json::from_value(request).ok()?;
         if !matches!(request, Request::PasskeyCreate { .. } | Request::PasskeyGet { .. }) {
             return None;
@@ -870,6 +883,10 @@ impl CdpPage {
 }
 
 impl super::Page for CdpPage {
+    fn key(&self) -> String {
+        self.key.clone()
+    }
+
     fn isolate(&mut self, origin: &str) -> Result<super::Seen, ErrorCode> {
         let (_, _, url) = self.frame()?;
         if web_origin(&url).as_deref() != Some(origin) {
@@ -936,9 +953,8 @@ impl super::Page for CdpPage {
     }
 
     fn locate(&mut self) -> Result<(String, Step), ErrorCode> {
-        let (id, loader, origin) = self.top_frame()?;
+        let (id, loader, origin, context) = self.top_frame()?;
         // 欄がないページで、利用者に許可を求めない。
-        let context = self.isolated_world(&id)?;
         let step = self.page(context, "locate()")?.as_str().and_then(Step::parse).ok_or(ErrorCode::NoField)?;
         self.frame = Some((id, loader));
         Ok((origin, step))
@@ -995,13 +1011,12 @@ impl super::Page for CdpPage {
 impl CdpPage {
     fn fill_here(&mut self, origin: &str, step: Step, username: &str, secret: Option<&str>) -> Result<String, ErrorCode> {
         // 許可を待つ間に、ページが切り替わっていないか確かめる。
-        let (id, loader, now) = self.top_frame()?;
-        if self.frame.as_ref() != Some(&(id.clone(), loader)) || now != origin {
+        let (id, loader, now, context) = self.top_frame()?;
+        if self.frame.as_ref() != Some(&(id, loader)) || now != origin {
             return Err(ErrorCode::Navigated);
         }
         // キー入力は前面のページにだけ届く。
         self.call("Page.bringToFront", json!({}))?;
-        let context = self.isolated_world(&id)?;
         let username = serde_json::to_string(username).map_err(|_| ErrorCode::BadRequest)?;
         let prepare = |page: &mut Self, index: usize| page.page(context, &format!("prepare({:?}, {username}, {index})", step.name()));
         let state = prepare(self, 0)?;

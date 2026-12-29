@@ -33,6 +33,11 @@ impl Stream {
         UnixStream::connect(path).map(Self)
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.0)
+    }
+
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.0.set_read_timeout(timeout)
     }

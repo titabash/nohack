@@ -229,6 +229,9 @@ struct Approval {
     /// AI エージェントが申告した作業の説明。確かめる手段はない。
     #[serde(default)]
     purpose: String,
+    /// 自動で拒否される時刻（UNIX 時刻、ミリ秒）。
+    #[serde(default)]
+    deadline: u64,
 }
 
 /// ほかのパソコンから届いた要求（このパソコンを承認する側として使っているとき）。
@@ -3476,9 +3479,12 @@ fn Approve(approval: Approval) -> impl IntoView {
     let brand = brand_icons::lookup(&approval.origin).map(|b| Brand { path: b.path, fg: b.fg, bg: b.bg });
     let mark = item_mark(&approval.title, brand, "", true);
     let username = if approval.username.is_empty() { tr!("ユーザー名なし", "No username").to_string() } else { approval.username.clone() };
-    // 残りの秒数。0 になる前に、アプリの側が自動で拒否する。
-    let left = RwSignal::new(30u32);
-    if let Ok(handle) = set_interval_with_handle(move || left.update(|n| *n = n.saturating_sub(1)), Duration::from_secs(1)) {
+    // 残りの秒数。長さはアプリの側が決め、自動で拒否する時刻を渡してくる。
+    let deadline = approval.deadline as f64;
+    let remaining = move || ((deadline - js_sys::Date::now()) / 1000.0).ceil().max(0.0) as u32;
+    let left = RwSignal::new(remaining());
+    let whole = left.get_untracked().max(1);
+    if let Ok(handle) = set_interval_with_handle(move || left.set(remaining()), Duration::from_secs(1)) {
         on_cleanup(move || handle.clear());
     }
     let on_key = move |ev: leptos::ev::KeyboardEvent| {
@@ -3554,7 +3560,7 @@ fn Approve(approval: Approval) -> impl IntoView {
                     {icon("clock")}
                     <span class="left" aria-live="off">{move || tr!("あと {n} 秒で自動的に拒否", "Auto-deny in {n}s", n = left.get())}</span>
                 </p>
-                <div class="countdown" aria-hidden="true"></div>
+                <div class="countdown" aria-hidden="true"><i style:transform=move || format!("scaleX({:.3})", f64::from(left.get()) / f64::from(whole))></i></div>
                 <div class="inline">
                     <button node_ref=deny on:click=move |_| answer(false)>{tr!("拒否", "Deny")}<kbd>"esc"</kbd></button>
                     <button class="primary" disabled=move || !armed.get() on:click=move |_| answer(true)>{go}</button>

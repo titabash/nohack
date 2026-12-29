@@ -21,8 +21,9 @@ function originOf(tab) {
 
 // ページの中で実行される。この関数だけがページに触れる。
 // 最上位のフレームで、オリジンが想定どおりのときに限って入力する。
+// self.origin は文書の本当のオリジン。サイトが隔離して出しているページ（CSP の sandbox）では "null" になる。
 function fillPage(expectedOrigin, username, password) {
-  if (window.top !== window || location.origin !== expectedOrigin) return "navigated";
+  if (window.top !== window || self.origin !== expectedOrigin) return "navigated";
 
   const visible = (el) => {
     const rect = el.getBoundingClientRect();

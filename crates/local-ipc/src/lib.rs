@@ -10,7 +10,8 @@
 //! 場所はどちらもファイルのパスで指定する。Windows ではパスから名前付きパイプの名前を作り、
 //! ファイルは作らない。
 //!
-//! 同じ利用者の権限で動く別のプロセスは、ここにつなげる。そこからの保護は提供しない。
+//! 同じ利用者の権限で動く別のプロセスは、ここにつなげる。macOS の配布版は、ブラウザ拡張を名乗る相手だけは
+//! 署名で確かめる（[`Stream::is_browser_host`]）。それ以外の相手からの保護は提供しない。
 
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -22,6 +23,8 @@ mod imp;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod imp;
+#[cfg(target_os = "macos")]
+mod peer;
 
 /// 待ち受ける側。
 pub struct Listener(imp::Listener);
@@ -50,6 +53,17 @@ pub struct Stream(imp::Stream);
 impl Stream {
     pub fn connect(path: &Path) -> io::Result<Self> {
         imp::Stream::connect(path).map(Self)
+    }
+
+    /// 相手が、本物のブラウザが起動した、NoHack の中継プログラム（`nohack-native-host`）か。
+    ///
+    /// 確かめるのは、macOS で、Developer ID で署名した配布版として動いているときだけ。開発版と Windows では
+    /// 確かめずに真を返す（同じ署名の仲間を見分ける手がかりがない）。確かめられなければ偽。
+    pub fn is_browser_host(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return peer::is_browser_host(self.0.as_raw_fd());
+        #[cfg(not(target_os = "macos"))]
+        true
     }
 
     /// 読み取りを待つ上限。`try_clone` した側にも効く。
