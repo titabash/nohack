@@ -551,7 +551,7 @@ mod tests {
         assert_eq!(pull(&b, &node_b, &node_a).await, Err(SyncError::NotAMember));
         node_a.shutdown().await;
         node_b.shutdown().await;
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir); // Windows では、開いているファイルは消せない。
     }
 
     /// 間に入って名刺か乱数をすり替えると、6 桁が変わる。約束と違う乱数は受け付けない。

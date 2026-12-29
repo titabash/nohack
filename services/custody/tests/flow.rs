@@ -241,7 +241,7 @@ fn a_full_breach_reveals_no_vault_contents() {
     let both = [owner.capsule.assist(&stolen, &mut OsRng).unwrap(), owner.capsule.assist(&owner.shares[2], &mut OsRng).unwrap()];
     assert!(owner.capsule.open(&owner.group, &guess, &both).is_err());
     assert!(owner.capsule.open(&owner.group, &owner.outer, &both).is_ok(), "the setup itself is sound");
-    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir); // Windows では、開いているファイルは消せない。
 }
 
 /// 本物の HTTP の経路でも、同じ約束が守られる。

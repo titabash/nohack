@@ -114,6 +114,6 @@ mod tests {
         assert_eq!((new_shares.len(), skipped.len()), (3, 0));
         assert_eq!(back.list().unwrap()[0].id, id);
         assert!(new_shares.iter().zip(&shares).all(|(a, b)| a != b));
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir); // Windows では、開いているファイルは消せない。
     }
 }
