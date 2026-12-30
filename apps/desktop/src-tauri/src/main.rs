@@ -179,6 +179,7 @@ fn message(e: VaultError) -> String {
         VaultError::NoVault => tr!("Vault がまだありません。", "There's no vault yet.").into(),
         VaultError::UserVerification => tr!("本人確認が完了しませんでした。もう一度お試しください。", "Verification wasn't completed. Please try again.").into(),
         VaultError::Unlock => tr!("この端末の鍵ではこの Vault を開けません。復旧断片で復旧してください。", "This device's key can't open this vault. Restore it with your recovery shares.").into(),
+        VaultError::KeysChanged => tr!("確認している間に鍵が変わりました。もう一度お試しください。", "The keys changed in the meantime. Please try again.").into(),
         VaultError::NotFound => tr!("項目が見つかりません。", "Item not found.").into(),
         VaultError::InvalidIcon => tr!("サイトのアイコンを読み込めませんでした。", "Couldn't load the site icon.").into(),
         VaultError::Recovery(RecoveryError::MalformedShare) => {
@@ -534,10 +535,15 @@ fn rotate_for_phone(state: &AppState) {
         return;
     }
     if let Err(e) = replace_recovery(state) {
-        if let Some(dir) = state.vault_path.parent() {
-            kit::mark_pending(dir);
-        }
+        recovery_unfinished(state);
         eprintln!("could not re-place the recovery shares: {e}");
+    }
+}
+
+/// 預け先が変わったのに、預け直せなかった（パスキーの画面を閉じた、など）。「復旧の備えがまだ」と画面に出す。
+fn recovery_unfinished(state: &AppState) {
+    if let Some(dir) = state.vault_path.parent() {
+        kit::mark_pending(dir);
     }
 }
 
@@ -1327,7 +1333,7 @@ fn cloud_disconnect(state: State<'_, AppState>, account: Account) -> Result<Reco
     let store = account_store(&state, account);
     off_runtime(|| placement::clear(&vault_id, &[store.as_ref() as &dyn ShareStore]));
     let _ = device_store(&state)?.remove(account.token_name(), 0);
-    replace_recovery(&state)
+    replace_recovery(&state).inspect_err(|_| recovery_unfinished(&state))
 }
 
 /// バックアップを作り直す。Vault が変わるたびに呼ぶ。失敗しても操作は止めず、状態に記録する。
@@ -1823,6 +1829,24 @@ fn reveal_item(state: State<'_, AppState>, id: String) -> Result<(String, String
     with_vault(&state, |v| v.reveal(&id).map(|s| (s.password.clone(), s.notes.clone())))
 }
 
+/// 項目の、置き換えられた以前の値（新しい順）。
+#[derive(Serialize)]
+struct PastValue {
+    field: &'static str,
+    value: String,
+    /// その値が入力された時刻（UNIX 秒）。
+    at: u64,
+}
+
+#[tauri::command(async)]
+fn item_history(state: State<'_, AppState>, id: String) -> Result<Vec<PastValue>, String> {
+    // 分けて持つ Vault の項目には、履歴がない。
+    if state.shared_ready().is_some() {
+        return Ok(Vec::new());
+    }
+    with_vault(&state, |v| Ok(v.reveal(&id)?.history.iter().map(|p| PastValue { field: p.field.name(), value: p.value.clone(), at: p.at / 1000 }).collect()))
+}
+
 fn set_clipboard(text: &str) -> Result<(), String> {
     arboard::Clipboard::new()
         .and_then(|mut c| c.set_text(text))
@@ -2098,6 +2122,9 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         sync::sync_invite_confirm,
         sync::sync_invite_cancel,
         sync::sync_remove,
+        sync::sync_passkey_add,
+        sync::sync_passkey_remove,
+        sync::sync_notices_seen,
         sync::sync_pull,
         sync::sync_join_start,
         sync::sync_join_finish,
@@ -2128,6 +2155,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         save_item,
         delete_item,
         reveal_item,
+        item_history,
         copy_password,
         copy_totp,
         copy_text,
@@ -3550,6 +3578,9 @@ mod tests {
         // 復旧の備えは 1 台が受け持つ。加わった端末は、勝手に作り直さない。
         let on: Value = call(&w, "sync_status", json!({})).unwrap();
         assert_eq!((on["state"].as_str(), on["recovery_here"].as_bool()), (Some("on"), Some(true)));
+        // 最後の 1 つのパスキーは外せない。
+        assert_eq!((on["passkeys"].as_array().unwrap().len(), on["passkeys_safe"].as_bool()), (1, Some(false)));
+        assert!(call::<()>(&w, "sync_passkey_remove", json!({ "id": on["passkeys"][0]["id"] })).is_err());
         assert_eq!(call::<Value>(&p, "sync_status", json!({})).unwrap()["recovery_here"], false);
         assert_eq!(call::<String>(&p, "recovery_state", json!({})).unwrap(), "ready");
         // 加わった端末で作り直すと、受け持ちが移り、相手の古い断片は片付く。
@@ -3560,7 +3591,7 @@ mod tests {
 
         // 外す。外した端末には、以後の変更が届かない。
         let peer = call::<Value>(&w, "sync_status", json!({})).unwrap()["peers"][0]["id"].clone();
-        call::<Value>(&w, "sync_remove", json!({ "id": peer })).unwrap();
+        call::<Value>(&w, "sync_remove", json!({ "ids": [peer] })).unwrap();
         call::<()>(&w, "save_item", json!({ "id": null, "form": form("three", "pw") })).unwrap();
         assert!(call::<usize>(&p, "sync_pull", json!({})).is_err());
         assert_eq!(call::<Value>(&p, "sync_status", json!({})).unwrap()["state"], "removed");
@@ -3576,6 +3607,11 @@ mod tests {
         call::<()>(&w, "sync_invite_confirm", json!({ "code": seen["code"] })).unwrap();
         call::<()>(&p, "sync_join_finish", json!({})).unwrap();
         assert_eq!(titles(&p), ["one", "three", "two"]);
+
+        // パスキーを全て失くしても、手元の端末を正として作り直せる（鍵も新しくなる）。
+        call::<Value>(&p, "sync_reset", json!({ "new_passkey": true })).unwrap();
+        assert_eq!(titles(&p), ["one", "three", "two"]);
+        assert_eq!(call::<Value>(&p, "sync_status", json!({})).unwrap()["state"], "off");
         for app in [&mac, &pc] {
             if let Some(engine) = app.state::<AppState>().engine() {
                 engine.stop();

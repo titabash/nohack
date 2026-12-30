@@ -5,6 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+mod authenticator;
+
+pub use authenticator::{passkeys_ready, Authenticator, DevicePrompt};
+
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -18,9 +22,10 @@ pub use p2p_transport::share::{is_invite_code, InviteView, Joined};
 pub use p2p_transport::Connectivity;
 use p2p_transport::share::{Joining, ShareNode};
 use p2p_transport::{addr_from_bytes, addr_to_bytes, EndpointAddr};
+pub use protocol::passkey::{base64url, Passkey, PasskeyProof, RP_ID};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
-pub use sync_engine::group::{Group, Shared};
+pub use sync_engine::group::{Authorized, Draft, Group, PasskeyPrompt, Shared};
 use sync_engine::group::{self, Card, GroupNetwork, GroupRequest};
 pub use sync_engine::{DeviceId, SyncError};
 use tokio::runtime::Runtime;
@@ -77,6 +82,46 @@ pub struct Peer {
     pub name: String,
     /// 最後に同期できた時刻（UNIX 秒）。
     pub synced_at: Option<u64>,
+    /// この端末を足した端末の名前。1 台目なら空。
+    pub added_by: String,
+    /// この端末が足した端末（その先も含む）。盗まれた端末を外すときは、一緒に外すか利用者に聞くこと。
+    pub brought: Vec<Brought>,
+    /// 名簿が食い違っていて、同期を止めている。
+    pub split: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Brought {
+    pub id: String,
+    pub name: String,
+}
+
+/// ほかの端末が、端末を足した・外したという知らせ（画面用）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Notice {
+    pub added: bool,
+    /// 端末ではなく、パスキーが変わった。`name` は空。
+    pub passkey: bool,
+    pub name: String,
+    pub by: String,
+}
+
+/// まだ利用者に確かめてもらっていない知らせ。
+pub fn notices(group: &Group) -> Vec<Notice> {
+    group.notices().iter().map(|n| Notice { added: n.added, passkey: n.device.is_none(), name: n.name.clone(), by: n.by.clone() }).collect()
+}
+
+/// 端末の一覧を変えられるパスキー（画面用）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PasskeyView {
+    pub id: String,
+    /// 足した端末の名前。もう一覧にいなければ空。
+    pub added_by: String,
+}
+
+/// 登録済みのパスキー。
+pub fn passkeys(group: &Group) -> Vec<PasskeyView> {
+    group.passkeys().iter().map(|p| PasskeyView { id: hex::encode(&p.credential_id), added_by: group.passkey_added_by(p).to_owned() }).collect()
 }
 
 /// 全ての相手と同期した結果。
@@ -87,6 +132,8 @@ pub struct Report {
     /// 別の端末が鍵を作り直し、この端末も受け取った。
     pub rekeyed: bool,
     pub skipped: usize,
+    /// 名簿が食い違っていて、同期できなかった相手の数。
+    pub split: usize,
 }
 
 /// 端末を外した（鍵を作り直した）結果。
@@ -108,12 +155,17 @@ pub fn new_seed() -> (Zeroizing<[u8; 32]>, Zeroizing<String>) {
     (seed, text)
 }
 
-/// この端末の Vault で同期を始める（まだ始めていなければ）。
-pub fn open_group<P: HardwareKeyProvider>(vault: &Vault<P>, seed: &[u8; 32], name: &str) -> Result<Group, SyncError> {
-    match load_group(vault, seed)? {
-        Some(group) => Ok(group),
-        None => Group::create(vault, SigningKey::from_bytes(seed), name, &mut OsRng),
-    }
+/// この端末を 1 台目として同期を始める下書き。[`Draft::authorize`] のあと [`create_group`] に渡す。
+///
+/// `renew` なら、鍵も作り直す（今の一覧を捨てて、この端末からやり直すとき）。
+pub fn draft_first<P: HardwareKeyProvider>(vault: &Vault<P>, seed: &[u8; 32], passkeys: Vec<Passkey>, renew: bool) -> Result<Draft, SyncError> {
+    Group::draft_first(vault, &SigningKey::from_bytes(seed), passkeys, renew, &mut OsRng)
+}
+
+/// この端末を 1 台目として同期を始める。鍵を作り直したときは、新しい復旧断片も返す。
+pub fn create_group<P: HardwareKeyProvider>(vault: &mut Vault<P>, seed: &[u8; 32], name: &str, first: Authorized) -> Result<(Group, Option<Renewed>), SyncError> {
+    let (group, renewed) = Group::create(vault, SigningKey::from_bytes(seed), name, first, &mut OsRng)?;
+    Ok((group, renewed.map(|(shares, skipped)| Renewed { shares, skipped })))
 }
 
 /// 解錠した Vault に保存してある同期の状態を読む。なければ None。
@@ -167,8 +219,39 @@ where
         self.node.invite_view()
     }
 
-    pub fn confirm_invite(&self, code: &str) -> bool {
-        self.node.confirm_invite(code)
+    /// 利用者が 6 桁を確かめたあとに呼ぶ。パスキーを求めて、端末を足すことを認める。
+    /// `code` の相手がもういなければ偽。
+    pub fn confirm_invite(&self, code: &str, prompt: &dyn PasskeyPrompt) -> Result<bool, SyncError> {
+        let Some(card) = self.node.guest(code) else { return Ok(false) };
+        let draft = self.shared.with(|_, group| group.draft_add(&card)).ok_or(SyncError::Locked)??;
+        let approved = draft.authorize(prompt)?.into_config();
+        Ok(self.node.confirm_invite(code, approved))
+    }
+
+    /// パスキーを足す。新しいものを作ってもらい、今あるもので承認してもらう。
+    pub fn add_passkey(&self, prompt: &dyn PasskeyPrompt) -> Result<(), SyncError> {
+        let existing = self.shared.with(|_, group| group.passkeys().to_vec()).ok_or(SyncError::Locked)?;
+        let new = prompt.create(&existing)?;
+        self.change_passkeys(prompt, |passkeys| passkeys.push(new))
+    }
+
+    /// パスキーを外す。最後の 1 つは外せない。
+    pub fn remove_passkey(&self, id: &str, prompt: &dyn PasskeyPrompt) -> Result<(), SyncError> {
+        let id = hex::decode(id).map_err(|_| SyncError::NotFound)?;
+        self.change_passkeys(prompt, |passkeys| passkeys.retain(|p| p.credential_id != id))
+    }
+
+    fn change_passkeys(&self, prompt: &dyn PasskeyPrompt, change: impl FnOnce(&mut Vec<Passkey>)) -> Result<(), SyncError> {
+        let draft = self
+            .shared
+            .with(|_, group| {
+                let mut passkeys = group.passkeys().to_vec();
+                change(&mut passkeys);
+                group.draft_passkeys(passkeys)
+            })
+            .ok_or(SyncError::Locked)??;
+        let change = draft.authorize(prompt)?;
+        self.shared.with(|vault, group| group.set_passkeys(vault.store(), change)).ok_or(SyncError::Locked)?
     }
 
     pub fn cancel_invite(&self) {
@@ -192,7 +275,16 @@ where
             .with(|_, group| {
                 let peer = |d: DeviceId| {
                     let id = d.to_hex();
-                    Peer { name: group.name(&d).unwrap_or_default().to_owned(), synced_at: book.synced.get(&id).copied(), id }
+                    let name = |d: &DeviceId| group.name(d).unwrap_or_default().to_owned();
+                    let by: Vec<_> = group.added_by(&d).iter().map(name).filter(|n| !n.is_empty()).collect();
+                    Peer {
+                        name: name(&d),
+                        synced_at: book.synced.get(&id).copied(),
+                        added_by: by.join(", "),
+                        brought: group.brought_by(&d).iter().map(|b| Brought { id: b.to_hex(), name: name(b) }).collect(),
+                        split: group.is_split_from(&d),
+                        id,
+                    }
                 };
                 group.peers().into_iter().map(peer).collect()
             })
@@ -207,7 +299,7 @@ where
 
     /// 全ての相手から取り込む。つながらない相手は飛ばす。
     ///
-    /// 名簿が分かれたとき・この端末が外されたときは、その失敗を返す。`reason` は、作り直された鍵を
+    /// この端末が外されたときは、その失敗を返す。名簿が食い違った相手は、数だけを返して飛ばす。`reason` は、作り直された鍵を
     /// 受け取るときの本人確認の説明。
     pub fn sync_all(&self, reason: &str) -> Result<Report, SyncError> {
         let _running = self.running.lock().unwrap_or_else(|e| e.into_inner());
@@ -225,7 +317,8 @@ where
                     book.synced.insert(peer.to_hex(), now());
                     book.save(&self.dir);
                 }
-                Err(e @ (SyncError::Locked | SyncError::Forked)) => return Err(e),
+                Err(e @ SyncError::Locked) => return Err(e),
+                Err(SyncError::Forked) => report.split += 1,
                 // 途中で名簿が変わり、もう相手ではなくなっていることもある。自分が外されたときだけ知らせる。
                 Err(SyncError::NotAMember) if !self.shared.with(|_, g| g.is_member()).unwrap_or(true) => return Err(SyncError::NotAMember),
                 Err(_) => {}
@@ -249,25 +342,26 @@ where
         !self.node.wait_for_changes(timeout).is_empty()
     }
 
-    /// 端末を外す。`None` なら、端末はそのままで鍵だけを作り直す。
-    pub fn renew(&self, without: Option<&str>) -> Result<Renewed, SyncError> {
-        let device = match without {
-            Some(id) => Some(DeviceId(parse_seed(id).ok_or(SyncError::NotFound)?)),
-            None => None,
-        };
-        // 相手の新しい変更を先に取り込む（作り直しと行き違わないように）。失敗しても続ける。
-        let _running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        let (shares, skipped) = self
+    /// 端末を外す（何台でも一度に）。空なら、端末はそのままで鍵だけを作り直す。パスキーを求める。
+    pub fn renew(&self, without: &[String], prompt: &dyn PasskeyPrompt) -> Result<Renewed, SyncError> {
+        let devices = without.iter().map(|id| parse_seed(id).map(DeviceId)).collect::<Option<Vec<_>>>().ok_or(SyncError::NotFound)?;
+        let draft = self
             .shared
-            .with(|vault, group| match &device {
-                Some(device) => group.remove(vault, device, &mut OsRng),
-                None => group.rekey(vault, &mut OsRng),
+            .with(|vault, group| match devices.as_slice() {
+                [] => group.draft_rekey(vault, &mut OsRng),
+                gone => group.draft_remove(vault, gone, &mut OsRng),
             })
             .ok_or(SyncError::Locked)??;
-        if let Some(id) = without {
+        // 利用者を待つ間は、Vault も同期も止めない。その間に一覧が変わっていたら、次の確定が失敗する。
+        let change = draft.authorize(prompt)?;
+        let _running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let (shares, skipped) = self.shared.with(|vault, group| group.renew(vault, change, &mut OsRng)).ok_or(SyncError::Locked)??;
+        if !without.is_empty() {
             let mut book = self.book();
-            book.addrs.remove(id);
-            book.synced.remove(id);
+            for id in without {
+                book.addrs.remove(id);
+                book.synced.remove(id);
+            }
             book.save(&self.dir);
         }
         Ok(Renewed { shares, skipped })
@@ -354,6 +448,7 @@ impl Drop for Join {
 mod tests {
     use super::*;
     use hardware_security::InsecureSoftwareKeys;
+    use protocol::passkey::software::SoftwarePasskey;
     use vault_core::ItemInput;
 
     const AUTO: KeyProtection = KeyProtection::DeviceOnly;
@@ -377,11 +472,29 @@ mod tests {
         Device { engine: Engine::start(Arc::clone(&held), seed, DIRECT, dir).unwrap(), held }
     }
 
+    fn owner() -> &'static SoftwarePasskey {
+        static OWNER: std::sync::OnceLock<SoftwarePasskey> = std::sync::OnceLock::new();
+        OWNER.get_or_init(|| SoftwarePasskey::new(&mut OsRng))
+    }
+
+    /// 利用者がパスキーの画面を閉じた。
+    struct Closed;
+    impl PasskeyPrompt for Closed {
+        fn create(&self, _: &[Passkey]) -> Result<Passkey, SyncError> {
+            Err(SyncError::PasskeyCanceled)
+        }
+        fn sign(&self, _: &[u8; 32], _: &[Passkey]) -> Result<PasskeyProof, SyncError> {
+            Err(SyncError::PasskeyCanceled)
+        }
+    }
+
     fn join(root: &Path, name: &str, from: &Device) -> Device {
         let (seed, _) = new_seed();
         let join = Join::start(&InsecureSoftwareKeys, AUTO, &from.engine.start_invite(), &seed, name, DIRECT).unwrap();
         assert_eq!(from.engine.invite_view(), Some(InviteView::Check { name: name.into(), code: join.check.clone() }));
-        assert!(from.engine.confirm_invite(&join.check));
+        assert_eq!(from.engine.confirm_invite(&join.check, &Closed), Err(SyncError::PasskeyCanceled));
+        assert!(matches!(from.engine.invite_view(), Some(InviteView::Check { .. })));
+        assert_eq!(from.engine.confirm_invite(&join.check, owner()), Ok(true));
         let dir = dir(root, name);
         let made = join.finish(&dir.join("vault.db"), InsecureSoftwareKeys, "t").unwrap();
         assert!(matches!(from.engine.invite_view(), Some(InviteView::Joined { .. })));
@@ -406,10 +519,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("nohack-device-sync-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let home = dir(&root, "mac");
-        let (vault, _) = Vault::create(&home.join("vault.db"), InsecureSoftwareKeys, AUTO, &mut OsRng).unwrap();
+        let (mut vault, _) = Vault::create(&home.join("vault.db"), InsecureSoftwareKeys, AUTO, &mut OsRng).unwrap();
         let (seed, text) = new_seed();
         assert_eq!(parse_seed(&text), Some(*seed));
-        let group = open_group(&vault, &seed, "Mac").unwrap();
+        let first = draft_first(&vault, &seed, vec![owner().create(&[]).unwrap()], false).unwrap().authorize(owner()).unwrap();
+        let (group, _) = create_group(&mut vault, &seed, "Mac", first).unwrap();
         let mac = device((vault, group), &seed, &home);
         add(&mac, "one");
 
@@ -435,7 +549,11 @@ mod tests {
 
         // 外した端末は、以後の変更を受け取れない。残した端末は続けられる。
         let lost = phone.held.lock().unwrap().1.me().to_hex();
-        let renewed = mac.engine.renew(Some(&lost)).unwrap();
+        assert_eq!(mac.engine.renew(std::slice::from_ref(&lost), &Closed).err(), Some(SyncError::PasskeyCanceled));
+        assert_eq!(mac.engine.peers().len(), 2);
+        let spare = SoftwarePasskey::new(&mut OsRng);
+        assert_eq!(mac.engine.add_passkey(&spare), Err(SyncError::PasskeyUnavailable), "the new one cannot approve itself");
+        let renewed = mac.engine.renew(std::slice::from_ref(&lost), owner()).unwrap();
         assert_eq!((renewed.shares.len(), renewed.skipped.len()), (3, 0));
         add(&mac, "three");
         assert_eq!(phone.engine.sync_all("t"), Err(SyncError::NotAMember));

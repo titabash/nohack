@@ -16,6 +16,7 @@ use recovery_engine::placement::{self, ShareStore};
 use vault_core::Vault;
 use zeroize::Zeroizing;
 
+use crate::passkey_prompt::{self, prompt};
 use crate::{kit, platform, MobileError, MobileVault, Platform, RecoveryInfo, PROTECTION};
 
 /// 端末の署名鍵の種の保存先の名前（端末のハードウェア鍵で封印して置く）。
@@ -65,6 +66,19 @@ fn failure(e: SyncError) -> MobileError {
         SyncError::Forked => tr!("端末の一覧が 2 通りに分かれています。同期を止めました。", "Your devices disagree about the device list, so syncing has stopped."),
         SyncError::Hardware => crate::key_store_failed(),
         SyncError::InvalidRoster => tr!("この端末は加えられません（既に加わっているか、上限の 16 台に達しています）。", "This device can't be added. It's already in the list, or you've reached the limit of 16."),
+        SyncError::PasskeyCanceled => return MobileError::Cancelled,
+        SyncError::PasskeyUnavailable if !passkey_prompt::ready() => tr!(
+            "この版の NoHack では、まだパスキーを使えないので、端末の一覧を変えられません。",
+            "This version of NoHack can't use passkeys yet, so the device list can't be changed."
+        ),
+        SyncError::PasskeyUnavailable => tr!(
+            "パスキーを使えませんでした。登録済みのパスキーか確かめて、もう一度お試しください。",
+            "Couldn't use the passkey. Check that it's one you registered, then try again."
+        ),
+        SyncError::Outdated => tr!(
+            "確認している間に、端末の一覧が変わりました。一覧を見直して、もう一度お試しください。",
+            "Your device list changed in the meantime. Check the list, then try again."
+        ),
         _ => tr!("処理に失敗しました。もう一度お試しください。", "Something went wrong. Please try again."),
     })
 }
@@ -83,6 +97,36 @@ pub struct SyncPeer {
     pub name: String,
     /// 最後に取り込めた時刻（UNIX 秒）。
     pub synced_at: Option<u64>,
+    /// この端末を足した端末の名前。1 台目なら空。
+    pub added_by: String,
+    /// この端末が足した端末（その先も含む）。
+    pub brought: Vec<SyncBrought>,
+    /// 端末の一覧が食い違っていて、同期を止めている。
+    pub split: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct SyncBrought {
+    pub id: String,
+    pub name: String,
+}
+
+/// ほかの端末が、端末を足した・外したという知らせ。
+#[derive(uniffi::Record)]
+pub struct SyncNotice {
+    pub added: bool,
+    /// 端末ではなく、パスキーが変わった。`name` は空。
+    pub passkey: bool,
+    pub name: String,
+    pub by: String,
+}
+
+/// 端末の一覧を変えられるパスキー。
+#[derive(uniffi::Record)]
+pub struct SyncPasskey {
+    pub id: String,
+    /// 足した端末の名前。もう一覧にいなければ空。
+    pub added_by: String,
 }
 
 #[derive(uniffi::Record)]
@@ -95,10 +139,17 @@ pub struct SyncInvite {
 
 #[derive(uniffi::Record)]
 pub struct SyncState {
-    /// "off"（この端末だけ）| "on" | "removed"（外された）| "forked"（名簿が分かれた）
+    /// "off"（この端末だけ）| "on" | "removed"（外された）
     pub state: String,
     pub peers: Vec<SyncPeer>,
     pub invite: Option<SyncInvite>,
+    pub notices: Vec<SyncNotice>,
+    /// 同期を始めていなければ空。
+    pub passkeys: Vec<SyncPasskey>,
+    /// パスキーを 1 つ失っても困らないか。
+    pub passkeys_safe: bool,
+    /// この版でパスキーを使えるか。
+    pub passkeys_ready: bool,
 }
 
 /// 参加するときに見せる、相手の名前と見比べる 6 桁。
@@ -190,7 +241,7 @@ impl MobileVault {
         let grouped = self.lock_state().group.is_some();
         match self.engine().filter(|_| grouped) {
             Some(engine) => {
-                let shares = engine.renew(None).map_err(failure)?.shares;
+                let shares = engine.renew(&[], prompt()).map_err(failure)?.shares;
                 self.changed();
                 Ok(shares)
             }
@@ -207,6 +258,30 @@ impl MobileVault {
 
     fn vault_id(&self) -> Result<String, MobileError> {
         self.with_vault(|v| Ok(v.vault_id().to_owned()))
+    }
+
+    /// この端末を 1 台目として、名簿を作る。`passkeys` がなければ、新しいパスキーを作ってもらう。
+    /// `renew` なら鍵も作り直し、新しい復旧断片を返す。利用者を待つ間は、Vault も前の名簿もそのまま。
+    fn start_over_with(&self, seed: &[u8; 32], name: &str, passkeys: Option<Vec<device_sync::Passkey>>, renew: bool) -> Result<Vec<Zeroizing<String>>, MobileError> {
+        let passkeys = match passkeys {
+            Some(passkeys) => passkeys,
+            None => vec![prompt().create(&[]).map_err(failure)?],
+        };
+        let draft = {
+            let inner = self.lock_state();
+            device_sync::draft_first(inner.vault.as_ref().ok_or(MobileError::Locked)?, seed, passkeys, renew).map_err(failure)?
+        };
+        let first = draft.authorize(prompt()).map_err(failure)?;
+        let engine = lock(&self.sync.engine).take();
+        if let Some(engine) = engine {
+            engine.stop();
+        }
+        let mut inner = self.lock_state();
+        let Inner { vault, group } = &mut *inner;
+        let vault = vault.as_mut().ok_or(MobileError::Locked)?;
+        let (fresh, renewed) = device_sync::create_group(vault, seed, name, first).map_err(failure)?;
+        *group = Some(fresh);
+        Ok(renewed.map(|r| r.shares).unwrap_or_default())
     }
 
     /// 別の端末が鍵を作り直した。この端末の中の古い復旧断片を片付ける。
@@ -242,7 +317,6 @@ impl MobileVault {
     pub fn sync_state(&self) -> SyncState {
         let state = match self.lock_state().group.as_ref() {
             None => "off",
-            Some(g) if g.is_forked() => "forked",
             Some(g) if !g.is_member() => "removed",
             Some(g) if g.peers().is_empty() => "off",
             Some(_) => "on",
@@ -258,31 +332,47 @@ impl MobileVault {
             }
         });
         let peers = engine.filter(|_| state == "on").map(|e| e.peers()).unwrap_or_default();
-        SyncState { state: state.to_owned(), peers: peers.into_iter().map(|p| SyncPeer { id: p.id, name: p.name, synced_at: p.synced_at }).collect(), invite }
+        let (notices, passkeys, passkeys_safe) = {
+            let inner = self.lock_state();
+            let group = inner.group.as_ref();
+            (group.map(device_sync::notices).unwrap_or_default(), group.map(device_sync::passkeys).unwrap_or_default(), group.is_none_or(Group::passkeys_are_safe))
+        };
+        let peer = |p: device_sync::Peer| SyncPeer {
+            id: p.id,
+            name: p.name,
+            synced_at: p.synced_at,
+            added_by: p.added_by,
+            brought: p.brought.into_iter().map(|b| SyncBrought { id: b.id, name: b.name }).collect(),
+            split: p.split,
+        };
+        SyncState {
+            state: state.to_owned(),
+            peers: peers.into_iter().map(peer).collect(),
+            invite,
+            notices: notices.into_iter().map(|n| SyncNotice { added: n.added, passkey: n.passkey, name: n.name, by: n.by }).collect(),
+            passkeys: passkeys.into_iter().map(|p| SyncPasskey { id: p.id, added_by: p.added_by }).collect(),
+            passkeys_safe,
+            passkeys_ready: passkey_prompt::ready(),
+        }
     }
 
-    /// 端末を足すためのコードを出す。`name` は、この端末の呼び名（ほかの端末に見せる）。
+    /// 端末を足すためのコードを出す。初めてなら、先にパスキーを作ってもらう。`name` は、この端末の呼び名（ほかの端末に見せる）。
     pub fn sync_invite(&self, name: String) -> Result<String, MobileError> {
         let seed = match self.sync_seed()? {
             Some(seed) => seed,
             None => self.new_sync_seed()?,
         };
-        {
-            let mut inner = self.lock_state();
-            let Inner { vault, group } = &mut *inner;
-            let vault = vault.as_ref().ok_or(MobileError::Locked)?;
-            if group.is_none() {
-                *group = Some(device_sync::open_group(vault, &seed, &name).map_err(failure)?);
-            }
+        if self.lock_state().group.is_none() {
+            self.verify(tr!("端末間の同期を始める", "Start syncing across devices"))?;
+            self.start_over_with(&seed, &name, None, false)?;
         }
         Ok(self.start_engine(&seed)?.start_invite())
     }
 
-    /// 6 桁が相手の画面と同じだと、利用者が確かめた。本人確認をしてから、鍵を渡す。
+    /// 6 桁が相手の画面と同じだと、利用者が確かめた。パスキーで承認してもらってから、鍵を渡す。
     pub fn sync_invite_confirm(&self, code: String) -> Result<(), MobileError> {
         let engine = self.engine().ok_or(MobileError::Locked)?;
-        self.verify(tr!("新しい端末に Vault の鍵を渡す", "Share your vault with the new device"))?;
-        if engine.confirm_invite(&code) {
+        if engine.confirm_invite(&code, prompt()).map_err(failure)? {
             Ok(())
         } else {
             Err(failure(SyncError::NotAMember))
@@ -318,13 +408,36 @@ impl MobileVault {
         Ok(report.imported > 0 || report.rekeyed)
     }
 
-    /// 端末を外し、鍵を全て作り直して、復旧断片を預け直す。
-    pub fn sync_remove(&self, id: String) -> Result<RecoveryInfo, MobileError> {
+    /// 「ほかの端末が端末を足した・外した」という知らせを、利用者が確かめた。
+    pub fn sync_notices_seen(&self) -> Result<(), MobileError> {
+        let mut inner = self.lock_state();
+        let Inner { vault, group } = &mut *inner;
+        match (vault.as_ref(), group.as_mut()) {
+            (Some(vault), Some(group)) => group.clear_notices(vault.store()).map_err(failure),
+            _ => Ok(()),
+        }
+    }
+
+    /// パスキーを足す。
+    pub fn sync_passkey_add(&self) -> Result<(), MobileError> {
+        self.engine().ok_or(MobileError::Locked)?.add_passkey(prompt()).map_err(failure)?;
+        self.changed();
+        Ok(())
+    }
+
+    /// パスキーを外す。最後の 1 つは外せない。
+    pub fn sync_passkey_remove(&self, id: String) -> Result<(), MobileError> {
+        self.engine().ok_or(MobileError::Locked)?.remove_passkey(&id, prompt()).map_err(failure)?;
+        self.changed();
+        Ok(())
+    }
+
+    /// 端末を外し（何台でも一度に）、鍵を全て作り直して、復旧断片を預け直す。パスキーを求める。
+    pub fn sync_remove(&self, ids: Vec<String>) -> Result<RecoveryInfo, MobileError> {
         let engine = self.engine().ok_or(MobileError::Locked)?;
-        self.verify(tr!("端末を外して鍵を作り直す", "Remove the device and make new keys"))?;
         // 相手の新しい変更を先に取り込む。つながらなくても続ける（失くした端末のことが多い）。
         let _ = self.sync_pull();
-        let renewed = engine.renew(Some(&id)).map_err(failure)?;
+        let renewed = engine.renew(&ids, prompt()).map_err(failure)?;
         let info = self.place_shares(&self.vault_id()?, renewed.shares)?;
         self.changed();
         Ok(info)
@@ -362,21 +475,16 @@ impl MobileVault {
         *lock(&self.sync.joining) = None;
     }
 
-    /// 名簿が分かれたとき: この端末を正しいものとして、名簿と鍵を作り直す。ほかの端末は足し直す。
-    pub fn sync_reset(&self, name: String) -> Result<RecoveryInfo, MobileError> {
+    /// 名簿が分かれたとき、別の端末に勝手に外されたとき: この端末を正しいものとして、名簿と鍵を作り直す。ほかの端末は足し直す。
+    /// `new_passkey` は、登録済みのパスキーを全て失ったとき。新しいパスキーでやり直す。
+    pub fn sync_reset(&self, name: String, new_passkey: bool) -> Result<RecoveryInfo, MobileError> {
         self.verify(tr!("端末の一覧と鍵を作り直す", "Reset your device list and keys"))?;
         let seed = self.sync_seed()?.ok_or(MobileError::Locked)?;
-        let shares = {
-            let mut inner = self.lock_state();
-            let Inner { vault, group } = &mut *inner;
-            let vault = vault.as_mut().ok_or(MobileError::Locked)?;
-            Group::forget(vault.store()).map_err(failure)?;
-            let mut fresh = device_sync::open_group(vault, &seed, &name).map_err(failure)?;
-            let (shares, _) = fresh.rekey(vault, &mut OsRng).map_err(failure)?;
-            *group = Some(fresh);
-            shares
-        };
+        let passkeys = self.lock_state().group.as_ref().filter(|_| !new_passkey).map(|g| g.passkeys().to_vec());
+        let shares = self.start_over_with(&seed, &name, passkeys, true);
+        // 失敗しても、前の名簿で続ける。
         self.start_engine(&seed)?;
+        let shares = shares?;
         self.place_shares(&self.vault_id()?, shares)
     }
 
@@ -465,7 +573,7 @@ mod tests {
         assert!(old.sync_start_over().is_err());
         old.sync_pull().unwrap();
         let lost = old.sync_state().peers[0].id.clone();
-        old.sync_remove(lost).unwrap();
+        old.sync_remove(vec![lost]).unwrap();
         old.update(id.clone(), form("GitHub", "third")).unwrap();
         until("the removal", || new.sync_pull().is_err() || new.sync_state().state == "removed");
         assert_eq!(new.reveal(id.clone()).unwrap().password, "second");
@@ -475,6 +583,12 @@ mod tests {
 
         // 復旧の備えの作り直しも、同期の仕組みを通る。
         old.refresh_recovery().unwrap();
+        // 最後の 1 つのパスキーは外せない。パスキーを失くしても、端末があれば作り直せる。
+        let state = old.sync_state();
+        assert_eq!((state.passkeys.len(), state.passkeys_safe), (1, false));
+        assert!(old.sync_passkey_remove(state.passkeys[0].id.clone()).is_err());
+        old.sync_reset("Old phone".into(), true).unwrap();
+        assert_eq!(old.reveal(old.list().unwrap()[0].id.clone()).unwrap().password, "third");
         old.lock();
         let _ = std::fs::remove_dir_all(&root);
     }

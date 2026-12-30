@@ -1786,10 +1786,12 @@ dependencies = [
  "importer",
  "local-ipc",
  "mobile-core",
+ "os-passkey",
  "p256 0.13.2",
  "p2p-transport",
  "passkey",
  "policy-engine",
+ "protocol",
  "psl",
  "qrcode",
  "rand_core 0.6.4",
@@ -1819,10 +1821,12 @@ dependencies = [
 name = "device-sync"
 version = "0.0.0"
 dependencies = [
+ "ciborium",
  "ed25519-dalek 2.2.0",
  "hardware-security",
  "hex",
  "p2p-transport",
+ "protocol",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
@@ -4238,6 +4242,7 @@ dependencies = [
  "p2p-transport",
  "passkey",
  "policy-engine",
+ "protocol",
  "qrcode",
  "rand_core 0.6.4",
  "recovery-engine",
@@ -4941,6 +4946,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-passkey"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows",
+]
+
+[[package]]
 name = "osakit"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4988,6 +5005,7 @@ dependencies = [
  "hex",
  "iroh",
  "policy-engine",
+ "protocol",
  "rand_core 0.6.4",
  "serde",
  "sha2 0.10.9",
@@ -5094,6 +5112,7 @@ version = "0.0.0"
 dependencies = [
  "ciborium",
  "p256 0.13.2",
+ "protocol",
  "rand_core 0.6.4",
  "serde",
  "sha2 0.10.9",
@@ -5570,7 +5589,10 @@ name = "protocol"
 version = "0.0.0"
 dependencies = [
  "ed25519-dalek 2.2.0",
+ "p256 0.13.2",
  "rand_core 0.6.4",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
 ]

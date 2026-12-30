@@ -15,6 +15,10 @@ use super::*;
 
 const KEYS_HEADER: &str = "sync_keys";
 const PUBLIC_LEN: usize = 8 + 32 + 32;
+/// 項目の識別子の長さの上限（自分で作る識別子は 32 文字）。
+const MAX_ID_BYTES: usize = 64;
+/// 1 回の同期で受け入れる、版の飛び。
+const MAX_VERSION_JUMP: u64 = 1 << 32;
 
 /// 別の端末に渡す Vault 鍵。中身は宛先の端末だけが開ける。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +103,23 @@ impl Rekeyed<'_> {
     }
 }
 
+/// まだ使い始めていない、次の世代の鍵。
+pub struct NextKeys {
+    header: Header,
+    secret: VaultSecret,
+    shares: Vec<Zeroizing<String>>,
+}
+
+impl NextKeys {
+    pub fn key_epoch(&self) -> u64 {
+        self.header.key_epoch
+    }
+
+    pub fn vault_public(&self) -> [u8; 32] {
+        self.header.vault_public.compress().to_bytes()
+    }
+}
+
 /// [`Vault::rekey`] の結果。
 pub struct RekeyOutcome<T> {
     /// `commit` が返した値。
@@ -180,16 +201,35 @@ impl<P: HardwareKeyProvider> Vault<P> {
     /// `commit` は、残す端末へ渡す分と新しい名簿を、同じ取引の中で保存するためのもの。失敗したら
     /// 全て元のまま残る。
     pub fn rekey<T, R: RngCore + CryptoRng>(&mut self, rng: &mut R, commit: impl FnOnce(&Store, &Rekeyed<'_>, &mut R) -> Result<T, VaultError>) -> Result<RekeyOutcome<T>, VaultError> {
-        let old_key = Zeroizing::new(*self.secret()?);
-        // 復旧した Vault では、行の世代がヘッダーより先に進んでいることがある。
-        let newest = self.store.records(true)?.iter().map(|r| r.key_epoch).max().unwrap_or(0).max(self.header.key_epoch);
-        let key_epoch = newest.checked_add(1).filter(|e| *e < i64::MAX as u64).ok_or(VaultError::Corrupt("key epoch is out of range"))?;
+        let next = self.prepare_rekey(rng)?;
+        self.rekey_with(next, rng, commit)
+    }
+
+    /// 次の世代の鍵だけを作る。Vault はまだ変えない。使わずに捨ててもよい。
+    ///
+    /// 利用者の確認（パスキー）を待つ間、Vault を握ったままにしないためのもの。確認が済んだら
+    /// [`Vault::rekey_with`] に渡す。
+    pub fn prepare_rekey(&self, rng: &mut (impl RngCore + CryptoRng)) -> Result<NextKeys, VaultError> {
+        self.secret()?;
+        // 世代はヘッダーだけから決める。行の世代は別の端末から届くので、そこから決めると、悪意のある
+        // 端末が大きな値を送って、自分を外せないようにできる。
+        let key_epoch = self.header.key_epoch.checked_add(1).filter(|e| *e < i64::MAX as u64).ok_or(VaultError::Corrupt("key epoch is out of range"))?;
 
         let (recovery_secret, recovery_public) = RecoverySecret::generate(rng);
         let secret = VaultSecret(Scalar::random(rng), *recovery_secret.backup_auth_key());
         let shares = recovery_secret.split(RECOVERY_THRESHOLD, RECOVERY_SHARES, rng)?.iter().map(RecoveryShare::encode).collect();
         drop(recovery_secret);
         let header = sealed_header(&self.provider, &self.header.vault_id, key_epoch, RistrettoPoint::mul_base(&secret.0), recovery_public, self.header.device_key.clone(), &secret, rng)?;
+        Ok(NextKeys { header, secret, shares })
+    }
+
+    /// [`Vault::prepare_rekey`] で作った鍵へ移る。間に鍵が変わっていたら失敗する。
+    pub fn rekey_with<T, R: RngCore + CryptoRng>(&mut self, next: NextKeys, rng: &mut R, commit: impl FnOnce(&Store, &Rekeyed<'_>, &mut R) -> Result<T, VaultError>) -> Result<RekeyOutcome<T>, VaultError> {
+        let old_key = Zeroizing::new(*self.secret()?);
+        let NextKeys { header, secret, shares } = next;
+        if header.vault_id != self.header.vault_id || Some(header.key_epoch) != self.header.key_epoch.checked_add(1) || header.device_key != self.header.device_key {
+            return Err(VaultError::KeysChanged);
+        }
 
         let (committed, skipped) = self.store.transaction(|s| -> Result<_, VaultError> {
             let skipped = migrate(s, &self.header, &header, &old_key, rng)?;
@@ -223,26 +263,98 @@ impl<P: HardwareKeyProvider> Vault<P> {
         Ok(done)
     }
 
-    /// 別の端末の行を取り込み、取り込んだ件数を返す。
+    /// 別の端末の行を取り込み、手元が変わった件数を返す。
     ///
     /// 中身のある行は、この Vault の鍵で全体を開けて、復旧用の鍵包も壊れていないものだけを取り込む。
     /// 削除の印は中身を持たず、鍵では確かめられない。**名簿にいる端末から、認証された通信路で
-    /// 届いた行だけ**を渡すこと。`newer(届いた行, 手元の行)` が、どちらを残すかを決める。
-    pub fn import(&mut self, rows: Vec<RecordRow>, newer: impl Fn(&RecordRow, &RecordRow) -> bool) -> Result<usize, VaultError> {
+    /// 届いた行だけ**を渡すこと。
+    ///
+    /// 手元と相手の両方に変更があれば、捨てずに 1 つにまとめる（[`merge`](crate::merge)）。`newer(a, b)` は、
+    /// 相手が行を取り寄せるかを決める順位で a が上か。まとめた行は、必ず両方より上の版にする。
+    pub fn import(&mut self, rows: Vec<RecordRow>, newer: impl Fn(&RecordRow, &RecordRow) -> bool, rng: &mut (impl RngCore + CryptoRng)) -> Result<usize, VaultError> {
         let opener = Opener::Vault(self.secret()?);
         let keys = self.keys();
+        let epoch = self.header.key_epoch;
+        let latest = now().saturating_add(merge::MAX_AHEAD_SECS);
+        let open = |row: &RecordRow| keys.open_row(row, &opener).ok().map(|parts| Item::new(row, parts));
         self.store.transaction(|s| {
             let mut imported = 0;
             for row in rows {
-                let sound = (1..i64::MAX as u64).contains(&row.version)
-                    && row.key_epoch < i64::MAX as u64
-                    && if row.deleted {
-                        row.meta.is_empty() && row.secret.is_empty()
-                    } else {
-                        keys.open_row(&row, &opener).is_ok() && keys.recovery_wraps_are_intact(&row)
-                    };
-                if sound && s.record(&row.id)?.is_none_or(|local| newer(&row, &local)) {
+                let local = s.record(&row.id)?;
+                // 版・世代・時刻が飛びすぎた行は受け取らない（その項目を、以後誰も変えられなくなる）。
+                let known = local.as_ref().map_or(0, |l| l.version);
+                let sound = !row.id.is_empty()
+                    && row.id.len() <= MAX_ID_BYTES
+                    && row.version >= 1
+                    && row.version <= known.saturating_add(MAX_VERSION_JUMP)
+                    && row.key_epoch <= epoch
+                    && row.updated_at <= latest;
+                if !sound {
+                    continue;
+                }
+                let item = if row.deleted {
+                    if !row.meta.is_empty() || !row.secret.is_empty() {
+                        continue;
+                    }
+                    None
+                } else {
+                    match open(&row).filter(|i| i.plausible() && keys.recovery_wraps_are_intact(&row)) {
+                        Some(item) => Some(item),
+                        None => continue,
+                    }
+                };
+                let Some(local) = local else {
                     s.put_record(&row)?;
+                    imported += 1;
+                    continue;
+                };
+                if local == row {
+                    continue;
+                }
+                let above = next_version(local.version.max(row.version))?;
+                let mut seal = |item: &Item, updated_at| -> Result<RecordRow, VaultError> {
+                    let mut sealed = keys.seal_row(&row.id, above, epoch, &item.meta, &item.secret, rng)?;
+                    sealed.updated_at = updated_at;
+                    Ok(sealed)
+                };
+                let up = newer(&row, &local);
+                let next = match item {
+                    // 両方に中身がある。
+                    Some(theirs) if !local.deleted => match open(&local) {
+                        None => up.then(|| row.clone()),
+                        Some(mine) => {
+                            let (ours, their) = (mine.content(), theirs.content());
+                            let merged = mine.merge(theirs);
+                            let content = merged.content();
+                            if content == their && up {
+                                Some(row.clone())
+                            } else if content == ours && !up {
+                                None
+                            } else {
+                                Some(seal(&merged, local.updated_at.max(row.updated_at))?)
+                            }
+                        }
+                    },
+                    // 片方が削除している。あとから操作したほうを残す（同じなら中身のあるほう）。
+                    Some(theirs) => match (row.updated_at, row.version) >= (local.updated_at, local.version) {
+                        true if up => Some(row.clone()),
+                        true => Some(seal(&theirs, row.updated_at)?),
+                        false if up => Some(RecordRow { version: above, ..local.clone() }),
+                        false => None,
+                    },
+                    None if !local.deleted => match (local.updated_at, local.version) >= (row.updated_at, row.version) {
+                        true if !up => None,
+                        true => match open(&local) {
+                            Some(mine) => Some(seal(&mine, local.updated_at)?),
+                            None => None,
+                        },
+                        false if up => Some(row.clone()),
+                        false => Some(RecordRow { version: above, ..row.clone() }),
+                    },
+                    None => up.then(|| row.clone()),
+                };
+                if let Some(next) = next {
+                    s.put_record(&next)?;
                     imported += 1;
                 }
             }
@@ -330,7 +442,7 @@ mod tests {
     }
 
     fn pull(to: &mut V, from: &V) -> usize {
-        to.import(from.store().records(true).unwrap(), newer).unwrap()
+        to.import(from.store().records(true).unwrap(), newer, &mut OsRng).unwrap()
     }
 
     fn first(dir: &Dir) -> V {
@@ -455,9 +567,9 @@ mod tests {
             RecordRow { deleted: true, ..good.clone() },
             RecordRow { version: u64::MAX, ..good.clone() },
         ];
-        assert_eq!(b.import(bad.to_vec(), newer).unwrap(), 0);
-        assert_eq!(b.import(vec![good], newer).unwrap(), 1);
+        assert_eq!(b.import(bad.to_vec(), newer, &mut OsRng).unwrap(), 0);
+        assert_eq!(b.import(vec![good], newer, &mut OsRng).unwrap(), 1);
         b.lock();
-        assert!(matches!(b.import(vec![], newer), Err(VaultError::Locked)));
+        assert!(matches!(b.import(vec![], newer, &mut OsRng), Err(VaultError::Locked)));
     }
 }

@@ -104,6 +104,7 @@ import kotlinx.coroutines.launch
 import uniffi.mobile_core.Item
 import uniffi.mobile_core.ItemForm
 import uniffi.mobile_core.PasskeyInfo
+import uniffi.mobile_core.PastValue
 import uniffi.mobile_core.TotpCode
 import uniffi.mobile_core.totpPreview
 
@@ -283,8 +284,9 @@ fun ListScreen(model: AppModel, approval: ApprovalModel, shared: SharedModel) {
             MoreMenu(model)
         }
         if (model.recoveryPending) RecoveryCard(model)
-        if (model.sync.state == "removed" || model.sync.state == "forked") {
-            Box(Modifier.padding(horizontal = 20.dp).padding(top = 8.dp).clickable(role = Role.Button) { model.syncOpen = true }) { Notice(stringResource(R.string.sync_stopped)) }
+        val changed = model.sync.state != "removed" && model.sync.notices.isNotEmpty()
+        if (changed || model.sync.state == "removed" || model.sync.peers.any { it.split }) {
+            Box(Modifier.padding(horizontal = 20.dp).padding(top = 8.dp).clickable(role = Role.Button) { model.syncOpen = true }) { Notice(stringResource(if (changed) R.string.sync_changed else R.string.sync_stopped)) }
         }
         AutofillSetupCard()
         UpdateCard()
@@ -528,6 +530,7 @@ internal fun EditScreen(model: AppModel, store: EditStore, draft: Draft, sharedW
                 }
             }
             Group(stringResource(R.string.group_notes)) { Field(stringResource(R.string.group_notes), draft.notes, { draft.notes = it }, lines = 4) }
+            if (item != null && !sharedWithComputer) PastValues(model, item.id)
             if (item != null) SecondaryButton(stringResource(R.string.delete_item), danger = true, icon = Icons.Outlined.Delete) { confirmDelete = true }
         }
     }
@@ -540,6 +543,43 @@ internal fun EditScreen(model: AppModel, store: EditStore, draft: Draft, sharedW
     removing?.let { info ->
         Confirm(stringResource(R.string.confirm_delete_passkey), stringResource(R.string.confirm_delete_passkey_text), stringResource(R.string.delete), { removing = null }) {
             scope.launch { if (item != null) store.removePasskey(item.id, info.credentialId)?.let { passkeys = it } }
+        }
+    }
+}
+
+/** 「以前の値」。2 台で別々に変えて、採用されなかったパスワードなどもここから取り出せる。 */
+@Composable
+private fun PastValues(model: AppModel, itemId: String) {
+    val p = LocalPalette.current
+    val scope = rememberCoroutineScope()
+    var values by remember(itemId) { mutableStateOf<List<PastValue>?>(null) }
+    var shown by remember(itemId) { mutableStateOf(setOf<Int>()) }
+    Group(stringResource(R.string.past_values)) {
+        val found = values
+        if (found == null) {
+            Action(stringResource(R.string.past_show), Icons.Outlined.Visibility) { scope.launch { values = model.itemHistory(itemId) } }
+        } else if (found.isEmpty()) {
+            Text(stringResource(R.string.past_none), Modifier.padding(14.dp), color = p.muted, style = Type.sub)
+        }
+        found?.forEachIndexed { i, past ->
+            if (i > 0) Line()
+            val label = stringResource(
+                when (past.field) {
+                    "password" -> R.string.label_password
+                    "totp" -> R.string.group_2fa
+                    "notes" -> R.string.group_notes
+                    else -> R.string.label_username
+                },
+            )
+            val at = android.text.format.DateUtils.formatDateTime(LocalContext.current, past.at.toLong() * 1000, android.text.format.DateUtils.FORMAT_SHOW_DATE or android.text.format.DateUtils.FORMAT_SHOW_TIME)
+            Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 8.dp)) {
+                Text("$label · $at", color = p.faint, style = Type.foot)
+                Text(if (i in shown) past.value else "••••••••", color = p.text, style = Type.body, fontFamily = FontFamily.Monospace)
+                Row {
+                    LinkButton(stringResource(if (i in shown) R.string.hide else R.string.show), color = p.accent) { shown = if (i in shown) shown - i else shown + i }
+                    LinkButton(stringResource(R.string.copy), color = p.accent) { model.copy(past.value, label) }
+                }
+            }
         }
     }
 }

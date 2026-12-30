@@ -38,6 +38,7 @@ import uniffi.mobile_core.RestorePhase
 import uniffi.mobile_core.ScanKind
 import uniffi.mobile_core.scanKind
 import uniffi.mobile_core.SyncJoin
+import uniffi.mobile_core.PastValue
 import uniffi.mobile_core.SyncState
 import uniffi.mobile_core.TotpCode
 import uniffi.mobile_core.generatePassword
@@ -113,7 +114,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** 端末間の同期の様子と、その画面を開いているか。 */
-    var sync by mutableStateOf(SyncState("off", emptyList(), null))
+    var sync by mutableStateOf(SyncState("off", emptyList(), null, emptyList(), emptyList(), true, true))
         private set
     var syncOpen by mutableStateOf(false)
     /** 端末を加えるために見せているコード。 */
@@ -476,7 +477,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         syncJob = null
         syncOpen = false
         inviteCode = null
-        sync = SyncState("off", emptyList(), null)
+        sync = SyncState("off", emptyList(), null, emptyList(), emptyList(), true, true)
     }
 
     fun refreshSync() {
@@ -505,16 +506,36 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         refreshSync()
     }
 
-    fun removeDevice(id: String) = viewModelScope.launch {
-        core { it.syncRemove(id) } ?: return@launch
+    fun removeDevices(ids: List<String>) = viewModelScope.launch {
+        core { it.syncRemove(ids) } ?: return@launch
         refreshSync()
         reload()
         flash(str(R.string.sync_removed_done))
     }
 
-    fun resetSync() = viewModelScope.launch {
+    /** 「ほかの端末が端末を足した・外した」という知らせを、利用者が確かめた。 */
+    fun syncNoticesSeen() = viewModelScope.launch {
+        core { it.syncNoticesSeen() }
+        refreshSync()
+    }
+
+    fun addSyncPasskey() = viewModelScope.launch {
+        core { it.syncPasskeyAdd() } ?: return@launch
+        refreshSync()
+        flash(str(R.string.sync_passkey_added))
+    }
+
+    fun removeSyncPasskey(id: String) = viewModelScope.launch {
+        core { it.syncPasskeyRemove(id) }
+        refreshSync()
+    }
+
+    suspend fun itemHistory(id: String): List<PastValue>? = core { it.itemHistory(id) }
+
+    /** この端末を正しいものとして作り直す。[newPasskey] は、登録済みのパスキーを全て失くしたとき。 */
+    fun resetSync(newPasskey: Boolean = false) = viewModelScope.launch {
         val name = deviceName()
-        core { it.syncReset(name) }
+        core { it.syncReset(name, newPasskey) }
         refreshSync()
         reload()
     }

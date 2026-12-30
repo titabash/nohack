@@ -6464,22 +6464,6 @@
         }
       }
     },
-    "端末の一覧が 2 通りに分かれたため、同期を止めました。身に覚えのない端末が加えられたおそれがあります。": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Syncing stopped because your devices disagree about the device list. A device you don't recognize may have been added."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "端末の一覧が 2 通りに分かれたため、同期を止めました。身に覚えのない端末が加えられたおそれがあります。"
-          }
-        }
-      }
-    },
     "この iPhone を正しいものとして作り直す": {
       "localizations": {
         "en": {
@@ -6716,6 +6700,518 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 台と同期しています。"
+          }
+        }
+      }
+    },
+    "この端末が加えた端末も外す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Also remove devices it added"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この端末が加えた端末も外す"
+          }
+        }
+      }
+    },
+    "この端末だけ外す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove only this device"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この端末だけ外す"
+          }
+        }
+      }
+    },
+    "この端末は、%@ を加えています。盗まれたときは、必ず一緒に外してください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device added %@. If it was stolen, always remove those too."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この端末は、%@ を加えています。盗まれたときは、必ず一緒に外してください。"
+          }
+        }
+      }
+    },
+    "「%@」が「%@」を加えました。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” added “%2$@”."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」が「%2$@」を加えました。"
+          }
+        }
+      }
+    },
+    "「%@」が「%@」を外しました。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” removed “%2$@”."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」が「%2$@」を外しました。"
+          }
+        }
+      }
+    },
+    "心当たりがなければ、変えた端末と加えられた端末を外してください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If this wasn't you, remove both the device that made the change and any it added."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "心当たりがなければ、変えた端末と加えられた端末を外してください。"
+          }
+        }
+      }
+    },
+    "心当たりがある": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "It was me"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "心当たりがある"
+          }
+        }
+      }
+    },
+    "端末の一覧が食い違ったので、一部の端末との同期を止めました。この端末の一覧が正しければ、その端末を外して加え直してください。心当たりがなければ、外したままにしてください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncing with some devices has stopped because they disagree about the device list. If the list here is right, remove that device and add it again. If you don't recognize the change, leave it removed."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末の一覧が食い違ったので、一部の端末との同期を止めました。この端末の一覧が正しければ、その端末を外して加え直してください。心当たりがなければ、外したままにしてください。"
+          }
+        }
+      }
+    },
+    "この端末を、別の端末につなぎ直す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reconnect this device to another one"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この端末を、別の端末につなぎ直す"
+          }
+        }
+      }
+    },
+    "同期を止めています": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not syncing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同期を止めています"
+          }
+        }
+      }
+    },
+    "「%@」が加えた端末": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Added by “%@”"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」が加えた端末"
+          }
+        }
+      }
+    },
+    "以前の値はありません。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No previous values."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前の値はありません。"
+          }
+        }
+      }
+    },
+    "以前の値を見る": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show previous values"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前の値を見る"
+          }
+        }
+      }
+    },
+    "以前の値": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous values"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前の値"
+          }
+        }
+      }
+    },
+    "2 段階認証のセットアップキー": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Two-factor setup key"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2 段階認証のセットアップキー"
+          }
+        }
+      }
+    },
+    "自分で外した覚えがなければ、この iPhone を正しいものとして作り直し、ほかの端末を加え直してください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If you didn't remove it yourself, reset from this iPhone and add your other devices again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自分で外した覚えがなければ、この iPhone を正しいものとして作り直し、ほかの端末を加え直してください。"
+          }
+        }
+      }
+    },
+    "端末の一覧が変わりました。確かめてください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your device list changed. Please check it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末の一覧が変わりました。確かめてください。"
+          }
+        }
+      }
+    },
+    "パスキーを加えました。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passkey added."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パスキーを加えました。"
+          }
+        }
+      }
+    },
+    "このパスキーを外しますか？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove this passkey?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このパスキーを外しますか？"
+          }
+        }
+      }
+    },
+    "このパスキーでは、端末を加えたり外したりできなくなります。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You won't be able to use this passkey to add or remove devices."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このパスキーでは、端末を加えたり外したりできなくなります。"
+          }
+        }
+      }
+    },
+    "新しいパスキーで作り直しますか？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset with a new passkey?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しいパスキーで作り直しますか？"
+          }
+        }
+      }
+    },
+    "新しいパスキーを作り、この端末の内容を正しいものとして作り直します。ほかの端末は、加え直してください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You'll create a new passkey and reset using what's on this device. You'll need to add your other devices again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しいパスキーを作り、この端末の内容を正しいものとして作り直します。ほかの端末は、加え直してください。"
+          }
+        }
+      }
+    },
+    "「%@」がパスキーを加えました。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” added a passkey."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」がパスキーを加えました。"
+          }
+        }
+      }
+    },
+    "「%@」がパスキーを外しました。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” removed a passkey."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」がパスキーを外しました。"
+          }
+        }
+      }
+    },
+    "端末を加えるときと外すときは、パスキーで確かめます。盗まれた端末だけでは、一覧を変えられません。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adding or removing a device takes a passkey, so a stolen device can't change the list on its own."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末を加えるときと外すときは、パスキーで確かめます。盗まれた端末だけでは、一覧を変えられません。"
+          }
+        }
+      }
+    },
+    "パスキー %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passkey %lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パスキー %lld"
+          }
+        }
+      }
+    },
+    "「%@」が加えたパスキー": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Added by “%@”"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」が加えたパスキー"
+          }
+        }
+      }
+    },
+    "パスキーが 1 つだけです。失くすと端末を加えたり外したりできなくなるので、もう 1 つ加えてください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You have only one passkey. If you lose it, you can't add or remove devices, so add another."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パスキーが 1 つだけです。失くすと端末を加えたり外したりできなくなるので、もう 1 つ加えてください。"
+          }
+        }
+      }
+    },
+    "パスキーを加える": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add a passkey"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パスキーを加える"
+          }
+        }
+      }
+    },
+    "パスキーを全て失くした": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I lost all my passkeys"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パスキーを全て失くした"
+          }
+        }
+      }
+    },
+    "この版では、まだ端末を加えられません。パスキーの準備ができた版から使えます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This version can't add devices yet. It will work once passkeys are ready."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この版では、まだ端末を加えられません。パスキーの準備ができた版から使えます。"
+          }
+        }
+      }
+    },
+    "最初に、パスキーを 1 つ作ります。端末を加えるときと外すときに使います。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You'll create a passkey first. You'll use it to add and remove devices."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最初に、パスキーを 1 つ作ります。端末を加えるときと外すときに使います。"
           }
         }
       }

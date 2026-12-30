@@ -7,11 +7,18 @@
 //! 作ることを防げない。この PoC は分岐を**防ぐ**のではなく、分岐した 2 つの構成を
 //! 見比べたときに**検出し、二重署名した端末を特定する**ところまでを行う。
 //!
+//! 端末の署名に加えて、直前の構成に載っているパスキー 1 つの署名も必ず求める（[`passkey`]）。
+//! 盗んだ端末だけでは、端末を足すことも外すこともできない。
+//!
 //! 未監査の PoC。
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
+
+pub mod passkey;
+
+use passkey::{Passkey, PasskeyProof, MAX_PASSKEYS};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -26,6 +33,8 @@ pub enum MembershipError {
     NotASuccessor(&'static str),
     #[error("need {needed} approvals from current members, got {got}")]
     NotEnoughApprovals { needed: usize, got: usize },
+    #[error("a passkey of the current configuration must sign the change")]
+    NoPasskey,
     #[error("new member {0} has not signed the configuration")]
     NewMemberDidNotSign(String),
     #[error("rollback: generation {offered} is not newer than known generation {known}")]
@@ -48,6 +57,8 @@ pub struct MembershipConfig {
     pub prev_hash: [u8; 32],
     /// `device_id` の昇順で重複なし。
     pub members: Vec<Member>,
+    /// 次の構成を承認できるパスキー。昇順で重複なし。1 つ以上。
+    pub passkeys: Vec<Passkey>,
     /// 次の構成を承認するのに必要な現メンバーの署名数。
     pub approval_threshold: u16,
     pub key_epoch: u64,
@@ -71,6 +82,12 @@ impl MembershipConfig {
         if t == 0 || t > self.members.len() {
             return Err(MembershipError::Malformed("approval threshold out of range"));
         }
+        if self.passkeys.is_empty() || self.passkeys.len() > MAX_PASSKEYS {
+            return Err(MembershipError::Malformed("number of passkeys out of range"));
+        }
+        if !self.passkeys.windows(2).all(|w| w[0].credential_id < w[1].credential_id) || !self.passkeys.iter().all(Passkey::is_valid) {
+            return Err(MembershipError::Malformed("passkeys must be valid, sorted and unique"));
+        }
         Ok(())
     }
 
@@ -81,7 +98,7 @@ impl MembershipConfig {
             buf.extend_from_slice(item);
         }
         let mut buf = Vec::new();
-        put(&mut buf, b"nohack/membership/config/v1");
+        put(&mut buf, b"nohack/membership/config/v2");
         put(&mut buf, self.vault_id.as_bytes());
         put(&mut buf, &self.generation.to_le_bytes());
         put(&mut buf, &self.prev_hash);
@@ -89,6 +106,11 @@ impl MembershipConfig {
         for m in &self.members {
             put(&mut buf, m.device_id.as_bytes());
             put(&mut buf, &m.signing_key);
+        }
+        put(&mut buf, &(self.passkeys.len() as u64).to_le_bytes());
+        for p in &self.passkeys {
+            put(&mut buf, &p.credential_id);
+            put(&mut buf, &p.public_key);
         }
         put(&mut buf, &self.approval_threshold.to_le_bytes());
         put(&mut buf, &self.key_epoch.to_le_bytes());
@@ -111,6 +133,17 @@ pub struct Approval {
 pub struct SignedConfig {
     pub config: MembershipConfig,
     pub approvals: Vec<Approval>,
+    /// パスキーの署名。ハッシュには入らない。
+    pub proof: Option<PasskeyProof>,
+}
+
+/// `next` を、`passkeys` のどれかが承認しているか。
+pub fn verify_passkey(next: &SignedConfig, passkeys: &[Passkey]) -> Result<(), MembershipError> {
+    let hash = next.config.hash();
+    match &next.proof {
+        Some(proof) if passkey::proves(proof, passkeys, &hash) => Ok(()),
+        _ => Err(MembershipError::NoPasskey),
+    }
 }
 
 fn approval_message(config_hash: &[u8; 32]) -> Vec<u8> {
@@ -126,7 +159,7 @@ pub fn approve(config: &MembershipConfig, device_id: &str, key: &SigningKey) -> 
 }
 
 /// `electorate` のうち、この構成に有効な署名をした端末。
-fn valid_signers(signed: &SignedConfig, electorate: &[Member]) -> BTreeSet<String> {
+pub fn valid_signers(signed: &SignedConfig, electorate: &[Member]) -> BTreeSet<String> {
     let message = approval_message(&signed.config.hash());
     signed
         .approvals
@@ -142,7 +175,7 @@ fn valid_signers(signed: &SignedConfig, electorate: &[Member]) -> BTreeSet<Strin
         .collect()
 }
 
-/// 初代の構成を検証する。全メンバーの署名が必要。
+/// 初代の構成を検証する。全メンバーの署名と、載せたパスキーのどれか 1 つの署名が必要。
 ///
 /// 初代そのものが本物かどうか（どの Vault の鎖か）は、ペアリング時の帯域外確認で決める。
 pub fn verify_genesis(signed: &SignedConfig) -> Result<(), MembershipError> {
@@ -155,7 +188,7 @@ pub fn verify_genesis(signed: &SignedConfig) -> Result<(), MembershipError> {
     if got != config.members.len() {
         return Err(MembershipError::NotEnoughApprovals { needed: config.members.len(), got });
     }
-    Ok(())
+    verify_passkey(signed, &config.passkeys)
 }
 
 /// `next` が検証済みの `current` の正当な後継かを検証する。
@@ -180,6 +213,8 @@ pub fn verify_transition(current: &SignedConfig, next: &SignedConfig) -> Result<
     if got < needed {
         return Err(MembershipError::NotEnoughApprovals { needed, got });
     }
+    // パスキーも「今の構成」のもの。新しい構成で足したパスキーで、その構成自身を承認することはできない。
+    verify_passkey(next, &cur.passkeys)?;
     // 追加される端末は自分の鍵で署名し、鍵を持っていることを示す。
     let new_signers = valid_signers(next, &new.members);
     for m in &new.members {
@@ -257,7 +292,14 @@ impl ConfigTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use passkey::software::SoftwarePasskey;
     use rand_core::OsRng;
+
+    /// 今の一覧に載せるパスキー。
+    fn holder() -> &'static SoftwarePasskey {
+        static HOLDER: std::sync::OnceLock<SoftwarePasskey> = std::sync::OnceLock::new();
+        HOLDER.get_or_init(|| SoftwarePasskey::new(&mut OsRng))
+    }
 
     struct Device {
         id: &'static str,
@@ -278,6 +320,7 @@ mod tests {
             generation,
             prev_hash: prev.map_or([0; 32], MembershipConfig::hash),
             members: devices.iter().map(|d| member(d)).collect(),
+            passkeys: vec![holder().public()],
             approval_threshold: 2,
             key_epoch,
             group_public_key: [key_epoch as u8; 32],
@@ -286,7 +329,8 @@ mod tests {
 
     fn sign(config: MembershipConfig, signers: &[&Device]) -> SignedConfig {
         let approvals = signers.iter().map(|d| approve(&config, d.id, &d.key)).collect();
-        SignedConfig { config, approvals }
+        let proof = Some(holder().sign(&passkey::challenge(&config.hash())));
+        SignedConfig { config, approvals, proof }
     }
 
     #[test]
@@ -349,6 +393,31 @@ mod tests {
             verify_transition(&g0, &g1),
             Err(MembershipError::NotEnoughApprovals { needed: 2, got: 1 })
         );
+    }
+
+    /// 端末の署名が足りていても、今の一覧のパスキーがなければ何も変えられない。
+    #[test]
+    fn devices_alone_cannot_change_anything() {
+        let (a, b, x) = (device("a"), device("b"), device("x"));
+        let g0 = sign(config(0, None, &[&a, &b], 1), &[&a, &b]);
+        let thief = SoftwarePasskey::new(&mut OsRng);
+        let mut swapped = config(1, Some(&g0.config), &[&a, &b], 1);
+        swapped.passkeys = vec![thief.public()];
+        for next in [config(1, Some(&g0.config), &[&a, &b, &x], 1), config(1, Some(&g0.config), &[&a, &b], 2), swapped] {
+            let good = sign(next, &[&a, &b, &x]);
+            assert!(verify_transition(&g0, &good).is_ok());
+            let replayed = g0.proof.clone();
+            let own = Some(thief.sign(&passkey::challenge(&good.config.hash())));
+            for proof in [None, replayed, own] {
+                assert_eq!(verify_transition(&g0, &SignedConfig { proof, ..good.clone() }), Err(MembershipError::NoPasskey));
+            }
+        }
+        assert_eq!(verify_genesis(&SignedConfig { proof: None, ..g0.clone() }), Err(MembershipError::NoPasskey));
+        // パスキーを 1 つも載せない一覧や、並びの崩れた一覧は作れない。
+        for passkeys in [vec![], vec![holder().public(); 2], vec![Passkey { credential_id: vec![1], public_key: vec![4; 65] }]] {
+            let next = MembershipConfig { passkeys, ..config(1, Some(&g0.config), &[&a, &b], 1) };
+            assert!(matches!(verify_transition(&g0, &sign(next, &[&a, &b])), Err(MembershipError::Malformed(_))));
+        }
     }
 
     #[test]

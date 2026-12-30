@@ -26,6 +26,9 @@ pub enum PasskeyError {
     BadClientDataHash,
     #[error("保存されている鍵が壊れています")]
     BadKey,
+    /// NoHack の端末の一覧を守るパスキー。Vault と一緒に失くすと意味がないので、NoHack の中には作らない。
+    #[error("NoHack 自身のパスキーは、NoHack には保存できません")]
+    OwnAddress,
 }
 
 /// 1 つのパスキー。秘密鍵を含むので、Drop 時に消す。
@@ -87,6 +90,9 @@ impl Passkey {
         let rp_id = rp_id.trim().to_lowercase();
         if rp_id.is_empty() {
             return Err(PasskeyError::EmptyRelyingParty);
+        }
+        if rp_id == protocol::passkey::RP_ID {
+            return Err(PasskeyError::OwnAddress);
         }
         check_hash(client_data_hash)?;
         let key = SigningKey::random(&mut *rng);
@@ -269,6 +275,8 @@ mod tests {
     fn rejects_bad_input() {
         assert_eq!(Passkey::create(" ", "a", "a", b"u", &hash(), 0, &mut OsRng).err(), Some(PasskeyError::EmptyRelyingParty));
         assert_eq!(Passkey::create("example.com", "a", "a", b"u", b"short", 0, &mut OsRng).err(), Some(PasskeyError::BadClientDataHash));
+        // 端末の一覧を守るパスキーは、NoHack の中には作らせない。
+        assert_eq!(Passkey::create(&protocol::passkey::RP_ID.to_uppercase(), "a", "a", b"u", &hash(), 0, &mut OsRng).err(), Some(PasskeyError::OwnAddress));
         let (pk, _) = Passkey::create("example.com", "a", "a", b"u", &hash(), 0, &mut OsRng).unwrap();
         assert!(pk.assert(b"short").is_err());
     }

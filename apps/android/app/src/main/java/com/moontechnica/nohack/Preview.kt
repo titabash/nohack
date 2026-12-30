@@ -10,6 +10,9 @@ import uniffi.mobile_core.Item
 import uniffi.mobile_core.PendingApproval
 import uniffi.mobile_core.RecoveryGuardStatus
 import uniffi.mobile_core.SyncInvite
+import uniffi.mobile_core.SyncBrought
+import uniffi.mobile_core.SyncNotice
+import uniffi.mobile_core.SyncPasskey
 import uniffi.mobile_core.SyncPeer
 import uniffi.mobile_core.SyncState
 import uniffi.mobile_core.TotpCode
@@ -52,9 +55,9 @@ internal fun showPreview(context: Context, name: String, model: AppModel, approv
         }
         "sync", "sync-invite", "sync-check" -> {
             model.preview(Screen.List, previewItems(context))
-            val peers = listOf(SyncPeer("a", "MacBook Air", (System.currentTimeMillis() / 1000 - 120).toULong()), SyncPeer("b", "iPhone", null))
+            val peers = listOf(SyncPeer("a", "MacBook Air", (System.currentTimeMillis() / 1000 - 120).toULong(), "", listOf(SyncBrought("b", "iPhone")), false), SyncPeer("b", "iPhone", null, "MacBook Air", emptyList(), true))
             val invite = if (name == "sync-check") SyncInvite("check", "MacBook Air", "482913") else null
-            model.previewSync(SyncState("on", peers, invite), if (name == "sync") null else "nhs1-" + "0123456789abcdef".repeat(12))
+            model.previewSync(SyncState("on", peers, invite, listOf(SyncNotice(true, false, "iPhone", "MacBook Air")), listOf(SyncPasskey("01", "MacBook Air")), false, true), if (name == "sync") null else "nhs1-" + "0123456789abcdef".repeat(12))
         }
         "join" -> model.preview(Screen.Join)
         "list" -> model.preview(Screen.List, previewItems(context))

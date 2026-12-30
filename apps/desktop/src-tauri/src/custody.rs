@@ -317,7 +317,7 @@ pub fn custody_disable(state: State<'_, AppState>) -> Result<RecoveryInfo, Strin
     let _ = crate::device_store(&state)?.remove(SEED, 0);
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).clear();
     FAILED.store(false, Ordering::SeqCst);
-    crate::replace_recovery(&state)
+    crate::replace_recovery(&state).inspect_err(|_| crate::recovery_unfinished(&state))
 }
 
 /// 身に覚えのない復旧の要求を取り消す。

@@ -38,6 +38,8 @@ struct DeviceSyncView: View {
     @State private var code: String?
     @State private var removing: SyncPeer?
     @State private var confirmReset = false
+    @State private var droppingPasskey: SyncPasskey?
+    @State private var confirmFresh = false
     @State private var confirmStartOver = false
 
     private var sync: SyncState { model.sync }
@@ -49,7 +51,6 @@ struct DeviceSyncView: View {
                     if let message = model.error { NoticeRow(text: message) }
                     switch sync.state {
                     case "removed": removed
-                    case "forked": forked
                     default:
                         if let code { invite(code) } else { devices }
                     }
@@ -74,13 +75,27 @@ struct DeviceSyncView: View {
         }
         .onDisappear { if code != nil { model.cancelInvite() } }
         .confirmationDialog("この端末を外しますか？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible, presenting: removing) { peer in
-            Button("外して鍵を作り直す", role: .destructive) { Task { await model.removeDevice(peer.id) } }
-        } message: { _ in
+            if peer.brought.isEmpty {
+                Button("外して鍵を作り直す", role: .destructive) { Task { await model.removeDevices([peer.id]) } }
+            } else {
+                Button("この端末が加えた端末も外す", role: .destructive) { Task { await model.removeDevices([peer.id] + peer.brought.map(\.id)) } }
+                Button("この端末だけ外す", role: .destructive) { Task { await model.removeDevices([peer.id]) } }
+            }
+        } message: { peer in
+            if !peer.brought.isEmpty {
+                Text("この端末は、\(peer.brought.map(\.name).joined(separator: ", ")) を加えています。盗まれたときは、必ず一緒に外してください。")
+            }
             Text("鍵を全て作り直すので、外した端末にはこれからの変更が届きません。外した端末に既にある項目は消せません。失くした端末なら、大切なパスワードも変更してください。")
         }
         .confirmationDialog("この iPhone の内容を正しいものとして、作り直しますか？", isPresented: $confirmReset, titleVisibility: .visible) {
             Button("作り直す", role: .destructive) { Task { await model.resetSync() } }
         } message: { Text("ほかの端末は、加え直してください。") }
+        .confirmationDialog("このパスキーを外しますか？", isPresented: Binding(get: { droppingPasskey != nil }, set: { if !$0 { droppingPasskey = nil } }), titleVisibility: .visible, presenting: droppingPasskey) { passkey in
+            Button("外す", role: .destructive) { Task { await model.removeSyncPasskey(passkey.id) } }
+        } message: { _ in Text("このパスキーでは、端末を加えたり外したりできなくなります。") }
+        .confirmationDialog("新しいパスキーで作り直しますか？", isPresented: $confirmFresh, titleVisibility: .visible) {
+            Button("作り直す", role: .destructive) { Task { await model.resetSync(newPasskey: true) } }
+        } message: { Text("新しいパスキーを作り、この端末の内容を正しいものとして作り直します。ほかの端末は、加え直してください。") }
         .confirmationDialog("最初の画面からやり直しますか？", isPresented: $confirmStartOver, titleVisibility: .visible) {
             Button("やり直す", role: .destructive) { Task { if await model.startOverSync() { dismiss() } } }
         } message: { Text("今の Vault は消さずに、別のファイルとして残します。") }
@@ -91,8 +106,71 @@ struct DeviceSyncView: View {
         dismiss()
     }
 
+    /// ほかの端末が一覧を変えたという知らせと、食い違いの案内。
+    @ViewBuilder
+    private var warnings: some View {
+        if !sync.notices.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(sync.notices.enumerated()), id: \.offset) { _, notice in
+                    NoticeRow(text: noticeText(notice))
+                }
+                Text("心当たりがなければ、変えた端末と加えられた端末を外してください。").font(.footnote).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                Button { Task { await model.syncNoticesSeen() } } label: { Text("心当たりがある") }.buttonStyle(SecondaryButtonStyle()).disabled(model.busy)
+            }
+        }
+        if sync.peers.contains(where: \.split) {
+            VStack(alignment: .leading, spacing: 10) {
+                NoticeRow(text: String(localized: "端末の一覧が食い違ったので、一部の端末との同期を止めました。この端末の一覧が正しければ、その端末を外して加え直してください。心当たりがなければ、外したままにしてください。"))
+                Button { confirmStartOver = true } label: { Text("この端末を、別の端末につなぎ直す") }.buttonStyle(SecondaryButtonStyle(danger: true)).disabled(model.busy)
+            }
+        }
+    }
+
+    private func noticeText(_ notice: SyncNotice) -> String {
+        switch (notice.passkey, notice.added) {
+        case (true, true): String(localized: "「\(notice.by)」がパスキーを加えました。")
+        case (true, false): String(localized: "「\(notice.by)」がパスキーを外しました。")
+        case (false, true): String(localized: "「\(notice.by)」が「\(notice.name)」を加えました。")
+        case (false, false): String(localized: "「\(notice.by)」が「\(notice.name)」を外しました。")
+        }
+    }
+
+    /// 端末の一覧を変えるときに使うパスキー。
+    @ViewBuilder
+    private var passkeys: some View {
+        VaultSection(header: "パスキー", footer: "端末を加えるときと外すときは、パスキーで確かめます。盗まれた端末だけでは、一覧を変えられません。") {
+            ForEach(Array(sync.passkeys.enumerated()), id: \.element.id) { index, passkey in
+                HStack(spacing: 12) {
+                    IconBox(systemName: "person.badge.key.fill", size: 32)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("パスキー \(index + 1)").font(.subheadline.weight(.semibold)).foregroundStyle(Brand.text)
+                        if !passkey.addedBy.isEmpty { Text("「\(passkey.addedBy)」が加えたパスキー").font(.footnote).foregroundStyle(Brand.muted) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if sync.passkeys.count > 1 {
+                        Button("外す") { droppingPasskey = passkey }.font(.subheadline.weight(.semibold)).foregroundStyle(Brand.danger)
+                            .frame(minWidth: 44, minHeight: 44).disabled(model.busy)
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 8)
+            }
+        }
+        if !sync.passkeysSafe {
+            NoticeRow(text: String(localized: "パスキーが 1 つだけです。失くすと端末を加えたり外したりできなくなるので、もう 1 つ加えてください。"))
+        }
+        Button { Task { await model.addSyncPasskey() } } label: { Label("パスキーを加える", systemImage: "plus") }
+            .buttonStyle(SecondaryButtonStyle()).disabled(model.busy)
+        lostPasskeys
+    }
+
+    private var lostPasskeys: some View {
+        Button { confirmFresh = true } label: { Text("パスキーを全て失くした") }
+            .font(.footnote).foregroundStyle(Brand.muted).frame(minHeight: 44).disabled(model.busy)
+    }
+
     @ViewBuilder
     private var devices: some View {
+        warnings
         VaultSection(footer: "項目は暗号化したまま、端末どうしで直接やり取りします。どの端末も単独で開けます。") {
             if sync.peers.isEmpty {
                 Text("まだ、この iPhone だけです。").font(.subheadline).foregroundStyle(Brand.muted).padding(16)
@@ -108,6 +186,8 @@ struct DeviceSyncView: View {
                         } else {
                             Text("まだ同期していません").font(.footnote).foregroundStyle(Brand.muted)
                         }
+                        if peer.split { Text("同期を止めています").font(.footnote).foregroundStyle(Brand.danger) }
+                        if !peer.addedBy.isEmpty { Text("「\(peer.addedBy)」が加えた端末").font(.footnote).foregroundStyle(Brand.muted) }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     Button("外す") { removing = peer }.font(.subheadline.weight(.semibold)).foregroundStyle(Brand.danger)
@@ -116,8 +196,16 @@ struct DeviceSyncView: View {
                 .padding(.horizontal, 16).padding(.vertical, 8)
             }
         }
-        Button { Task { code = await model.startInvite() } } label: { Label("端末を加える", systemImage: "plus") }
-            .buttonStyle(PrimaryButtonStyle()).disabled(model.busy)
+        if !sync.passkeysReady {
+            Text("この版では、まだ端末を加えられません。パスキーの準備ができた版から使えます。").font(.footnote).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+        } else {
+            if sync.passkeys.isEmpty {
+                Text("最初に、パスキーを 1 つ作ります。端末を加えるときと外すときに使います。").font(.footnote).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            Button { Task { code = await model.startInvite() } } label: { Label("端末を加える", systemImage: "plus") }
+                .buttonStyle(PrimaryButtonStyle()).disabled(model.busy)
+        }
+        if !sync.passkeys.isEmpty { passkeys }
     }
 
     @ViewBuilder
@@ -129,7 +217,7 @@ struct DeviceSyncView: View {
                 CodeDisplay(text: sync.invite?.code ?? "")
                 Text("同じ番号のときだけ進めてください。相手の端末で、全ての項目を開けるようになります。").font(.footnote).foregroundStyle(Brand.muted)
                     .fixedSize(horizontal: false, vertical: true)
-                Button { Task { await model.confirmInvite(sync.invite?.code ?? "") } } label: { Label("同じです。鍵を渡す", systemImage: "faceid") }
+                Button { Task { await model.confirmInvite(sync.invite?.code ?? "") } } label: { Label("同じです。鍵を渡す", systemImage: "person.badge.key.fill") }
                     .buttonStyle(PrimaryButtonStyle()).disabled(model.busy)
                 Button { model.cancelInvite(); self.code = nil } label: { Text("ちがう・やめる") }.buttonStyle(SecondaryButtonStyle(danger: true)).disabled(model.busy)
             }
@@ -160,14 +248,9 @@ struct DeviceSyncView: View {
         VStack(alignment: .leading, spacing: 14) {
             NoticeRow(text: String(localized: "この iPhone は、ほかの端末から外されました。これからの変更は届きません。"))
             Button { confirmStartOver = true } label: { Text("最初の画面からやり直す") }.buttonStyle(SecondaryButtonStyle(danger: true)).disabled(model.busy)
-        }
-    }
-
-    private var forked: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            NoticeRow(text: String(localized: "端末の一覧が 2 通りに分かれたため、同期を止めました。身に覚えのない端末が加えられたおそれがあります。"))
-            Button { confirmReset = true } label: { Text("この iPhone を正しいものとして作り直す") }.buttonStyle(PrimaryButtonStyle()).disabled(model.busy)
-            Button { confirmStartOver = true } label: { Text("最初の画面からやり直す") }.buttonStyle(SecondaryButtonStyle(danger: true)).disabled(model.busy)
+            Text("自分で外した覚えがなければ、この iPhone を正しいものとして作り直し、ほかの端末を加え直してください。").font(.footnote).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            Button { confirmReset = true } label: { Text("この iPhone を正しいものとして作り直す") }.buttonStyle(SecondaryButtonStyle()).disabled(model.busy)
+            lostPasskeys.frame(maxWidth: .infinity)
         }
     }
 }

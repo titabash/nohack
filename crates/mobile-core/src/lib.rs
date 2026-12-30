@@ -34,6 +34,7 @@ mod cloud_store;
 mod guard;
 mod import;
 mod shared;
+mod passkey_prompt;
 mod sync;
 #[cfg(target_os = "android")]
 pub use android_keys::*;
@@ -219,6 +220,7 @@ impl From<VaultError> for MobileError {
             VaultError::NoVault => i18n::tr!("Vault がまだありません。", "There is no vault yet."),
             VaultError::Unlock => key_invalidated()
                 .unwrap_or(i18n::tr!("この端末の鍵ではこの Vault を開けません。解錠の画面の「復旧」から復旧してください。", "This device's key cannot open this vault. Use Recover on the unlock screen.")),
+            VaultError::KeysChanged => i18n::tr!("確認している間に鍵が変わりました。もう一度お試しください。", "The keys changed in the meantime. Please try again."),
             VaultError::NotFound => i18n::tr!("項目が見つかりません。", "Item not found."),
             VaultError::InvalidIcon => i18n::tr!("サイトのアイコンを読み込めませんでした。", "Could not load the site icon."),
             VaultError::Recovery(RecoveryError::MalformedShare) => {
@@ -353,6 +355,22 @@ pub struct ItemSecret {
     pub password: String,
     pub notes: String,
     pub totp: String,
+}
+
+/// 項目の、置き換えられた以前の値。
+#[derive(uniffi::Record)]
+pub struct PastValue {
+    /// "password" | "totp" | "notes" | "username"
+    pub field: String,
+    pub value: String,
+    /// その値が入力された時刻（UNIX 秒）。
+    pub at: u64,
+}
+
+impl From<&vault_core::Past> for PastValue {
+    fn from(p: &vault_core::Past) -> Self {
+        Self { field: p.field.name().to_owned(), value: p.value.clone(), at: p.at / 1000 }
+    }
 }
 
 /// まだ保存していない秘密鍵（QR から読んだ直後など）のコードを出して、正しいか確かめる。
@@ -646,6 +664,11 @@ impl MobileVault {
             let secret = v.reveal(&id)?;
             Ok(ItemSecret { password: secret.password.clone(), notes: secret.notes.clone(), totp: secret.totp.clone() })
         })
+    }
+
+    /// 置き換えられた以前の値（新しい順）。2 台で別々に変えて、採用されなかったほうもここに残る。
+    pub fn item_history(&self, id: String) -> Result<Vec<PastValue>, MobileError> {
+        self.with_vault(|v| Ok(v.reveal(&id)?.history.iter().map(PastValue::from).collect()))
     }
 
     /// 項目の確認コード（2FA）。コードは Vault を開いたまま、その場で計算する。

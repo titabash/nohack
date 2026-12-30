@@ -54,7 +54,7 @@ final class AppModel: ObservableObject {
     /// 復旧に使うデータを預け切れていない（一覧の上で知らせる）。利用者が保存するものはない。
     @Published var recoveryPending = false
     /// 端末間の同期の様子。
-    @Published var sync = SyncState(state: "off", peers: [], invite: nil)
+    @Published var sync = SyncState(state: "off", peers: [], invite: nil, notices: [], passkeys: [], passkeysSafe: true, passkeysReady: true)
     private var syncLoop: Task<Void, Never>?
     /// 書きかけの追加・編集。あれば、一覧の上に編集画面を出す。
     @Published private(set) var draft: Draft?
@@ -91,7 +91,7 @@ final class AppModel: ObservableObject {
         syncLoop?.cancel()
         syncLoop = nil
         vault?.lock()
-        sync = SyncState(state: "off", peers: [], invite: nil)
+        sync = SyncState(state: "off", peers: [], invite: nil, notices: [], passkeys: [], passkeysSafe: true, passkeysReady: true)
         items = []
         if screen == .list { screen = .locked }
         didAutoUnlock = manual
@@ -417,16 +417,38 @@ final class AppModel: ObservableObject {
         refreshSync()
     }
 
-    func removeDevice(_ id: String) async {
-        guard await run({ try $0.syncRemove(id: id) }) != nil else { return }
+    func removeDevices(_ ids: [String]) async {
+        guard await run({ try $0.syncRemove(ids: ids) }) != nil else { return }
         refreshSync()
         await reload()
         flash(String(localized: "端末を外し、鍵を作り直しました。"))
     }
 
-    func resetSync() async {
+    /// 「ほかの端末が端末を足した・外した」という知らせを、利用者が確かめた。
+    func syncNoticesSeen() async {
+        _ = await run { try $0.syncNoticesSeen() }
+        refreshSync()
+    }
+
+    func addSyncPasskey() async {
+        guard await run({ try $0.syncPasskeyAdd(); return true }) == true else { return }
+        refreshSync()
+        flash(String(localized: "パスキーを加えました。"))
+    }
+
+    func removeSyncPasskey(_ id: String) async {
+        _ = await run { try $0.syncPasskeyRemove(id: id) }
+        refreshSync()
+    }
+
+    func itemHistory(_ id: String) async -> [PastValue]? {
+        await run { try $0.itemHistory(id: id) }
+    }
+
+    /// この端末を正しいものとして作り直す。`newPasskey` は、登録済みのパスキーを全て失くしたとき。
+    func resetSync(newPasskey: Bool = false) async {
         let name = thisDeviceName
-        _ = await run { try $0.syncReset(name: name) }
+        _ = await run { try $0.syncReset(name: name, newPasskey: newPasskey) }
         refreshSync()
         await reload()
     }
@@ -436,7 +458,7 @@ final class AppModel: ObservableObject {
         syncLoop?.cancel()
         syncLoop = nil
         items = []
-        sync = SyncState(state: "off", peers: [], invite: nil)
+        sync = SyncState(state: "off", peers: [], invite: nil, notices: [], passkeys: [], passkeysSafe: true, passkeysReady: true)
         screen = .setup
         return true
     }

@@ -15,6 +15,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
 import uniffi.mobile_core.installCloudStore
 import uniffi.mobile_core.installPlatformKeys
+import uniffi.mobile_core.installPlatformPasskeys
 import uniffi.mobile_core.setLanguage
 import java.lang.ref.WeakReference
 
@@ -23,6 +24,7 @@ class NoHackApp : Application() {
         super.onCreate()
         // コア（Rust）が鍵を使うときは、端末の鍵ストアに頼む。
         installPlatformKeys(KeystoreKeys(this))
+        installPlatformPasskeys(OsPasskeys())
         // 復旧に使うデータの預け先（利用者の Google アカウントのバックアップ。Block Store）。
         installCloudStore(BlockStoreCloud(this))
         syncCoreLanguage(this)

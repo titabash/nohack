@@ -26,6 +26,7 @@ import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Laptop
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.AlertDialog
@@ -50,6 +51,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import uniffi.mobile_core.SyncPeer
 import uniffi.mobile_core.isSyncCode
 import uniffi.mobile_core.qrModules
 import kotlin.math.floor
@@ -111,8 +113,9 @@ private fun Note(text: String) = Text(text, color = LocalPalette.current.muted, 
 fun DeviceSyncScreen(model: AppModel) {
     val sync = model.sync
     val code = model.inviteCode
-    var removing by remember { mutableStateOf<String?>(null) }
+    var removing by remember { mutableStateOf<SyncPeer?>(null) }
     var resetting by remember { mutableStateOf(false) }
+    var startingFresh by remember { mutableStateOf(false) }
     var startingOver by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -126,33 +129,106 @@ fun DeviceSyncScreen(model: AppModel) {
             sync.state == "removed" -> {
                 Notice(stringResource(R.string.sync_removed))
                 SecondaryButton(stringResource(R.string.sync_start_over), danger = true, enabled = !model.busy) { startingOver = true }
-            }
-            sync.state == "forked" -> {
-                Notice(stringResource(R.string.sync_forked))
-                PrimaryButton(stringResource(R.string.sync_reset), enabled = !model.busy) { resetting = true }
-                SecondaryButton(stringResource(R.string.sync_start_over), danger = true, enabled = !model.busy) { startingOver = true }
+                Note(stringResource(R.string.sync_removed_unknown))
+                SecondaryButton(stringResource(R.string.sync_reset), enabled = !model.busy) { resetting = true }
+                LinkButton(stringResource(R.string.sync_passkeys_lost), enabled = !model.busy) { startingFresh = true }
             }
             code != null -> Invite(model, code)
             else -> {
+                if (sync.notices.isNotEmpty()) {
+                    sync.notices.forEach {
+                        Notice(
+                            when {
+                                it.passkey -> stringResource(if (it.added) R.string.sync_notice_passkey_added else R.string.sync_notice_passkey_removed, it.by)
+                                else -> stringResource(if (it.added) R.string.sync_notice_added else R.string.sync_notice_removed, it.by, it.name)
+                            },
+                        )
+                    }
+                    Note(stringResource(R.string.sync_notice_note))
+                    SecondaryButton(stringResource(R.string.sync_notice_seen), enabled = !model.busy) { model.syncNoticesSeen() }
+                }
+                if (sync.peers.any { it.split }) {
+                    Notice(stringResource(R.string.sync_forked))
+                    SecondaryButton(stringResource(R.string.sync_reconnect), danger = true, enabled = !model.busy) { startingOver = true }
+                }
                 if (sync.peers.isEmpty()) Note(stringResource(R.string.sync_only_here))
                 sync.peers.forEach { peer ->
                     val at = peer.syncedAt?.let { DateUtils.getRelativeTimeSpanString(it.toLong() * 1000).toString() }
                     StatusRow(
                         Icons.Outlined.Laptop, peer.name,
-                        if (at != null) stringResource(R.string.sync_last, at) else stringResource(R.string.sync_never),
-                        trailing = { LinkButton(stringResource(R.string.sync_remove), color = LocalPalette.current.danger, enabled = !model.busy) { removing = peer.id } },
+                        listOfNotNull(
+                            when {
+                                peer.split -> stringResource(R.string.sync_split)
+                                at != null -> stringResource(R.string.sync_last, at)
+                                else -> stringResource(R.string.sync_never)
+                            },
+                            peer.addedBy.takeIf { it.isNotEmpty() }?.let { stringResource(R.string.sync_added_by, it) },
+                        ).joinToString("\n"),
+                        trailing = { LinkButton(stringResource(R.string.sync_remove), color = LocalPalette.current.danger, enabled = !model.busy) { removing = peer } },
                     )
                 }
-                PrimaryButton(stringResource(R.string.sync_add), icon = Icons.Outlined.Add, enabled = !model.busy, loading = model.busy) { model.startInvite() }
+                if (sync.passkeysReady) {
+                    if (sync.passkeys.isEmpty()) Note(stringResource(R.string.sync_passkey_first))
+                    PrimaryButton(stringResource(R.string.sync_add), icon = Icons.Outlined.Add, enabled = !model.busy, loading = model.busy) { model.startInvite() }
+                } else {
+                    Note(stringResource(R.string.sync_passkey_not_ready))
+                }
                 Note(stringResource(R.string.sync_note))
+                if (sync.passkeys.isNotEmpty()) Passkeys(model) { startingFresh = true }
             }
         }
     }
-    removing?.let { id ->
-        Confirm(stringResource(R.string.sync_remove_title), stringResource(R.string.sync_remove_text), stringResource(R.string.sync_remove_action), { removing = null }) { model.removeDevice(id) }
+    removing?.let { peer ->
+        val p = LocalPalette.current
+        val done = { ids: List<String> -> removing = null; model.removeDevices(ids) }
+        val names = peer.brought.joinToString(", ") { it.name }
+        AlertDialog(
+            { removing = null }, containerColor = p.fill,
+            title = { Text(stringResource(R.string.sync_remove_title), color = p.text, style = Type.heading) },
+            text = {
+                val note = stringResource(R.string.sync_remove_text)
+                Text(if (names.isEmpty()) note else stringResource(R.string.sync_brought_text, names) + "\n\n" + note, color = p.muted, style = Type.sub)
+            },
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End) {
+                    TextButton({ done(listOf(peer.id) + peer.brought.map { it.id }) }) {
+                        Text(stringResource(if (names.isEmpty()) R.string.sync_remove_action else R.string.sync_remove_with), color = p.danger)
+                    }
+                    if (names.isNotEmpty()) TextButton({ done(listOf(peer.id)) }) { Text(stringResource(R.string.sync_remove_only), color = p.danger) }
+                    TextButton({ removing = null }) { Text(stringResource(R.string.cancel), color = p.text) }
+                }
+            },
+        )
     }
+    if (startingFresh) Confirm(stringResource(R.string.sync_fresh_title), stringResource(R.string.sync_fresh_text), stringResource(R.string.sync_reset_action), { startingFresh = false }) { model.resetSync(newPasskey = true) }
     if (resetting) Confirm(stringResource(R.string.sync_reset), stringResource(R.string.sync_reset_text), stringResource(R.string.sync_reset_action), { resetting = false }) { model.resetSync() }
     if (startingOver) Confirm(stringResource(R.string.sync_start_over), stringResource(R.string.sync_start_over_text), stringResource(R.string.sync_start_over_action), { startingOver = false }) { model.startOverSync() }
+}
+
+/** 端末の一覧を変えるときに使うパスキー。 */
+@Composable
+private fun Passkeys(model: AppModel, lost: () -> Unit) {
+    val sync = model.sync
+    var dropping by remember { mutableStateOf<String?>(null) }
+    SectionLabel(stringResource(R.string.sync_passkeys))
+    sync.passkeys.forEachIndexed { i, passkey ->
+        StatusRow(
+            Icons.Outlined.Key, stringResource(R.string.sync_passkey_name, i + 1),
+            if (passkey.addedBy.isEmpty()) "" else stringResource(R.string.sync_passkey_by, passkey.addedBy),
+            trailing = if (sync.passkeys.size > 1) {
+                { LinkButton(stringResource(R.string.sync_remove), color = LocalPalette.current.danger, enabled = !model.busy) { dropping = passkey.id } }
+            } else {
+                null
+            },
+        )
+    }
+    if (!sync.passkeysSafe) Notice(stringResource(R.string.sync_passkey_only_one))
+    SecondaryButton(stringResource(R.string.sync_passkey_add), icon = Icons.Outlined.Add, enabled = !model.busy) { model.addSyncPasskey() }
+    Note(stringResource(R.string.sync_passkeys_note))
+    LinkButton(stringResource(R.string.sync_passkeys_lost), enabled = !model.busy, onClick = lost)
+    dropping?.let { id ->
+        Confirm(stringResource(R.string.sync_passkey_remove_title), stringResource(R.string.sync_passkey_remove_text), stringResource(R.string.sync_remove), { dropping = null }) { model.removeSyncPasskey(id) }
+    }
 }
 
 @Composable

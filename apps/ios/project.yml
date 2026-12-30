@@ -30,6 +30,7 @@ targets:
     sources:
       - NoHack
       - Shared
+      - path: ../../crates/os-passkey/swift/PasskeySheet.swift
       - path: Generated/mobile_core.swift
     entitlements:
       path: NoHack/NoHack.entitlements

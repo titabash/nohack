@@ -31,6 +31,7 @@ sync-engine = { path = "crates/sync-engine" }
 cloud-oauth = { path = "crates/cloud-oauth" }
 totp = { path = "crates/totp" }
 passkey = { path = "crates/passkey" }
+os-passkey = { path = "crates/os-passkey" }
 cloud-google = { path = "crates/cloud-google" }
 cloud-microsoft = { path = "crates/cloud-microsoft" }
 signed-approval = { path = "crates/signed-approval" }

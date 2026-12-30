@@ -30,6 +30,7 @@ pub mod device_store;
 pub mod keychain_store;
 pub mod sync;
 mod capsule;
+mod merge;
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,6 +46,9 @@ use serde::{Deserialize, Serialize};
 use storage::{RecordRow, StorageError, Store};
 use threshold::tpke::{self, Ciphertext};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use merge::{Item, Stamps};
+pub use merge::{Past, PastField};
 
 const FORMAT: u32 = 1;
 const SCHEMA_META: u32 = 1;
@@ -76,6 +80,9 @@ pub enum VaultError {
     Unlock,
     #[error("item not found")]
     NotFound,
+    /// 利用者の確認を待つ間に、鍵が変わった。やり直せばよい。
+    #[error("the keys changed in the meantime")]
+    KeysChanged,
     #[error("vault data is corrupt: {0}")]
     Corrupt(&'static str),
     #[error(transparent)]
@@ -187,6 +194,14 @@ pub struct ItemSecret {
     /// この項目のパスキー（サイトとユーザーごとに 1 つ）。秘密鍵を含む。
     #[serde(default)]
     pub passkeys: Vec<passkey::Passkey>,
+    /// 置き換えられた以前の値（新しい順）。2 台で別々に変えて負けたほうも、ここに残る。
+    #[serde(default)]
+    pub history: Vec<Past>,
+    #[serde(default)]
+    stamps: Stamps,
+    /// 外したパスキーの資格情報 ID。まだ知らない端末との同期で、戻ってこないようにする。
+    #[serde(default)]
+    removed_passkeys: Vec<Vec<u8>>,
 }
 
 struct Header {
@@ -607,7 +622,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
         self.secret()?;
         let id = random_id(rng);
         let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty(), has_passkey: false, icon: Vec::new() };
-        let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone(), passkeys: Vec::new() };
+        let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone(), passkeys: Vec::new(), history: Vec::new(), stamps: Stamps::all(merge::now_ms()), removed_passkeys: Vec::new() };
         self.store.put_record(&self.keys().seal_row(&id, 1, self.header.key_epoch, &meta, &secret, rng)?)?;
         Ok(id)
     }
@@ -616,14 +631,9 @@ impl<P: HardwareKeyProvider> Vault<P> {
     pub fn update(&mut self, id: &str, input: &ItemInput, rng: &mut (impl RngCore + CryptoRng)) -> Result<(), VaultError> {
         self.secret()?;
         let row = self.live_row(id)?;
-        // 画面から編集しても、パスキーは消えない。
-        let passkeys = self.keys().open_secret(&row, &Opener::Vault(self.secret()?))?.passkeys.clone();
-        // アイコンは、サイトが変わらない限り持ち越す。
-        let old = self.keys().open_meta(&row, &Opener::Vault(self.secret()?))?;
-        let icon = if same_site(&old.url, &input.url) { old.icon.clone() } else { Vec::new() };
-        let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty(), has_passkey: !passkeys.is_empty(), icon };
-        let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone(), passkeys };
-        self.store.put_record(&self.keys().seal_row(id, next_version(row.version)?, row.key_epoch, &meta, &secret, rng)?)?;
+        let mut item = self.open_item(&row)?;
+        item.edit(input);
+        self.put_item(&row, &item, now(), rng)?;
         Ok(())
     }
 
@@ -632,18 +642,29 @@ impl<P: HardwareKeyProvider> Vault<P> {
         if !png.is_empty() && (png.len() > MAX_ICON_BYTES || !png.starts_with(b"\x89PNG\r\n\x1a\n")) {
             return Err(VaultError::InvalidIcon);
         }
-        let opener = Opener::Vault(self.secret()?);
+        self.secret()?;
         let row = self.live_row(id)?;
-        let keys = self.keys();
-        let old = keys.open_meta(&row, &opener)?;
-        if old.icon == png {
+        let mut item = self.open_item(&row)?;
+        if item.meta.icon == png {
             return Ok(());
         }
-        let secret = keys.open_secret(&row, &opener)?;
-        let meta = MetaPart { title: old.title.clone(), username: old.username.clone(), url: old.url.clone(), has_totp: old.has_totp, has_passkey: old.has_passkey, icon: png.to_vec() };
-        let sealed = keys.seal_row(id, next_version(row.version)?, row.key_epoch, &meta, &secret, rng)?;
-        self.store.put_record(&sealed)?;
+        item.set_icon(png);
+        // 利用者の変更ではないので、更新時刻は進めない（削除と行き違ったとき、削除を取り消さない）。
+        self.put_item(&row, &item, row.updated_at, rng)?;
         Ok(())
+    }
+
+    fn open_item(&self, row: &RecordRow) -> Result<Item, VaultError> {
+        let opener = Opener::Vault(self.secret()?);
+        let keys = self.keys();
+        Ok(Item::new(row, (keys.open_meta(row, &opener)?, keys.open_secret(row, &opener)?)))
+    }
+
+    /// 開いた項目を、次の版として保存する。更新時刻は、時計が戻っていても前の行より戻さない。
+    fn put_item(&self, old: &RecordRow, item: &Item, updated_at: u64, rng: &mut (impl RngCore + CryptoRng)) -> Result<(), VaultError> {
+        let mut row = self.keys().seal_row(&old.id, next_version(old.version)?, old.key_epoch, &item.meta, &item.secret, rng)?;
+        row.updated_at = updated_at.max(old.updated_at);
+        Ok(self.store.put_record(&row)?)
     }
 
     /// 項目を削除する。暗号文を消し、削除の印だけを残す。
@@ -655,7 +676,7 @@ impl<P: HardwareKeyProvider> Vault<P> {
             deleted: true,
             meta: Vec::new(),
             secret: Vec::new(),
-            updated_at: now(),
+            updated_at: now().max(row.updated_at),
             ..row
         })?;
         Ok(())
@@ -791,26 +812,21 @@ impl<P: HardwareKeyProvider> Vault<P> {
 
     /// 項目にパスキーを足す。同じサイトの同じユーザーのパスキーがあれば置き換える（WebAuthn の決まり）。
     pub fn add_passkey(&mut self, id: &str, passkey: passkey::Passkey, rng: &mut (impl RngCore + CryptoRng)) -> Result<(), VaultError> {
-        let opener = Opener::Vault(self.secret()?);
+        self.secret()?;
         let row = self.live_row(id)?;
-        let mut meta = self.keys().open_meta(&row, &opener)?;
-        let mut secret = self.keys().open_secret(&row, &opener)?;
-        secret.passkeys.retain(|p| !(p.rp_id == passkey.rp_id && p.user_handle == passkey.user_handle));
-        secret.passkeys.push(passkey);
-        meta.has_passkey = true;
-        self.store.put_record(&self.keys().seal_row(id, next_version(row.version)?, row.key_epoch, &meta, &secret, rng)?)?;
+        let mut item = self.open_item(&row)?;
+        item.add_passkey(passkey);
+        self.put_item(&row, &item, now(), rng)?;
         Ok(())
     }
 
     /// 項目からパスキーを外す。
     pub fn remove_passkey(&mut self, id: &str, credential_id: &[u8], rng: &mut (impl RngCore + CryptoRng)) -> Result<(), VaultError> {
-        let opener = Opener::Vault(self.secret()?);
+        self.secret()?;
         let row = self.live_row(id)?;
-        let mut meta = self.keys().open_meta(&row, &opener)?;
-        let mut secret = self.keys().open_secret(&row, &opener)?;
-        secret.passkeys.retain(|p| p.credential_id != credential_id);
-        meta.has_passkey = !secret.passkeys.is_empty();
-        self.store.put_record(&self.keys().seal_row(id, next_version(row.version)?, row.key_epoch, &meta, &secret, rng)?)?;
+        let mut item = self.open_item(&row)?;
+        item.remove_passkeys(|p| p.credential_id == credential_id);
+        self.put_item(&row, &item, now(), rng)?;
         Ok(())
     }
 
@@ -1110,7 +1126,7 @@ pub mod records {
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<RecordRow, VaultError> {
         let meta = MetaPart { title: input.title.clone(), username: input.username.clone(), url: input.url.clone(), has_totp: !input.totp.is_empty(), has_passkey: false, icon: Vec::new() };
-        let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone(), passkeys: Vec::new() };
+        let secret = ItemSecret { password: input.password.clone(), notes: input.notes.clone(), totp: input.totp.clone(), passkeys: Vec::new(), history: Vec::new(), stamps: Stamps::all(merge::now_ms()), removed_passkeys: Vec::new() };
         keys.keys().seal_row(id, version, key_epoch, &meta, &secret, rng)
     }
 
@@ -1493,7 +1509,7 @@ mod tests {
         // クラウドに書き込める攻撃者は公開鍵を知っているので、正しく暗号化された偽の項目を作れる。
         let keys = vault.keys();
         let meta = MetaPart { title: "bank".into(), username: "victim".into(), url: "https://bank.example".into(), has_totp: false, has_passkey: false, icon: Vec::new() };
-        let secret = ItemSecret { password: "attacker-chosen".into(), notes: String::new(), totp: String::new(), passkeys: Vec::new() };
+        let secret = ItemSecret { password: "attacker-chosen".into(), notes: String::new(), totp: String::new(), passkeys: Vec::new(), history: Vec::new(), stamps: Stamps::all(merge::now_ms()), removed_passkeys: Vec::new() };
         let planted = keys.seal_row("planted", 1, 1, &meta, &secret, &mut OsRng).unwrap();
         let mut body = backup::parse(&genuine).unwrap();
         body.records.push(planted.into());

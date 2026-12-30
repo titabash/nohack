@@ -1607,6 +1607,33 @@ struct SyncPeer {
     id: String,
     name: String,
     synced_at: Option<u64>,
+    added_by: String,
+    brought: Vec<Brought>,
+    split: bool,
+}
+
+/// ある端末が足した端末。
+#[derive(Clone, PartialEq, Deserialize)]
+struct Brought {
+    id: String,
+    name: String,
+}
+
+/// ほかの端末が、端末を足した・外したという知らせ。
+#[derive(Clone, PartialEq, Deserialize)]
+struct SyncNotice {
+    added: bool,
+    /// 端末ではなく、パスキーが変わった。
+    passkey: bool,
+    name: String,
+    by: String,
+}
+
+/// 端末の一覧を変えられるパスキー。
+#[derive(Clone, PartialEq, Deserialize)]
+struct SyncPasskey {
+    id: String,
+    added_by: String,
 }
 
 #[derive(Clone, PartialEq, Deserialize)]
@@ -1621,7 +1648,21 @@ struct SyncStatus {
     state: String,
     peers: Vec<SyncPeer>,
     invite: Option<SyncInvite>,
+    notices: Vec<SyncNotice>,
+    passkeys: Vec<SyncPasskey>,
+    passkeys_safe: bool,
+    passkeys_ready: bool,
     recovery_here: bool,
+}
+
+#[derive(Serialize)]
+struct ResetArgs {
+    new_passkey: bool,
+}
+
+#[derive(Serialize)]
+struct IdsArgs {
+    ids: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -1640,6 +1681,33 @@ fn ago(at: Option<u64>) -> String {
     }
 }
 
+/// 項目の一覧にも出す、同期の異変（ほかの端末が一覧を変えた・同期が止まった）。設定を開かなくても気付けるようにする。
+fn sync_alert() -> RwSignal<Option<&'static str>> {
+    let alert = RwSignal::new(None);
+    let refresh = move || {
+        spawn_local(async move {
+            let Ok(st) = invoke::<SyncStatus>("sync_status", &NoArgs {}).await else { return };
+            let found = if st.state == "removed" {
+                Some(tr!("この端末は、別の端末から外されました", "This device was removed from another device"))
+            } else if !st.notices.is_empty() {
+                Some(tr!("端末の一覧が変わりました。確かめてください", "Your device list changed. Please check it"))
+            } else if st.peers.iter().any(|p| p.split) {
+                Some(tr!("一部の端末との同期が止まっています", "Syncing with some devices has stopped"))
+            } else {
+                None
+            };
+            if alert.try_get_untracked().is_some_and(|shown| shown != found) {
+                alert.set(found);
+            }
+        })
+    };
+    refresh();
+    if let Ok(handle) = set_interval_with_handle(refresh, Duration::from_secs(5)) {
+        on_cleanup(move || handle.clear());
+    }
+    alert
+}
+
 /// 端末間の同期。どの端末でも単独で開ける。端末を足す・外す。
 #[component]
 fn SyncSection() -> impl IntoView {
@@ -1648,6 +1716,12 @@ fn SyncSection() -> impl IntoView {
     let offer = RwSignal::new(None::<PairingOffer>);
     // 外す前に、もう一度確かめている端末。
     let removing = RwSignal::new(None::<String>);
+    // その端末が足した端末も、一緒に外すか。
+    let with_brought = RwSignal::new(true);
+    // 外す前に、もう一度確かめているパスキー。
+    let dropping = RwSignal::new(None::<String>);
+    // パスキーを全て失くしたときの作り直しを、もう一度確かめているか。
+    let lost = RwSignal::new(false);
     let refresh = move || {
         spawn_local(async move {
             if let Ok(found) = invoke::<SyncStatus>("sync_status", &NoArgs {}).await {
@@ -1684,6 +1758,7 @@ fn SyncSection() -> impl IntoView {
     };
     let recovered = move |info: RecoveryInfo| {
         removing.set(None);
+        lost.set(false);
         refresh();
         ctx.refresh_cloud();
         ctx.notice.set(Some(if info.state == "ready" {
@@ -1726,7 +1801,18 @@ fn SyncSection() -> impl IntoView {
             <button disabled=move || ctx.busy.get() on:click=stop>{tr!("やめる", "Cancel")}</button>
         }
         .into_any(),
+        _ if !st.passkeys_ready => view! {
+            <p class="hint small">{tr!(
+                "この版では、まだ端末を加えられません。パスキーの準備ができた版から使えます。",
+                "This version can't add devices yet. It will work once passkeys are ready."
+            )}</p>
+        }
+        .into_any(),
         _ => view! {
+            {st.passkeys.is_empty().then(|| view! { <p class="hint small">{tr!(
+                "最初に、パスキーを 1 つ作ります。端末を加えるときと外すときに使います。",
+                "You'll create a passkey first. You'll use it to add and remove devices."
+            )}</p> })}
             <button disabled=move || ctx.busy.get() on:click=start>{icon("plus")}<span>{tr!("端末を加える", "Add a device")}</span></button>
         }
         .into_any(),
@@ -1737,31 +1823,116 @@ fn SyncSection() -> impl IntoView {
             .cloned()
             .map(|peer| {
                 let (ask, remove, asked) = (peer.id.clone(), peer.id.clone(), peer.id.clone());
+                let brought = peer.brought.clone();
                 let name = peer.name.clone();
                 view! {
                     <div class="status-line">
                         {icon("devices")}
-                        <span>{peer.name}<small class="muted">{" · "}{ago(peer.synced_at)}</small></span>
-                        <button class="link" type="button" disabled=move || ctx.busy.get() on:click=move |_| removing.set(Some(ask.clone()))>{tr!("外す", "Remove")}</button>
+                        <span>{peer.name}<small class="muted">
+                            {" · "}{if peer.split { tr!("同期を止めています", "Not syncing").to_string() } else { ago(peer.synced_at) }}
+                            {(!peer.added_by.is_empty()).then(|| tr!(" · 「{by}」が追加", " · added by \u{201c}{by}\u{201d}", by = peer.added_by))}
+                        </small></span>
+                        <button class="link" type="button" disabled=move || ctx.busy.get() on:click=move |_| { with_brought.set(true); removing.set(Some(ask.clone())) }>{tr!("外す", "Remove")}</button>
                     </div>
                     {move || (removing.get().as_ref() == Some(&asked)).then(|| {
                         let id = remove.clone();
+                        let brought = brought.clone();
+                        let names = brought.iter().map(|b| b.name.clone()).collect::<Vec<_>>().join(tr!("、", ", "));
+                        let has_brought = !brought.is_empty();
+                        let run = move |_| {
+                            let mut ids = vec![id.clone()];
+                            if with_brought.get_untracked() {
+                                ids.extend(brought.iter().map(|b| b.id.clone()));
+                            }
+                            ctx.run("sync_remove", IdsArgs { ids }, recovered)
+                        };
                         view! {
                             <div class="callout warn">{icon("alert")}<span>{tr!(
                                 "「{name}」には、以後の変更が届かなくなります。その端末に既にある項目は消せません。失くした・盗まれたときは、大事なサイトのパスワードも変えてください。",
                                 "\u{201c}{name}\u{201d} won't get any further changes. Items already on it can't be erased, so if it was lost or stolen, also change your important passwords.",
                                 name = name.clone()
                             )}</span></div>
+                            {has_brought.then(|| view! {
+                                <label class="check">
+                                    <input type="checkbox" prop:checked=move || with_brought.get() on:change:target=move |ev| with_brought.set(ev.target().checked()) />
+                                    <span>{tr!(
+                                        "この端末が追加した端末も外す: {names}（盗まれたときは、必ず外してください）",
+                                        "Also remove devices it added: {names} (always do this if it was stolen)",
+                                        names = names
+                                    )}</span>
+                                </label>
+                            })}
                             <div class="inline">
                                 <button disabled=move || ctx.busy.get() on:click=move |_| removing.set(None)>{tr!("やめる", "Cancel")}</button>
                                 <button class="danger" disabled=move || ctx.busy.get()
-                                    on:click=move |_| ctx.run("sync_remove", IdArgs { id: id.clone() }, recovered)>{tr!("外して鍵を作り直す", "Remove and make new keys")}</button>
+                                    on:click=run>{tr!("外して鍵を作り直す", "Remove and make new keys")}</button>
                             </div>
                         }
                     })}
                 }
             })
             .collect_view()
+    };
+    // パスキーを全て失くしたとき。この端末を正として、新しいパスキーで作り直す。
+    let start_fresh = move || view! {
+        <button class="link" type="button" disabled=move || ctx.busy.get() on:click=move |_| lost.set(true)>{tr!("パスキーを全て失くした", "I lost all my passkeys")}</button>
+        {move || lost.get().then(|| view! {
+            <div class="callout warn">{icon("alert")}<span>{tr!(
+                "新しいパスキーを作り、この端末の内容を正しいものとして作り直します。ほかの端末は、加え直してください。",
+                "You'll create a new passkey and reset using what's on this device. You'll need to add your other devices again."
+            )}</span></div>
+            <div class="inline">
+                <button disabled=move || ctx.busy.get() on:click=move |_| lost.set(false)>{tr!("やめる", "Cancel")}</button>
+                <button class="danger" disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_reset", ResetArgs { new_passkey: true }, recovered)>{tr!("作り直す", "Reset")}</button>
+            </div>
+        })}
+    };
+    let passkeys = move |st: &SyncStatus| {
+        let last = st.passkeys.len() == 1;
+        let rows = st.passkeys.iter().cloned().enumerate().map(|(i, passkey)| {
+            let (ask, asked, id) = (passkey.id.clone(), passkey.id.clone(), passkey.id);
+            view! {
+                <div class="status-line">
+                    {icon("passkey")}
+                    <span>{tr!("パスキー {n}", "Passkey {n}", n = i + 1)}
+                        {(!passkey.added_by.is_empty()).then(|| view! { <small class="muted">{tr!(" · 「{by}」が追加", " · added by \u{201c}{by}\u{201d}", by = passkey.added_by)}</small> })}
+                    </span>
+                    {(!last).then(|| view! {
+                        <button class="link" type="button" disabled=move || ctx.busy.get() on:click=move |_| dropping.set(Some(ask.clone()))>{tr!("外す", "Remove")}</button>
+                    })}
+                </div>
+                {move || (dropping.get().as_ref() == Some(&asked)).then(|| {
+                    let id = id.clone();
+                    view! {
+                        <div class="callout warn">{icon("alert")}<span>{tr!(
+                            "このパスキーでは、端末を加えたり外したりできなくなります。",
+                            "You won't be able to use this passkey to add or remove devices."
+                        )}</span></div>
+                        <div class="inline">
+                            <button disabled=move || ctx.busy.get() on:click=move |_| dropping.set(None)>{tr!("やめる", "Cancel")}</button>
+                            <button class="danger" disabled=move || ctx.busy.get()
+                                on:click=move |_| ctx.run("sync_passkey_remove", IdArgs { id: id.clone() }, move |_: ()| { dropping.set(None); refresh() })>{tr!("外す", "Remove")}</button>
+                        </div>
+                    }
+                })}
+            }
+        }).collect_view();
+        view! {
+            <p class="hint">{tr!(
+                "端末を加えるときと外すときは、パスキーで確かめます。盗まれた端末だけでは、一覧を変えられません。",
+                "Adding or removing a device takes a passkey, so a stolen device can't change the list on its own."
+            )}</p>
+            {rows}
+            {(!st.passkeys_safe).then(|| view! { <div class="callout warn">{icon("alert")}<span>{tr!(
+                "パスキーが 1 つだけです。失くすと端末を加えたり外したりできなくなるので、もう 1 つ加えてください。",
+                "You have only one passkey. If you lose it, you can't add or remove devices, so add another."
+            )}</span></div> })}
+            <button disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_passkey_add", NoArgs {}, move |_: ()| {
+                refresh();
+                ctx.notice.set(Some(tr!("パスキーを加えました。", "Passkey added.").into()));
+            })>{icon("plus")}<span>{tr!("パスキーを加える", "Add a passkey")}</span></button>
+            {start_fresh()}
+        }
     };
     view! {
         <section class="card">
@@ -1779,28 +1950,51 @@ fn SyncSection() -> impl IntoView {
                 let body = match st.state.as_str() {
                     "removed" => view! {
                         <div class="callout warn">{icon("alert")}<span>{tr!(
-                            "この端末は、別の端末から外されました。新しい変更は届きません。もう一度使うには、最初からつなぎ直してください。",
-                            "This device was removed from another device and no longer gets changes. To use it again, start over and reconnect."
+                            "この端末は、別の端末から外されました。新しい変更は届きません。もう一度使うには、最初からつなぎ直してください。自分で外した覚えがなければ、この端末を正として作り直し、ほかの端末を足し直してください。",
+                            "This device was removed from another device and no longer gets changes. To use it again, start over and reconnect. If you didn't remove it, reset using this device and add your other devices again."
                         )}</span></div>
                         <button disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_start_over", NoArgs {}, move |_: ()| ctx.go(Screen::Setup))>{tr!("最初からつなぎ直す", "Start over")}</button>
                         <p class="hint small">{tr!("今の項目は消さず、ファイルとして残します。", "Your current items are kept as a file.")}</p>
-                    }.into_any(),
-                    "forked" => view! {
-                        <div class="callout warn">{icon("alert")}<span>{tr!(
-                            "端末の一覧が 2 通りに分かれたので、同期を止めました。2 台で同時に端末を加えたり外したりすると起きます。心当たりがなければ、見覚えのない端末がないか確かめてください。",
-                            "Your devices disagree about the device list, so syncing has stopped. This happens when two devices change the list at once. If you didn't do that, check for devices you don't recognize."
-                        )}</span></div>
-                        <button disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_reset", NoArgs {}, recovered)>{tr!("この端末を正として作り直す", "Reset using this device")}</button>
-                        <button disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_start_over", NoArgs {}, move |_: ()| ctx.go(Screen::Setup))>{tr!("別の端末につなぎ直す", "Reconnect to another device")}</button>
+                        <button disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_reset", ResetArgs { new_passkey: false }, recovered)>{tr!("この端末を正として作り直す", "Reset using this device")}</button>
+                        {start_fresh()}
                     }.into_any(),
                     _ => view! {
                         <p class="hint">{tr!(
                             "どの端末でも単独で開けます。項目は、端末どうしで暗号化したままやり取りします。",
                             "Every device opens on its own. Items travel between your devices end-to-end encrypted."
                         )}</p>
+                        {(!st.notices.is_empty()).then(|| {
+                            let lines = st.notices.iter().map(|n| {
+                                let line = if n.passkey && n.added {
+                                    tr!("「{by}」がパスキーを追加しました。", "\u{201c}{by}\u{201d} added a passkey.", by = n.by)
+                                } else if n.passkey {
+                                    tr!("「{by}」がパスキーを外しました。", "\u{201c}{by}\u{201d} removed a passkey.", by = n.by)
+                                } else if n.added {
+                                    tr!("「{by}」が「{name}」を追加しました。", "\u{201c}{by}\u{201d} added \u{201c}{name}\u{201d}.", by = n.by, name = n.name)
+                                } else {
+                                    tr!("「{by}」が「{name}」を外しました。", "\u{201c}{by}\u{201d} removed \u{201c}{name}\u{201d}.", by = n.by, name = n.name)
+                                };
+                                view! { <br />{line} }
+                            }).collect_view();
+                            view! {
+                                <div class="callout warn">{icon("alert")}<span>
+                                    {tr!("心当たりがなければ、変えた端末と追加された端末を外してください。", "If this wasn't you, remove both the device that made the change and any it added.")}
+                                    {lines}
+                                </span></div>
+                                <button disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_notices_seen", NoArgs {}, move |_: ()| refresh())>{tr!("心当たりがある", "It was me")}</button>
+                            }
+                        })}
+                        {st.peers.iter().any(|p| p.split).then(|| view! {
+                            <div class="callout warn">{icon("alert")}<span>{tr!(
+                                "端末の一覧が食い違ったので、一部の端末との同期を止めました。2 台で同時に端末を加えたり外したりすると起きます。この端末の一覧が正しければ、その端末を外して足し直してください。心当たりがなければ、外したままにしてください。",
+                                "Syncing with some devices has stopped because they disagree about the device list. This happens when two devices change the list at once. If the list here is right, remove that device and add it again. If you don't recognize the change, leave it removed."
+                            )}</span></div>
+                            <button disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_start_over", NoArgs {}, move |_: ()| ctx.go(Screen::Setup))>{tr!("この端末を、別の端末につなぎ直す", "Reconnect this device to another one")}</button>
+                        })}
                         {peers(&st)}
                         {(on && !st.recovery_here).then(|| view! { <p class="hint small">{tr!("復旧の備えは、別の端末が受け持っています。", "Another device takes care of recovery.")}</p> })}
                         {invite(&st)}
+                        {(!st.passkeys.is_empty() && st.invite.is_none()).then(|| passkeys(&st))}
                     }.into_any(),
                 };
                 view! { {head} {body} }.into_any()
@@ -2825,6 +3019,7 @@ fn List() -> impl IntoView {
         rev
     });
     ctx.refresh_cloud();
+    let sync_alert = sync_alert();
     let update = update_status();
     let search = NodeRef::<leptos::html::Input>::new();
     search.on_load(|el| {
@@ -2979,6 +3174,13 @@ fn List() -> impl IntoView {
                         .into_any()
                 }}
             </ul>
+            {move || sync_alert.get().map(|text| view! {
+                <button class="nudge option slim warn" on:click=move |_| ctx.go(Screen::Settings)>
+                    {icon("alert")}
+                    <span class="option-text"><strong>{text}</strong></span>
+                    {icon("chev-right")}
+                </button>
+            })}
             {move || {
                 let s = update.get();
                 let version = s.available.clone().filter(|_| s.phase != "disabled")?;
@@ -3093,6 +3295,37 @@ fn List() -> impl IntoView {
     }
 }
 
+/// 項目の、置き換えられた以前の値。
+#[derive(Clone, PartialEq, Deserialize)]
+struct PastValue {
+    field: String,
+    value: String,
+    at: u64,
+}
+
+/// 以前の値 1 つ。値は、押すまで見せない。
+#[component]
+fn PastRow(past: PastValue) -> impl IntoView {
+    let show = RwSignal::new(false);
+    let label = match past.field.as_str() {
+        "password" => tr!("パスワード", "Password"),
+        "totp" => tr!("2 段階認証のセットアップキー", "Two-factor setup key"),
+        "notes" => tr!("メモ", "Notes"),
+        _ => tr!("ユーザー名", "Username"),
+    };
+    let date = js_sys::Date::new(&((past.at * 1000) as f64).into()).to_locale_string("default", &wasm_bindgen::JsValue::UNDEFINED);
+    let value = past.value;
+    view! {
+        <div class="past">
+            <small class="muted">{label}{" · "}{String::from(date)}</small>
+            <div class="inline">
+                <code>{move || if show.get() { value.clone() } else { "••••••••".to_owned() }}</code>
+                <button class="link" type="button" on:click=move |_| show.update(|s| *s = !*s)>{move || if show.get() { tr!("隠す", "Hide") } else { tr!("表示", "Show") }}</button>
+            </div>
+        </div>
+    }
+}
+
 #[component]
 fn Edit(item: Option<Item>) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
@@ -3132,6 +3365,16 @@ fn Edit(item: Option<Item>) -> impl IntoView {
         })
     };
     load();
+    // 置き換えられた以前の値。開いたときにだけ読み込む。
+    let past = RwSignal::new(None::<Vec<PastValue>>);
+    let past_id = id.clone();
+    let load_past = move |_| {
+        let Some(id) = past_id.clone() else { return };
+        match past.get_untracked() {
+            Some(_) => past.set(None),
+            None => ctx.run("item_history", IdArgs { id }, move |found: Vec<PastValue>| past.set(Some(found))),
+        }
+    };
     // 削除の確認を出した時刻（ミリ秒）。二度押しの誤操作で消さないために使う。
     let armed_at = StoredValue::new(0f64);
 
@@ -3280,6 +3523,16 @@ fn Edit(item: Option<Item>) -> impl IntoView {
                     on:input:target=move |ev| notes.set(ev.target().value())
                 ></textarea>
             </label>
+            {is_existing.then(|| view! {
+                <button class="link" type="button" disabled=move || ctx.busy.get() on:click=load_past>
+                    {move || if past.get().is_some() { tr!("以前の値を閉じる", "Hide previous values") } else { tr!("以前の値を見る", "Previous values") }}
+                </button>
+                {move || past.get().map(|found| if found.is_empty() {
+                    view! { <p class="hint small">{tr!("以前の値はありません。", "No previous values.")}</p> }.into_any()
+                } else {
+                    found.into_iter().map(|p| view! { <PastRow past=p /> }).collect_view().into_any()
+                })}
+            })}
             <div class="actions">
                 <Show when=move || is_existing>
                     <button class="danger" class:armed=move || confirm_delete.get() type="button" on:click=delete.clone()>

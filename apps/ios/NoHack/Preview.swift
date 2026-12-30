@@ -114,10 +114,16 @@ enum Preview {
         case "list-empty": model.screen = .list
         case "sync", "sync-invite":
             model.screen = .list; model.items = items
-            model.sync = SyncState(state: "on", peers: [SyncPeer(id: "a", name: "MacBook Air", syncedAt: UInt64(Date().timeIntervalSince1970) - 120), SyncPeer(id: "b", name: "Pixel 9", syncedAt: nil)], invite: nil)
+            model.sync = SyncState(state: "on", peers: [SyncPeer(id: "a", name: "MacBook Air", syncedAt: UInt64(Date().timeIntervalSince1970) - 120, addedBy: "", brought: [SyncBrought(id: "b", name: "Pixel 9")], split: false), SyncPeer(id: "b", name: "Pixel 9", syncedAt: nil, addedBy: "MacBook Air", brought: [], split: true)], invite: nil, notices: [SyncNotice(added: true, passkey: false, name: "Pixel 9", by: "MacBook Air")], passkeys: [SyncPasskey(id: "01", addedBy: "MacBook Air")], passkeysSafe: false, passkeysReady: true)
+        case "list-sync":
+            model.screen = .list; model.items = items
+            model.sync = SyncState(state: "on", peers: [SyncPeer(id: "a", name: "MacBook Air", syncedAt: UInt64(Date().timeIntervalSince1970) - 120, addedBy: "", brought: [SyncBrought(id: "b", name: "Pixel 9")], split: false), SyncPeer(id: "b", name: "Pixel 9", syncedAt: nil, addedBy: "MacBook Air", brought: [], split: true)], invite: nil, notices: [SyncNotice(added: true, passkey: false, name: "Pixel 9", by: "MacBook Air")], passkeys: [SyncPasskey(id: "01", addedBy: "MacBook Air")], passkeysSafe: false, passkeysReady: true)
+        case "sync-first":
+            model.screen = .list; model.items = items
+            model.sync = SyncState(state: "off", peers: [], invite: nil, notices: [], passkeys: [], passkeysSafe: true, passkeysReady: true)
         case "sync-check":
             model.screen = .list; model.items = items
-            model.sync = SyncState(state: "off", peers: [], invite: SyncInvite(state: "check", name: "MacBook Air", code: "482913"))
+            model.sync = SyncState(state: "off", peers: [], invite: SyncInvite(state: "check", name: "MacBook Air", code: "482913"), notices: [], passkeys: [], passkeysSafe: true, passkeysReady: true)
         case "toast":
             model.screen = .list; model.items = items
             model.notice = String(localized: "\(String(localized: "パスワード"))をコピーしました。\(30) 秒後に消去します。")

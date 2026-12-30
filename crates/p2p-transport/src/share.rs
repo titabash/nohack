@@ -5,7 +5,7 @@
 //! 1. 今の端末が招待のコード（接続先と 1 回限りの合い言葉）を出し、新しい端末に入力してもらう。
 //! 2. 新しい端末は名刺と、乱数のハッシュ（約束）を送る。今の端末は名刺と自分の乱数を返す。
 //!    そのあとで新しい端末が乱数を明かす。両方の画面に、名刺と乱数から作った 6 桁が出る。
-//! 3. 利用者が両方の画面で 6 桁を見比べて確かめると、名簿の署名と鍵の受け渡しに進む。
+//! 3. 利用者が両方の画面で 6 桁を見比べて確かめ、今の端末でパスキーを使うと、名簿の署名と鍵の受け渡しに進む。
 //!
 //! 間に入った者は、相手の乱数を見る前に自分の値を決めなければならないので、6 桁が揃う見込みは
 //! 1 回の招待につき 100 万分の 1 しかない。1 つの招待は、1 台にしか応じない。
@@ -102,7 +102,8 @@ struct Guest {
     commitment: [u8; 32],
     nonce: [u8; 32],
     check: Option<String>,
-    confirmed: bool,
+    /// 利用者が 6 桁とパスキーで確かめた名簿。
+    approved: Option<WireConfig>,
     /// 応答が途中で失われても、同じものを渡し直せるように残す。
     welcome: Option<Welcome>,
 }
@@ -272,17 +273,22 @@ impl ShareNode {
         let name = guest.card.name.clone();
         Some(match &guest.check {
             _ if guest.welcome.is_some() => InviteView::Joined { device: guest.id, name },
-            _ if guest.confirmed => InviteView::Confirmed { name },
+            _ if guest.approved.is_some() => InviteView::Confirmed { name },
             Some(code) => InviteView::Check { name, code: code.clone() },
             None => InviteView::Waiting,
         })
     }
 
-    /// 利用者が、画面の 6 桁と相手の画面が同じだと確かめた。`code` は画面に出していたもの。
-    pub fn confirm_invite(&self, code: &str) -> bool {
+    /// 画面に `code` を出している相手の名刺。
+    pub fn guest(&self, code: &str) -> Option<Card> {
+        self.common.invite().as_ref()?.guest.as_ref().filter(|g| g.check.as_deref() == Some(code)).map(|g| g.card.clone())
+    }
+
+    /// 利用者が、画面の 6 桁と相手の画面が同じだと確かめ、パスキーで承認した。`code` は画面に出していたもの。
+    pub fn confirm_invite(&self, code: &str, approved: WireConfig) -> bool {
         let mut invite = self.common.invite();
         let guest = invite.as_mut().and_then(|i| i.guest.as_mut()).filter(|g| g.check.as_deref() == Some(code));
-        guest.map(|g| g.confirmed = true).is_some()
+        guest.map(|g| g.approved = Some(approved)).is_some()
     }
 
     pub fn cancel_invite(&self) {
@@ -325,7 +331,7 @@ fn answer_join<P: HardwareKeyProvider>(shared: &impl Shared<P>, common: &Common,
             return None;
         }
         let nonce = random();
-        invite.guest = Some(Guest { id: *from, card, addr, commitment, nonce, check: None, confirmed: false, welcome: None });
+        invite.guest = Some(Guest { id: *from, card, addr, commitment, nonce, check: None, approved: None, welcome: None });
         return Some(JoinReply::Hello { card: mine, nonce });
     }
     let mine = shared.with(|_, group| group.card().cloned())??;
@@ -342,12 +348,19 @@ fn answer_join<P: HardwareKeyProvider>(shared: &impl Shared<P>, common: &Common,
             guest.check = Some(check_code(&secret, &mine, &guest.card, &guest.nonce, &nonce));
             Some(JoinReply::Revealed)
         }
-        JoinRequest::Poll if !guest.confirmed => Some(JoinReply::Waiting),
-        JoinRequest::Poll => match &guest.welcome {
-            Some(welcome) => Some(JoinReply::Welcome(Box::new(welcome.clone()))),
-            None => shared.with(|_, group| group.propose_add(&guest.card).ok())?.map(JoinReply::Proposed),
-        },
-        JoinRequest::Approve(_) if !guest.confirmed => None,
+        JoinRequest::Poll => {
+            if let Some(welcome) = &guest.welcome {
+                return Some(JoinReply::Welcome(Box::new(welcome.clone())));
+            }
+            let Some(approved) = guest.approved.clone() else { return Some(JoinReply::Waiting) };
+            if shared.with(|_, group| group.is_current(&approved))? {
+                return Some(JoinReply::Proposed(approved));
+            }
+            // 確認のあとで名簿が変わった。もう一度確かめてもらう。
+            guest.approved = None;
+            Some(JoinReply::Waiting)
+        }
+        JoinRequest::Approve(_) if guest.approved.is_none() => None,
         JoinRequest::Approve(approved) => {
             if guest.welcome.is_none() {
                 let welcome = shared.with(|vault, group| group.finish_add(vault, &guest.card, approved, &mut OsRng))?;
@@ -466,6 +479,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use hardware_security::{InsecureSoftwareKeys, KeyProtection};
+    use protocol::passkey::software::SoftwarePasskey;
     use sync_engine::group::{join, sync, Group};
     use vault_core::sync::new_device_keys;
     use vault_core::{ItemInput, Vault};
@@ -481,16 +495,19 @@ mod tests {
         dir
     }
 
-    async fn first(dir: &std::path::Path) -> (Held, ShareNode) {
+    async fn first(dir: &std::path::Path) -> (Held, ShareNode, SoftwarePasskey) {
         let seed = random();
+        let owner = SoftwarePasskey::new(&mut OsRng);
         let (mut vault, _) = Vault::create(&dir.join("a"), InsecureSoftwareKeys, AUTO, &mut OsRng).unwrap();
         let mut item = ItemInput::default();
         (item.title, item.password) = ("site".into(), "from-a".into());
         vault.add(&item, &mut OsRng).unwrap();
-        let group = Group::create(&vault, SigningKey::from_bytes(&seed), "Mac\nStudio", &mut OsRng).unwrap();
+        let me = SigningKey::from_bytes(&seed);
+        let first = Group::draft_first(&vault, &me, vec![owner.public()], false, &mut OsRng).unwrap().authorize(&owner).unwrap();
+        let (group, _) = Group::create(&mut vault, me, "Mac\nStudio", first, &mut OsRng).unwrap();
         let held = Arc::new(Mutex::new((vault, group)));
         let node = ShareNode::spawn(Arc::clone(&held), &seed, DIRECT).await.unwrap();
-        (held, node)
+        (held, node, owner)
     }
 
     async fn pull(to: &Held, node: &ShareNode, from: &ShareNode) -> Result<usize, SyncError> {
@@ -502,7 +519,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_device_joins_over_the_network_and_syncs() {
         let dir = dir("join");
-        let (a, node_a) = first(&dir).await;
+        let (a, node_a, owner) = first(&dir).await;
         let code = node_a.start_invite();
         assert_eq!(node_a.invite_view(), Some(InviteView::Waiting));
         let seed: [u8; 32] = random();
@@ -518,9 +535,22 @@ mod tests {
         let other_card = Card::new(&SigningKey::from_bytes(&other), &keys, "thief");
         assert!(Joining::start(&code, &other, other_card, DIRECT).await.is_err());
         assert!(tokio::time::timeout(Duration::from_millis(1500), joining.finish()).await.is_err());
-        assert!(!node_a.confirm_invite("not it"));
+        let approve = |card: &Card| a.lock().unwrap().1.draft_add(card).unwrap().authorize(&owner).unwrap().into_config();
+        assert!(node_a.guest("not it").is_none());
+        assert!(!node_a.confirm_invite("not it", approve(&card)));
 
-        assert!(node_a.confirm_invite(&joining.check.clone()));
+        // 確かめたあとで名簿が変わると、確認からやり直しになる。
+        let guest = node_a.guest(&joining.check).unwrap();
+        assert!(node_a.confirm_invite(&joining.check, approve(&guest)));
+        {
+            let (vault, group) = &mut *a.lock().unwrap();
+            let change = group.draft_rekey(vault, &mut OsRng).unwrap().authorize(&owner).unwrap();
+            group.renew(vault, change, &mut OsRng).unwrap();
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(1500), joining.finish()).await.is_err());
+        assert!(matches!(node_a.invite_view(), Some(InviteView::Check { .. })));
+
+        assert!(node_a.confirm_invite(&joining.check, approve(&guest)));
         let welcome = joining.finish().await.unwrap();
         assert_eq!(node_a.take_joined()[0].name, "phone");
         let inviter = joining.inviter;
@@ -546,7 +576,8 @@ mod tests {
         // 外すと、もう取り込めない。
         {
             let (vault, group) = &mut *a.lock().unwrap();
-            group.remove(vault, &b_id, &mut OsRng).unwrap();
+            let change = group.draft_remove(vault, &[b_id], &mut OsRng).unwrap().authorize(&owner).unwrap();
+            group.renew(vault, change, &mut OsRng).unwrap();
         }
         assert_eq!(pull(&b, &node_b, &node_a).await, Err(SyncError::NotAMember));
         node_a.shutdown().await;

@@ -450,6 +450,15 @@ pub enum SyncError {
     Forked,
     #[error("the other device sent an unexpected reply")]
     UnexpectedReply,
+    /// 利用者がパスキーの確認をやめた、または時間切れ。
+    #[error("the passkey was not confirmed")]
+    PasskeyCanceled,
+    /// この端末ではパスキーを使えない、または、一覧に載っていないパスキーだった。
+    #[error("no usable passkey on this device")]
+    PasskeyUnavailable,
+    /// 確認を待つ間に、端末の一覧か鍵が変わった。やり直せばよい。
+    #[error("the device list changed in the meantime")]
+    Outdated,
 }
 
 impl From<HardwareError> for SyncError {

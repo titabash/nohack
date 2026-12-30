@@ -38,6 +38,7 @@ struct ListView: View {
                     VStack(spacing: 0) {
                         header.padding(.horizontal, 20).padding(.top, 8)
                         if model.recoveryPending { recoveryBanner.padding(.horizontal, 20).padding(.top, 14) }
+                        if syncTrouble { syncRow.padding(.horizontal, 20).padding(.top, 14) }
                         Spacer()
                         VStack(spacing: 0) {
                             VaultRing(size: 88, systemName: "key.fill")
@@ -61,6 +62,7 @@ struct ListView: View {
                             VStack(alignment: .leading, spacing: 14) {
                                 header
                                 if model.recoveryPending { recoveryBanner }
+                                if syncTrouble { syncRow }
                                 searchField
                                 chips
                             }
@@ -86,7 +88,10 @@ struct ListView: View {
                         }
                         if query.isEmpty {
                             Section {
-                                VStack(spacing: 10) { syncRow; importRow }
+                                VStack(spacing: 10) {
+                                    if !syncTrouble { syncRow }
+                                    importRow
+                                }
                                     .listRowInsets(EdgeInsets(top: 18, leading: 20, bottom: 24, trailing: 20))
                                     .listRowBackground(Color.clear).listRowSeparator(.hidden)
                             }
@@ -176,9 +181,14 @@ struct ListView: View {
         .accessibilityHint("確かめ直す")
     }
 
-    /// 一覧の下の、端末間の同期の入り口。外された・分かれたときは、ここで知らせる。
+    /// 外された・端末の一覧が変わった・同期が止まったとき。一覧のいちばん上で知らせる。
+    private var syncTrouble: Bool {
+        model.sync.state == "removed" || !model.sync.notices.isEmpty || model.sync.peers.contains(where: \.split)
+    }
+
+    /// 端末間の同期の入り口。ふだんは一覧の下、異変があるときは上に出す。
     private var syncRow: some View {
-        let trouble = model.sync.state == "removed" || model.sync.state == "forked"
+        let trouble = syncTrouble
         return Button { model.error = nil; syncing = true } label: {
             HStack(spacing: 12) {
                 IconBox(systemName: trouble ? "exclamationmark.triangle.fill" : "laptopcomputer.and.iphone", tint: trouble ? Brand.warn : Brand.muted,
@@ -186,7 +196,8 @@ struct ListView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("端末間の同期").font(.subheadline.weight(.semibold)).foregroundStyle(Brand.text)
                     Group {
-                        if trouble { Text("同期が止まっています。") }
+                        if model.sync.state != "removed" && !model.sync.notices.isEmpty { Text("端末の一覧が変わりました。確かめてください。") }
+                        else if trouble { Text("同期が止まっています。") }
                         else if model.sync.peers.isEmpty { Text("ほかの端末でも、同じ項目を開けるようにします。") }
                         else { Text("\(model.sync.peers.count) 台と同期しています。") }
                     }
@@ -459,6 +470,7 @@ struct EditView: View {
                     } message: { Text("削除すると、このパスキーでのログインはできなくなります。") }
                 }
                 Section { TextEditor(text: $draft.notes).frame(minHeight: 80).scrollContentBackground(.hidden) } header: { FormHeader(text: "メモ") }
+                if let item, !draft.shared { PastValuesSection(itemId: item.id) }
                 if item != nil {
                     Section {
                         Button("この項目を削除", role: .destructive) { confirmDelete = true }.frame(maxWidth: .infinity)
@@ -691,6 +703,47 @@ struct OtpAuthLabel {
         } else {
             issuer = queryIssuer
             account = label
+        }
+    }
+}
+
+/// 編集画面の「以前の値」。2 台で別々に変えて、採用されなかったパスワードなどもここから取り出せる。
+private struct PastValuesSection: View {
+    @EnvironmentObject var model: AppModel
+    let itemId: String
+    @State private var values: [PastValue]?
+    @State private var shown: Set<Int> = []
+
+    var body: some View {
+        Section {
+            if let values {
+                if values.isEmpty { Text("以前の値はありません。").font(.footnote).foregroundStyle(Brand.muted) }
+                ForEach(Array(values.enumerated()), id: \.offset) { index, past in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: "\(label(past.field)) · \(Date(timeIntervalSince1970: TimeInterval(past.at)).formatted(date: .abbreviated, time: .shortened))")
+                            .font(.footnote).foregroundStyle(Brand.muted)
+                        HStack {
+                            Text(verbatim: shown.contains(index) ? past.value : "••••••••").font(.system(.body, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button(shown.contains(index) ? "隠す" : "表示") { shown.formSymmetricDifference([index]) }
+                                .buttonStyle(.borderless).foregroundStyle(Brand.brandText)
+                            Button("コピー") { model.copy(past.value, label: label(past.field)) }
+                                .buttonStyle(.borderless).foregroundStyle(Brand.brandText)
+                        }
+                    }
+                }
+            } else {
+                Button("以前の値を見る") { Task { values = await model.itemHistory(itemId) } }.foregroundStyle(Brand.brandText).disabled(model.busy)
+            }
+        } header: { FormHeader(text: "以前の値") }
+    }
+
+    private func label(_ field: String) -> String {
+        switch field {
+        case "password": String(localized: "パスワード")
+        case "totp": String(localized: "2 段階認証のセットアップキー")
+        case "notes": String(localized: "メモ")
+        default: String(localized: "ユーザー名")
         }
     }
 }

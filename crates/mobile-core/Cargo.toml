@@ -46,6 +46,8 @@ thiserror.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+protocol = { workspace = true, features = ["insecure-software-passkeys"] }
+sync-engine = { workspace = true, features = ["insecure-software-passkeys"] }
 hardware-security = { workspace = true, features = ["insecure-software-keys"] }
 
 # iOS のシミュレーターには Secure Enclave がない。画面の確認のためだけに、ソフトウェア鍵を使う。

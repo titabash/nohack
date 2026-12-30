@@ -21,4 +21,6 @@ ed25519-dalek.workspace = true
 [dev-dependencies]
 hardware-security = { workspace = true, features = ["insecure-software-keys"] }
 policy-engine.workspace = true
+protocol = { workspace = true, features = ["insecure-software-passkeys"] }
+sync-engine = { workspace = true, features = ["insecure-software-passkeys"] }
 storage.workspace = true

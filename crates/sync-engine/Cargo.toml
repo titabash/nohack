@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# ソフトウェアのパスキーを、確認の相手として使う。テストだけで使う。
+insecure-software-passkeys = ["protocol/insecure-software-passkeys"]
+
 [dependencies]
 protocol.workspace = true
 crypto-core.workspace = true
@@ -25,4 +29,5 @@ curve25519-dalek.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+protocol = { workspace = true, features = ["insecure-software-passkeys"] }
 hardware-security = { workspace = true, features = ["insecure-software-keys"] }

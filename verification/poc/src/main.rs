@@ -14,6 +14,7 @@ use ed25519_dalek::SigningKey;
 use hardware_security::{HardwareKeyProvider, KeyProtection, KeyPurpose};
 use license::{Expectation, LicenseClaims, LicenseError, LicenseStatus};
 use policy_engine::{Denial, Grant, PeerAuthorizer};
+use protocol::passkey::{challenge, software::SoftwarePasskey};
 use protocol::{approve, ConfigTracker, Member, MembershipConfig, MembershipError, SignedConfig};
 use rand_core::OsRng;
 use recovery_engine::{reconstruct, wrap_dek, RecoveryError, RecoverySecret, RecoveryShare};
@@ -153,6 +154,12 @@ fn read(
         .map_err(|_| ReadError::Open)
 }
 
+/// 一覧の変更を承認するパスキー（実証用のソフトウェア実装）。
+fn passkey() -> &'static SoftwarePasskey {
+    static PASSKEY: std::sync::OnceLock<SoftwarePasskey> = std::sync::OnceLock::new();
+    PASSKEY.get_or_init(|| SoftwarePasskey::new(&mut OsRng))
+}
+
 fn config(generation: u64, prev: Option<&MembershipConfig>, devices: &[&Device], key_epoch: u64, group: &GroupPublic) -> MembershipConfig {
     let mut members: Vec<Member> = devices.iter().map(|d| d.member()).collect();
     members.sort_by(|a, b| a.device_id.cmp(&b.device_id));
@@ -161,6 +168,7 @@ fn config(generation: u64, prev: Option<&MembershipConfig>, devices: &[&Device],
         generation,
         prev_hash: prev.map_or([0; 32], MembershipConfig::hash),
         members,
+        passkeys: vec![passkey().public()],
         approval_threshold: 2,
         key_epoch,
         group_public_key: group.public_key.compress().to_bytes(),
@@ -169,7 +177,8 @@ fn config(generation: u64, prev: Option<&MembershipConfig>, devices: &[&Device],
 
 fn sign(config: MembershipConfig, signers: &[&Device]) -> SignedConfig {
     let approvals = signers.iter().map(|d| approve(&config, d.name, &d.signing)).collect();
-    SignedConfig { config, approvals }
+    let proof = Some(passkey().sign(&challenge(&config.hash())));
+    SignedConfig { config, approvals, proof }
 }
 
 fn main() -> ExitCode {

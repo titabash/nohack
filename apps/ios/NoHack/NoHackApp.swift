@@ -12,6 +12,7 @@ struct NoHackApp: App {
     init() {
         // コアの知らせ（失敗の文など）を、画面と同じ言語にする。
         setLanguage(tag: AppLanguage.tag)
+        installPlatformPasskeys(passkeys: OSPasskeys())
         #if DEBUG
         if CommandLine.arguments.contains("-nohack-dumplog") { let dir = VaultLocation.dataDirectory(); let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []; let exists = (try? MobileVault(dataDir: dir.path).status().exists).map { String($0) } ?? "?"; print("AUTOFILLLOG-BEGIN\nvault dir=\(dir.lastPathComponent) exists=\(exists) files=\(files)\n" + AutofillLog.read() + "AUTOFILLLOG-END"); fflush(stdout) }
         // 検証用: 起動引数で、Mac のペアリングコードを渡す（シミュレーターにはカメラがない）。

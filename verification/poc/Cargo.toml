@@ -9,7 +9,7 @@ publish.workspace = true
 crypto-core.workspace = true
 threshold.workspace = true
 recovery-engine.workspace = true
-protocol.workspace = true
+protocol = { workspace = true, features = ["insecure-software-passkeys"] }
 policy-engine.workspace = true
 license.workspace = true
 hardware-security.workspace = true

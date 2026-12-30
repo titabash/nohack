@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use device_sync::{Engine, Group, InviteView, Join, Peer, Shared, SyncError};
+use device_sync::{Engine, Group, InviteView, Join, Notice, PasskeyPrompt, PasskeyView, Peer, Shared, SyncError};
 use hardware_security::PlatformKeys;
 use i18n::tr;
 use recovery_engine::placement::{self, ShareStore};
@@ -59,8 +59,58 @@ fn failure(e: SyncError) -> String {
         .into(),
         SyncError::Hardware => platform::key_store_unavailable(),
         SyncError::InvalidRoster => tr!("この端末は加えられません（既に加わっているか、上限の 16 台に達しています）。", "This device can't be added. It's already in the list, or you've reached the limit of 16.").into(),
+        SyncError::PasskeyCanceled => tr!("パスキーの確認が終わらなかったので、何も変えていません。", "The passkey check wasn't finished, so nothing was changed.").into(),
+        SyncError::PasskeyUnavailable if !device_sync::passkeys_ready() => tr!(
+            "この版の NoHack では、まだパスキーを使えないので、端末の一覧を変えられません。",
+            "This version of NoHack can't use passkeys yet, so the device list can't be changed."
+        )
+        .into(),
+        SyncError::PasskeyUnavailable => tr!(
+            "パスキーを使えませんでした。登録済みのパスキーか確かめて、もう一度お試しください。",
+            "Couldn't use the passkey. Check that it's one you registered, then try again."
+        )
+        .into(),
+        SyncError::Outdated => tr!(
+            "確認している間に、端末の一覧が変わりました。一覧を見直して、もう一度お試しください。",
+            "Your device list changed in the meantime. Check the list, then try again."
+        )
+        .into(),
         _ => tr!("処理に失敗しました。もう一度お試しください。", "Something went wrong. Please try again.").into(),
     }
+}
+
+/// OS のパスキーの画面。
+#[cfg(not(test))]
+fn prompt() -> impl PasskeyPrompt {
+    use device_sync::{Authenticator, DevicePrompt, PasskeyProof, RP_ID};
+
+    fn failure(e: os_passkey::Error) -> SyncError {
+        match e {
+            os_passkey::Error::Cancelled => SyncError::PasskeyCanceled,
+            os_passkey::Error::Unavailable => SyncError::PasskeyUnavailable,
+        }
+    }
+
+    struct Os;
+    impl Authenticator for Os {
+        fn make(&self, user_id: &[u8], challenge: &[u8], existing: &[&[u8]]) -> Result<Vec<u8>, SyncError> {
+            os_passkey::create(&os_passkey::NewPasskey { rp_id: RP_ID, name: "NoHack", user_id, challenge, existing: existing.to_vec() }).map_err(failure)
+        }
+
+        fn ask(&self, challenge: &[u8], allowed: &[&[u8]]) -> Result<PasskeyProof, SyncError> {
+            let s = os_passkey::sign(RP_ID, challenge, allowed).map_err(failure)?;
+            Ok(PasskeyProof { credential_id: s.credential_id, authenticator_data: s.authenticator_data, client_data: s.client_data, signature: s.signature })
+        }
+    }
+    DevicePrompt(Os)
+}
+
+/// テストでは、同じ利用者のパスキーを、どの端末でも使う。
+#[cfg(test)]
+fn prompt() -> impl PasskeyPrompt {
+    use protocol::passkey::software::SoftwarePasskey;
+    static OWNER: std::sync::OnceLock<SoftwarePasskey> = std::sync::OnceLock::new();
+    OWNER.get_or_init(|| SoftwarePasskey::new(&mut rand_core::OsRng)).clone()
 }
 
 fn seed(state: &AppState) -> Result<Option<[u8; 32]>, String> {
@@ -81,7 +131,7 @@ fn guard_mode(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-/// 鍵を渡す・端末を外す前の本人確認。
+/// 新しいパスキーで同期を始める・やり直す前の本人確認（登録済みのパスキーを使うときは、それが本人確認を兼ねる）。
 fn verify_user(state: &AppState, reason: &str) -> Result<(), String> {
     let mut vault = Vault::open(&state.vault_path, provider()?).map_err(crate::message)?;
     vault.unlock(reason).map_err(crate::message)?;
@@ -155,7 +205,7 @@ pub fn forget(state: &AppState) {
 pub fn rekey(state: &AppState) -> Option<Result<Vec<Zeroizing<String>>, String>> {
     state.inner.lock().unwrap_or_else(|e| e.into_inner()).group.as_ref()?;
     let engine = state.engine()?;
-    Some(engine.renew(None).map(|r| r.shares).map_err(failure))
+    Some(engine.renew(&[], &prompt()).map(|r| r.shares).map_err(failure))
 }
 
 /// 項目や名簿が変わったことを、ほかの端末に知らせる（裏で）。
@@ -203,7 +253,7 @@ pub fn watch(state: &AppState, last: &mut Option<Instant>) {
     let ready = {
         let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.vault.as_ref().is_some_and(DeviceVault::is_unlocked)
-            && inner.group.as_ref().is_some_and(|g| g.is_member() && !g.is_forked() && !g.peers().is_empty())
+            && inner.group.as_ref().is_some_and(|g| g.is_member() && !g.peers().is_empty())
     };
     let Some(engine) = state.engine().filter(|_| ready) else {
         std::thread::sleep(Duration::from_secs(1));
@@ -229,10 +279,17 @@ pub struct InviteStatus {
 
 #[derive(Serialize)]
 pub struct SyncStatus {
-    /// "off"（この端末だけ）| "on" | "removed"（外された）| "forked"（名簿が分かれた）
+    /// "off"（この端末だけ）| "on" | "removed"（外された）
     state: &'static str,
     peers: Vec<Peer>,
     invite: Option<InviteStatus>,
+    notices: Vec<Notice>,
+    /// 端末の一覧を変えられるパスキー。同期を始めていなければ空。
+    passkeys: Vec<PasskeyView>,
+    /// パスキーを 1 つ失っても困らないか。
+    passkeys_safe: bool,
+    /// この版でパスキーを使えるか。
+    passkeys_ready: bool,
     /// 復旧の備えを、この端末が受け持っているか。
     recovery_here: bool,
 }
@@ -240,15 +297,17 @@ pub struct SyncStatus {
 /// 画面が定期的に呼ぶ。「操作」には数えない。
 #[tauri::command(async)]
 pub fn sync_status(state: State<'_, AppState>) -> SyncStatus {
-    let name = {
+    let (name, notices, passkeys, passkeys_safe) = {
         let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match inner.group.as_ref() {
+        let name = match inner.group.as_ref() {
             None => "off",
-            Some(g) if g.is_forked() => "forked",
             Some(g) if !g.is_member() => "removed",
             Some(g) if g.peers().is_empty() => "off",
             Some(_) => "on",
-        }
+        };
+        let group = inner.group.as_ref();
+        let passkeys = group.map(device_sync::passkeys).unwrap_or_default();
+        (name, group.map(device_sync::notices).unwrap_or_default(), passkeys, group.is_none_or(Group::passkeys_are_safe))
     };
     let engine = state.engine();
     let invite = engine.as_ref().and_then(|e| e.invite_view()).map(|view| {
@@ -261,10 +320,10 @@ pub fn sync_status(state: State<'_, AppState>) -> SyncStatus {
         }
     });
     let peers = if name == "on" { engine.map(|e| e.peers()).unwrap_or_default() } else { Vec::new() };
-    SyncStatus { state: name, peers, invite, recovery_here: crate::placed_summary(&state).is_some() }
+    SyncStatus { state: name, peers, invite, notices, passkeys, passkeys_safe, passkeys_ready: cfg!(test) || device_sync::passkeys_ready(), recovery_here: crate::placed_summary(&state).is_some() }
 }
 
-/// 端末を足すためのコードを出す。
+/// 端末を足すためのコードを出す。初めてなら、先にパスキーを作ってもらう。
 #[tauri::command(async)]
 pub fn sync_invite(state: State<'_, AppState>) -> Result<PairingOffer, String> {
     drop(state.lock());
@@ -276,25 +335,42 @@ pub fn sync_invite(state: State<'_, AppState>) -> Result<PairingOffer, String> {
         Some(seed) => Zeroizing::new(seed),
         None => new_seed(&state)?,
     };
-    {
-        let mut inner = state.lock();
-        let Inner { vault, group, .. } = &mut *inner;
-        let vault = vault.as_ref().ok_or("locked")?;
-        if group.is_none() {
-            *group = Some(device_sync::open_group(vault, &seed, &crate::approver::computer_name()).map_err(failure)?);
-        }
+    if state.lock().group.is_none() {
+        verify_user(&state, tr!("端末間の同期を始める", "start syncing across devices"))?;
+        start_over_with(&state, &seed, None, false)?;
     }
     let code = start_engine(&state, &seed)?.start_invite();
     Ok(PairingOffer { qr_svg: link::qr_svg(&code), code })
 }
 
-/// 6 桁が相手の画面と同じだと、利用者が確かめた。本人確認をしてから、鍵を渡す。
+/// この端末を 1 台目として、名簿を作る。`passkeys` がなければ、新しいパスキーを作ってもらう。
+/// `renew` なら鍵も作り直し、新しい復旧断片を返す。利用者を待つ間は、Vault も前の名簿もそのまま。
+fn start_over_with(state: &AppState, seed: &[u8; 32], passkeys: Option<Vec<device_sync::Passkey>>, renew: bool) -> Result<Vec<Zeroizing<String>>, String> {
+    let prompt = prompt();
+    let passkeys = match passkeys {
+        Some(passkeys) => passkeys,
+        None => vec![prompt.create(&[]).map_err(failure)?],
+    };
+    let draft = {
+        let inner = state.lock();
+        device_sync::draft_first(inner.vault.as_ref().ok_or("locked")?, seed, passkeys, renew).map_err(failure)?
+    };
+    let first = draft.authorize(&prompt).map_err(failure)?;
+    stop_engine(state);
+    let mut inner = state.lock();
+    let Inner { vault, group, .. } = &mut *inner;
+    let vault = vault.as_mut().ok_or("locked")?;
+    let (fresh, renewed) = device_sync::create_group(vault, seed, &crate::approver::computer_name(), first).map_err(failure)?;
+    *group = Some(fresh);
+    Ok(renewed.map(|r| r.shares).unwrap_or_default())
+}
+
+/// 6 桁が相手の画面と同じだと、利用者が確かめた。パスキーで承認してもらってから、鍵を渡す。
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn sync_invite_confirm(state: State<'_, AppState>, code: String) -> Result<(), String> {
     drop(state.lock());
     let engine = state.engine().ok_or("locked")?;
-    verify_user(&state, tr!("新しい端末に Vault の鍵を渡す", "share your vault with the new device"))?;
-    if engine.confirm_invite(&code) {
+    if engine.confirm_invite(&code, &prompt()).map_err(failure)? {
         Ok(())
     } else {
         Err(failure(SyncError::NotAMember))
@@ -308,15 +384,14 @@ pub fn sync_invite_cancel(state: State<'_, AppState>) {
     }
 }
 
-/// 端末を外し、鍵を全て作り直して、復旧断片を預け直す。
+/// 端末を外し、鍵を全て作り直して、復旧断片を預け直す。パスキーを求める。
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn sync_remove(state: State<'_, AppState>, id: String) -> Result<RecoveryInfo, String> {
+pub fn sync_remove(state: State<'_, AppState>, ids: Vec<String>) -> Result<RecoveryInfo, String> {
     drop(state.lock());
     let engine = state.engine().ok_or("locked")?;
-    verify_user(&state, tr!("端末を外して鍵を作り直す", "remove the device and make new keys"))?;
     // 相手の新しい変更を、先に取り込んでおく。つながらなくても続ける（失くした端末のことが多い）。
     let _ = pull(&state);
-    let renewed = engine.renew(Some(&id)).map_err(failure)?;
+    let renewed = engine.renew(&ids, &prompt()).map_err(failure)?;
     if !renewed.skipped.is_empty() {
         eprintln!("{} items could not be moved to the new keys", renewed.skipped.len());
     }
@@ -324,6 +399,35 @@ pub fn sync_remove(state: State<'_, AppState>, id: String) -> Result<RecoveryInf
     let info = crate::place_shares(&state, &vault_id, renewed.shares)?;
     crate::backup_now(&state);
     Ok(info)
+}
+
+/// パスキーを足す。
+#[tauri::command(async)]
+pub fn sync_passkey_add(state: State<'_, AppState>) -> Result<(), String> {
+    drop(state.lock());
+    state.engine().ok_or("locked")?.add_passkey(&prompt()).map_err(failure)?;
+    announce(&state);
+    Ok(())
+}
+
+/// パスキーを外す。最後の 1 つは外せない。
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn sync_passkey_remove(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    drop(state.lock());
+    state.engine().ok_or("locked")?.remove_passkey(&id, &prompt()).map_err(failure)?;
+    announce(&state);
+    Ok(())
+}
+
+/// 「ほかの端末が端末を足した・外した」という知らせを、利用者が確かめた。
+#[tauri::command(async)]
+pub fn sync_notices_seen(state: State<'_, AppState>) -> Result<(), String> {
+    let mut inner = state.lock();
+    let Inner { vault, group, .. } = &mut *inner;
+    match (vault.as_ref(), group.as_mut()) {
+        (Some(vault), Some(group)) => group.clear_notices(vault.store()).map_err(failure),
+        _ => Ok(()),
+    }
 }
 
 /// 今すぐ取り込む。
@@ -382,26 +486,21 @@ pub fn sync_join_cancel(state: State<'_, AppState>) {
     *state.joining.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// 名簿が分かれたとき: この端末を正しいものとして、名簿と鍵を作り直す。ほかの端末は足し直す。
-#[tauri::command(async)]
-pub fn sync_reset(state: State<'_, AppState>) -> Result<RecoveryInfo, String> {
+/// 名簿が分かれたとき、別の端末に勝手に外されたとき: この端末を正しいものとして、名簿と鍵を作り直す。ほかの端末は足し直す。
+/// `new_passkey` は、登録済みのパスキーを全て失ったとき。新しいパスキーでやり直す。
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn sync_reset(state: State<'_, AppState>, new_passkey: bool) -> Result<RecoveryInfo, String> {
     drop(state.lock());
     if !state.user_present() {
         return Err("locked".into());
     }
     verify_user(&state, tr!("端末の一覧と鍵を作り直す", "reset your device list and keys"))?;
     let seed = seed(&state)?.ok_or("locked")?;
-    forget(&state);
-    let shares = {
-        let mut inner = state.lock();
-        let Inner { vault, group, .. } = &mut *inner;
-        let vault = vault.as_mut().ok_or("locked")?;
-        let mut fresh = device_sync::open_group(vault, &seed, &crate::approver::computer_name()).map_err(failure)?;
-        let (shares, _) = fresh.rekey(vault, &mut rand_core::OsRng).map_err(failure)?;
-        *group = Some(fresh);
-        shares
-    };
+    let passkeys = state.lock().group.as_ref().filter(|_| !new_passkey).map(|g| g.passkeys().to_vec());
+    let shares = start_over_with(&state, &seed, passkeys, true);
+    // 失敗しても、前の名簿で続ける。
     start_engine(&state, &seed)?;
+    let shares = shares?;
     let vault_id = crate::with_vault(&state, |v| Ok(v.vault_id().to_owned()))?;
     let info = crate::place_shares(&state, &vault_id, shares)?;
     crate::backup_now(&state);
