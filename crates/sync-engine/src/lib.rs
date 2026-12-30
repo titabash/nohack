@@ -459,6 +459,15 @@ pub enum SyncError {
     /// 確認を待つ間に、端末の一覧か鍵が変わった。やり直せばよい。
     #[error("the device list changed in the meantime")]
     Outdated,
+    /// 中央の郵便受けにつながらない、または、応答が正しくない。
+    #[error("the mailbox could not be reached")]
+    MailboxUnreachable,
+    /// 郵便受けが一杯。鍵を作り直すと、新しい郵便受けに移る。
+    #[error("the mailbox is full")]
+    MailboxFull,
+    /// 長い間、郵便受けを確かめていない。外された端末と、知らずにやり取りしないように止める。
+    #[error("the mailbox has not been checked for too long")]
+    MailboxStale,
 }
 
 impl From<HardwareError> for SyncError {

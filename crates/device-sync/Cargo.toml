@@ -7,20 +7,23 @@ publish.workspace = true
 
 [dependencies]
 ciborium.workspace = true
+cloud-http.workspace = true
 ed25519-dalek.workspace = true
 hardware-security.workspace = true
 hex.workspace = true
+mailbox-protocol.workspace = true
 p2p-transport.workspace = true
 protocol.workspace = true
 rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sync-engine.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread"] }
 vault-core.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+mailbox = { path = "../../services/mailbox" }
 hardware-security = { workspace = true, features = ["insecure-software-keys"] }
 protocol = { workspace = true, features = ["insecure-software-passkeys"] }
 sync-engine = { workspace = true, features = ["insecure-software-passkeys"] }

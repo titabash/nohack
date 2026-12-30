@@ -22,6 +22,7 @@ ciborium.workspace = true
 thiserror.workspace = true
 rand_core.workspace = true
 hex.workspace = true
+mailbox-protocol.workspace = true
 storage.workspace = true
 vault-core.workspace = true
 recovery-engine.workspace = true
@@ -29,5 +30,6 @@ curve25519-dalek.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+mailbox = { path = "../../services/mailbox" }
 protocol = { workspace = true, features = ["insecure-software-passkeys"] }
 hardware-security = { workspace = true, features = ["insecure-software-keys"] }

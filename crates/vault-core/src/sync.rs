@@ -118,6 +118,11 @@ impl NextKeys {
     pub fn vault_public(&self) -> [u8; 32] {
         self.header.vault_public.compress().to_bytes()
     }
+
+    /// 残す端末に渡す分を、使い始める前に作る。
+    pub fn grant(&self, to: &HybridPublic, context: &[u8], rng: &mut (impl RngCore + CryptoRng)) -> Result<Grant, VaultError> {
+        Rekeyed { header: &self.header, secret: &self.secret }.grant(to, context, rng)
+    }
 }
 
 /// [`Vault::rekey`] の結果。

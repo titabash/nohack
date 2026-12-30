@@ -2122,6 +2122,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         sync::sync_invite_confirm,
         sync::sync_invite_cancel,
         sync::sync_remove,
+        sync::sync_mailbox,
         sync::sync_passkey_add,
         sync::sync_passkey_remove,
         sync::sync_notices_seen,
@@ -3534,6 +3535,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// NoHack のクラウドを通した同期を、手元で動かしたサーバーと画面のコマンドで通す。
+    fn sync_through_the_cloud(root: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(root);
+        std::fs::create_dir_all(root).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let room = Arc::new(mailbox::Mailroom::open(Some(&root.join("mailbox.db"))).unwrap());
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        *sync::TEST_MAILBOX.lock().unwrap() = Some(format!("http://{}", listener.local_addr().unwrap()));
+        rt.spawn(mailbox::serve(listener, room));
+        let (mac, w) = device(&root.join("mac"));
+        let (pc, p) = device(&root.join("pc"));
+        let save = |w: &WebviewWindow<MockRuntime>, title: &str| call::<()>(w, "save_item", json!({ "id": null, "form": { "title": title, "username": "u", "url": "https://a.example", "password": "pw", "notes": "" } })).unwrap();
+        let state = |w: &WebviewWindow<MockRuntime>| call::<Value>(w, "sync_status", json!({})).unwrap()["mailbox"].clone();
+        call::<Value>(&w, "create_vault", json!({})).unwrap();
+        save(&w, "one");
+        let offer: Value = call(&w, "sync_invite", json!({})).unwrap();
+        let seen: Value = call(&p, "sync_join_start", json!({ "code": offer["code"] })).unwrap();
+        call::<()>(&w, "sync_invite_confirm", json!({ "code": seen["code"] })).unwrap();
+        call::<()>(&p, "sync_join_finish", json!({})).unwrap();
+        assert_eq!((state(&w), state(&p)), (json!("on"), json!("on")), "used by default when the build has a server");
+        // 相手につながらなくても届く。
+        save(&p, "two");
+        call::<usize>(&p, "sync_pull", json!({})).unwrap();
+        pc.state::<AppState>().engine().unwrap().stop();
+        call::<usize>(&w, "sync_pull", json!({})).unwrap();
+        assert_eq!(call::<Vec<Value>>(&w, "list_items", json!({})).unwrap().len(), 2);
+        // やめると、クラウドを通して相手にも伝わる。
+        call::<()>(&w, "sync_mailbox", json!({ "on": false })).unwrap();
+        call::<usize>(&p, "sync_pull", json!({})).unwrap();
+        assert_eq!((state(&w), state(&p)), (json!("off"), json!("off")));
+        mac.state::<AppState>().engine().unwrap().stop();
+        *sync::TEST_MAILBOX.lock().unwrap() = None;
+        rt.shutdown_background();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// どの端末でも単独で開ける同期: 足す → 同期 → 外す、を画面のコマンドで通す。
     #[test]
     fn devices_sync_and_open_alone_through_the_ui_commands() {
@@ -3618,6 +3655,8 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&root);
+        // サーバーの住所はアプリ全体で 1 つなので、同じテストの中で続けて確かめる。
+        sync_through_the_cloud(&root.with_extension("cloud"));
     }
 
     /// 利用者のクラウドに見立てたフォルダ（提供元から中身が見える種類）。

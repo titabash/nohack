@@ -118,6 +118,12 @@ struct DeviceSyncView: View {
                 Button { Task { await model.syncNoticesSeen() } } label: { Text("心当たりがある") }.buttonStyle(SecondaryButtonStyle()).disabled(model.busy)
             }
         }
+        if sync.mailboxDoubt {
+            VStack(alignment: .leading, spacing: 10) {
+                NoticeRow(text: String(localized: "クラウドか、ほかの端末のどれかが、正しくないデータを送ってきました。偽の項目は取り込んでいません。失くした端末や、心当たりのない端末があれば、外してください。"))
+                Button { Task { await model.syncNoticesSeen() } } label: { Text("確かめた") }.buttonStyle(SecondaryButtonStyle()).disabled(model.busy)
+            }
+        }
         if sync.peers.contains(where: \.split) {
             VStack(alignment: .leading, spacing: 10) {
                 NoticeRow(text: String(localized: "端末の一覧が食い違ったので、一部の端末との同期を止めました。この端末の一覧が正しければ、その端末を外して加え直してください。心当たりがなければ、外したままにしてください。"))
@@ -132,6 +138,34 @@ struct DeviceSyncView: View {
         case (true, false): String(localized: "「\(notice.by)」がパスキーを外しました。")
         case (false, true): String(localized: "「\(notice.by)」が「\(notice.name)」を加えました。")
         case (false, false): String(localized: "「\(notice.by)」が「\(notice.name)」を外しました。")
+        }
+    }
+
+    private var mailboxText: String {
+        switch sync.mailbox {
+        case "on": String(localized: "使っています")
+        case "stale": String(localized: "7 日以上つながっていないので、同期を止めています")
+        case "full": String(localized: "一杯です。復旧の設定で鍵を作り直すと空になります")
+        default: String(localized: "使っていません")
+        }
+    }
+
+    /// NoHack のクラウド（暗号化した変更を預かる場所）を使うか。
+    private var mailbox: some View {
+        VaultSection(footer: "暗号化した変更を預けるので、相手の端末が開いていなくても届きます。NoHack には、中身も、誰のものかも分かりません。") {
+            HStack(spacing: 12) {
+                IconBox(systemName: "cloud.fill", size: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("NoHack のクラウド").font(.subheadline.weight(.semibold)).foregroundStyle(Brand.text)
+                    Text(mailboxText).font(.footnote).foregroundStyle(sync.mailbox == "stale" || sync.mailbox == "full" ? Brand.danger : Brand.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Button(sync.mailbox == "off" ? "使う" : "使わない") { Task { await model.useMailbox(sync.mailbox == "off") } }
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(Brand.brandText)
+                    .frame(minWidth: 44, minHeight: 44).disabled(model.busy)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 8)
         }
     }
 
@@ -171,7 +205,7 @@ struct DeviceSyncView: View {
     @ViewBuilder
     private var devices: some View {
         warnings
-        VaultSection(footer: "項目は暗号化したまま、端末どうしで直接やり取りします。どの端末も単独で開けます。") {
+        VaultSection(footer: "項目は暗号化したままやり取りします。どの端末も単独で開けます。") {
             if sync.peers.isEmpty {
                 Text("まだ、この iPhone だけです。").font(.subheadline).foregroundStyle(Brand.muted).padding(16)
             }
@@ -205,7 +239,10 @@ struct DeviceSyncView: View {
             Button { Task { code = await model.startInvite() } } label: { Label("端末を加える", systemImage: "plus") }
                 .buttonStyle(PrimaryButtonStyle()).disabled(model.busy)
         }
-        if !sync.passkeys.isEmpty { passkeys }
+        if !sync.passkeys.isEmpty {
+            if sync.mailboxReady || sync.mailbox != "off" { mailbox }
+            passkeys
+        }
     }
 
     @ViewBuilder
@@ -234,6 +271,7 @@ struct DeviceSyncView: View {
                 QRCodeView(text: code)
                 StepRow(number: 1, text: "加える端末で NoHack を開き、「使っている端末とつなぐ」を選ぶ")
                 StepRow(number: 2, text: "この QR を読み取る（パソコンでは、コードを貼り付ける）")
+                if sync.mailbox != "off" { Text("2 台を同じ Wi-Fi につないでください。").font(.footnote).foregroundStyle(Brand.muted) }
                 Button { model.copy(code, label: String(localized: "コード"), clearAfter: 120) } label: { Label("コードをコピー", systemImage: "doc.on.doc") }
                     .buttonStyle(SecondaryButtonStyle())
                 ShareLink(item: code) { Label("コードを送る", systemImage: "square.and.arrow.up") }.buttonStyle(SecondaryButtonStyle())

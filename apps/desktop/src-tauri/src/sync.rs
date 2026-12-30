@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use device_sync::{Engine, Group, InviteView, Join, Notice, PasskeyPrompt, PasskeyView, Peer, Shared, SyncError};
+use device_sync::{Engine, Group, InviteView, Join, MailboxState, Notice, PasskeyPrompt, PasskeyView, Peer, Shared, SyncError};
 use hardware_security::PlatformKeys;
 use i18n::tr;
 use recovery_engine::placement::{self, ShareStore};
@@ -42,8 +42,8 @@ fn failure(e: SyncError) -> String {
         SyncError::Locked => "locked".into(),
         SyncError::NotFound => tr!("コードの形式が正しくありません。もう一度コピーして貼り付けてください。", "That code isn't valid. Copy and paste it again.").into(),
         SyncError::Unreachable(_) => tr!(
-            "相手の端末に接続できませんでした。相手の端末で NoHack を開いたまま、もう一度お試しください。",
-            "Couldn't reach the other device. Keep NoHack open there and try again."
+            "相手の端末に接続できませんでした。2 台を同じ Wi-Fi につなぎ、相手の端末で NoHack を開いたまま、もう一度お試しください。",
+            "Couldn't reach the other device. Put both devices on the same Wi-Fi, keep NoHack open there, and try again."
         )
         .into(),
         SyncError::NotAMember => tr!(
@@ -73,6 +73,16 @@ fn failure(e: SyncError) -> String {
         SyncError::Outdated => tr!(
             "確認している間に、端末の一覧が変わりました。一覧を見直して、もう一度お試しください。",
             "Your device list changed in the meantime. Check the list, then try again."
+        )
+        .into(),
+        SyncError::MailboxUnreachable => tr!(
+            "NoHack のクラウドにつながりませんでした。インターネットの接続を確かめて、もう一度お試しください。",
+            "Couldn't reach the NoHack cloud. Check your internet connection, then try again."
+        )
+        .into(),
+        SyncError::MailboxFull => tr!(
+            "NoHack のクラウドの置き場所が一杯です。復旧の設定で鍵を作り直すと、空の置き場所に移ります。",
+            "Your NoHack cloud space is full. Make new keys in the recovery settings to move to an empty one."
         )
         .into(),
         _ => tr!("処理に失敗しました。もう一度お試しください。", "Something went wrong. Please try again.").into(),
@@ -111,6 +121,22 @@ fn prompt() -> impl PasskeyPrompt {
     use protocol::passkey::software::SoftwarePasskey;
     static OWNER: std::sync::OnceLock<SoftwarePasskey> = std::sync::OnceLock::new();
     OWNER.get_or_init(|| SoftwarePasskey::new(&mut rand_core::OsRng)).clone()
+}
+
+/// 郵便受けのサーバーの住所。設定のないビルドでは使わない。IP アドレスを隠す中継ができるまで、配布版には入れない。
+fn mailbox_origin() -> Option<String> {
+    #[cfg(test)]
+    if let Some(origin) = TEST_MAILBOX.lock().unwrap().clone() {
+        return Some(origin);
+    }
+    crate::setting("NOHACK_MAILBOX_URL", option_env!("NOHACK_MAILBOX_URL"))
+}
+
+#[cfg(test)]
+pub static TEST_MAILBOX: Mutex<Option<String>> = Mutex::new(None);
+
+fn receive_reason() -> &'static str {
+    tr!("別の端末で作り直された鍵を受け取る", "receive the new keys made on your other device")
 }
 
 fn seed(state: &AppState) -> Result<Option<[u8; 32]>, String> {
@@ -156,7 +182,7 @@ fn start_engine(state: &AppState, seed: &[u8; 32]) -> Result<Arc<DesktopEngine>,
         return Ok(Arc::clone(engine));
     }
     let dir = state.vault_path.parent().ok_or(tr!("データ置き場が見つかりません。", "Couldn't find the data folder."))?;
-    let engine = Arc::new(Engine::start(Arc::new(Lender(Arc::clone(&state.inner))), seed, state.connectivity, dir).map_err(failure)?);
+    let engine = Arc::new(Engine::start(Arc::new(Lender(Arc::clone(&state.inner))), seed, state.connectivity, device_sync::mailbox(mailbox_origin().as_deref(), receive_reason()), dir).map_err(failure)?);
     *slot = Some(Arc::clone(&engine));
     Ok(engine)
 }
@@ -233,11 +259,25 @@ fn drop_stale_shares(state: &AppState) {
     crate::custody::superseded(state);
 }
 
+/// 郵便受けを使うかが変わったら、つなぎ方を変えるために始め直す。
+fn restart_if_needed(state: &AppState, engine: &DesktopEngine) -> Result<(), String> {
+    if engine.needs_restart() {
+        if let Some(seed) = seed(state)? {
+            stop_engine(state);
+            start_engine(state, &seed)?;
+        }
+    }
+    Ok(())
+}
+
 /// 全ての相手から取り込む。取り込んだ件数を返す。
 pub fn pull(state: &AppState) -> Result<usize, String> {
     let Some(engine) = state.engine() else { return Ok(0) };
-    let reason = tr!("別の端末で作り直された鍵を受け取る", "receive the new keys made on your other device");
-    let report = engine.sync_all(reason).map_err(failure)?;
+    let report = engine.sync_all(receive_reason()).map_err(failure)?;
+    if let Some(e) = &report.mailbox {
+        eprintln!("device sync: {e}");
+    }
+    restart_if_needed(state, &engine)?;
     if report.rekeyed {
         drop_stale_shares(state);
     }
@@ -292,12 +332,18 @@ pub struct SyncStatus {
     passkeys_ready: bool,
     /// 復旧の備えを、この端末が受け持っているか。
     recovery_here: bool,
+    /// NoHack のクラウド（郵便受け）の様子。
+    mailbox: MailboxState,
+    /// クラウドか、ほかの端末が、正しくないデータを送ってきた。
+    mailbox_doubt: bool,
+    /// この版でクラウドを使えるか。
+    mailbox_ready: bool,
 }
 
 /// 画面が定期的に呼ぶ。「操作」には数えない。
 #[tauri::command(async)]
 pub fn sync_status(state: State<'_, AppState>) -> SyncStatus {
-    let (name, notices, passkeys, passkeys_safe) = {
+    let (name, notices, passkeys, passkeys_safe, (mailbox, mailbox_doubt)) = {
         let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         let name = match inner.group.as_ref() {
             None => "off",
@@ -307,7 +353,8 @@ pub fn sync_status(state: State<'_, AppState>) -> SyncStatus {
         };
         let group = inner.group.as_ref();
         let passkeys = group.map(device_sync::passkeys).unwrap_or_default();
-        (name, group.map(device_sync::notices).unwrap_or_default(), passkeys, group.is_none_or(Group::passkeys_are_safe))
+        let mailbox = inner.vault.as_ref().zip(group).map_or((MailboxState::Off, false), |(v, g)| device_sync::mailbox_state(v, g));
+        (name, group.map(device_sync::notices).unwrap_or_default(), passkeys, group.is_none_or(Group::passkeys_are_safe), mailbox)
     };
     let engine = state.engine();
     let invite = engine.as_ref().and_then(|e| e.invite_view()).map(|view| {
@@ -320,7 +367,7 @@ pub fn sync_status(state: State<'_, AppState>) -> SyncStatus {
         }
     });
     let peers = if name == "on" { engine.map(|e| e.peers()).unwrap_or_default() } else { Vec::new() };
-    SyncStatus { state: name, peers, invite, notices, passkeys, passkeys_safe, passkeys_ready: cfg!(test) || device_sync::passkeys_ready(), recovery_here: crate::placed_summary(&state).is_some() }
+    SyncStatus { state: name, peers, invite, notices, passkeys, passkeys_safe, passkeys_ready: cfg!(test) || device_sync::passkeys_ready(), recovery_here: crate::placed_summary(&state).is_some(), mailbox, mailbox_doubt, mailbox_ready: mailbox_origin().is_some() }
 }
 
 /// 端末を足すためのコードを出す。初めてなら、先にパスキーを作ってもらう。
@@ -353,7 +400,9 @@ fn start_over_with(state: &AppState, seed: &[u8; 32], passkeys: Option<Vec<devic
     };
     let draft = {
         let inner = state.lock();
-        device_sync::draft_first(inner.vault.as_ref().ok_or("locked")?, seed, passkeys, renew).map_err(failure)?
+        // 初めてなら、使えるビルドでは標準で使う。やり直すときは、前の選び方を引き継ぐ。
+        let mailbox = mailbox_origin().is_some() && inner.group.as_ref().is_none_or(Group::uses_mailbox);
+        device_sync::draft_first(inner.vault.as_ref().ok_or("locked")?, seed, passkeys, renew, mailbox).map_err(failure)?
     };
     let first = draft.authorize(&prompt).map_err(failure)?;
     stop_engine(state);
@@ -419,13 +468,29 @@ pub fn sync_passkey_remove(state: State<'_, AppState>, id: String) -> Result<(),
     Ok(())
 }
 
+/// NoHack のクラウドを使うか・やめるか。パスキーを求める。
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn sync_mailbox(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+    drop(state.lock());
+    let engine = state.engine().ok_or("locked")?;
+    if on && mailbox_origin().is_none() {
+        return Err(failure(SyncError::MailboxUnreachable));
+    }
+    engine.use_mailbox(on, &prompt()).map_err(failure)?;
+    // つなぎ方を変える前に、ほかの端末に知らせる。
+    engine.announce();
+    restart_if_needed(&state, &engine)?;
+    announce(&state);
+    Ok(())
+}
+
 /// 「ほかの端末が端末を足した・外した」という知らせを、利用者が確かめた。
 #[tauri::command(async)]
 pub fn sync_notices_seen(state: State<'_, AppState>) -> Result<(), String> {
     let mut inner = state.lock();
     let Inner { vault, group, .. } = &mut *inner;
     match (vault.as_ref(), group.as_mut()) {
-        (Some(vault), Some(group)) => group.clear_notices(vault.store()).map_err(failure),
+        (Some(vault), Some(group)) => group.clear_notices(vault.store()).and_then(|()| group.clear_mailbox_doubt(vault.store())).map_err(failure),
         _ => Ok(()),
     }
 }

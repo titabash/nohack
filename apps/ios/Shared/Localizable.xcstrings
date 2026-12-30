@@ -6144,22 +6144,6 @@
         }
       }
     },
-    "項目は暗号化したまま、端末どうしで直接やり取りします。どの端末も単独で開けます。": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Items travel between your devices encrypted. Every device can open them on its own."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "項目は暗号化したまま、端末どうしで直接やり取りします。どの端末も単独で開けます。"
-          }
-        }
-      }
-    },
     "まだ、この iPhone だけです。": {
       "localizations": {
         "en": {
@@ -7212,6 +7196,198 @@
           "stringUnit": {
             "state": "translated",
             "value": "最初に、パスキーを 1 つ作ります。端末を加えるときと外すときに使います。"
+          }
+        }
+      }
+    },
+    "2 台を同じ Wi-Fi につないでください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Put both devices on the same Wi-Fi."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2 台を同じ Wi-Fi につないでください。"
+          }
+        }
+      }
+    },
+    "7 日以上つながっていないので、同期を止めています": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not reached for over 7 days, so syncing has stopped"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "7 日以上つながっていないので、同期を止めています"
+          }
+        }
+      }
+    },
+    "NoHack のクラウド": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NoHack cloud"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "NoHack のクラウド"
+          }
+        }
+      }
+    },
+    "クラウドか、ほかの端末のどれかが、正しくないデータを送ってきました。偽の項目は取り込んでいません。失くした端末や、心当たりのない端末があれば、外してください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The cloud or one of your devices sent invalid data. No fake items were accepted. If you’ve lost a device or don’t recognize one, remove it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "クラウドか、ほかの端末のどれかが、正しくないデータを送ってきました。偽の項目は取り込んでいません。失くした端末や、心当たりのない端末があれば、外してください。"
+          }
+        }
+      }
+    },
+    "一杯です。復旧の設定で鍵を作り直すと空になります": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full. Make new keys in the recovery settings to empty it"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一杯です。復旧の設定で鍵を作り直すと空になります"
+          }
+        }
+      }
+    },
+    "使う": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn on"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使う"
+          }
+        }
+      }
+    },
+    "使っています": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使っています"
+          }
+        }
+      }
+    },
+    "使っていません": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使っていません"
+          }
+        }
+      }
+    },
+    "使わない": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn off"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使わない"
+          }
+        }
+      }
+    },
+    "暗号化した変更を預けるので、相手の端末が開いていなくても届きます。NoHack には、中身も、誰のものかも分かりません。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changes wait there encrypted, so they arrive even when your other devices are closed. NoHack can’t see what they are or whose they are."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暗号化した変更を預けるので、相手の端末が開いていなくても届きます。NoHack には、中身も、誰のものかも分かりません。"
+          }
+        }
+      }
+    },
+    "確かめた": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Got it"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確かめた"
+          }
+        }
+      }
+    },
+    "項目は暗号化したままやり取りします。どの端末も単独で開けます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Items stay encrypted as they travel. Every device opens on its own."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "項目は暗号化したままやり取りします。どの端末も単独で開けます。"
           }
         }
       }

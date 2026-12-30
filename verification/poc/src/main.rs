@@ -170,6 +170,7 @@ fn config(generation: u64, prev: Option<&MembershipConfig>, devices: &[&Device],
         members,
         passkeys: vec![passkey().public()],
         approval_threshold: 2,
+        mailbox: false,
         key_epoch,
         group_public_key: group.public_key.compress().to_bytes(),
     }

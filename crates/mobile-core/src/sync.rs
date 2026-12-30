@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use device_sync::{Engine, Group, InviteView, Join, Shared, SyncError};
+use device_sync::{Engine, Group, InviteView, Join, MailboxState, Shared, SyncError};
 use i18n::tr;
 use p2p_transport::Connectivity;
 use rand_core::OsRng;
@@ -58,8 +58,8 @@ fn failure(e: SyncError) -> MobileError {
         SyncError::Locked => return MobileError::Locked,
         SyncError::NotFound => tr!("コードの形式が正しくありません。もう一度読み取ってください。", "That code isn't valid. Scan it again."),
         SyncError::Unreachable(_) => tr!(
-            "相手の端末に接続できませんでした。相手の端末で NoHack を開いたまま、もう一度お試しください。",
-            "Couldn't reach the other device. Keep NoHack open there and try again."
+            "相手の端末に接続できませんでした。2 台を同じ Wi-Fi につなぎ、相手の端末で NoHack を開いたまま、もう一度お試しください。",
+            "Couldn't reach the other device. Put both devices on the same Wi-Fi, keep NoHack open there, and try again."
         ),
         SyncError::NotAMember => tr!("このコードは使えません。相手の端末でコードを出し直してください。", "This code can't be used. Show a new code on the other device."),
         SyncError::NotReady => tr!("時間内に確認が終わりませんでした。最初からやり直してください。", "Verification wasn't finished in time. Please start over."),
@@ -79,8 +79,25 @@ fn failure(e: SyncError) -> MobileError {
             "確認している間に、端末の一覧が変わりました。一覧を見直して、もう一度お試しください。",
             "Your device list changed in the meantime. Check the list, then try again."
         ),
+        SyncError::MailboxUnreachable => tr!(
+            "NoHack のクラウドにつながりませんでした。インターネットの接続を確かめて、もう一度お試しください。",
+            "Couldn't reach the NoHack cloud. Check your internet connection, then try again."
+        ),
+        SyncError::MailboxFull => tr!(
+            "NoHack のクラウドの置き場所が一杯です。復旧の設定で鍵を作り直すと、空の置き場所に移ります。",
+            "Your NoHack cloud space is full. Make new keys in the recovery settings to move to an empty one."
+        ),
         _ => tr!("処理に失敗しました。もう一度お試しください。", "Something went wrong. Please try again."),
     })
+}
+
+/// 郵便受けのサーバーの住所（ビルド時に指定する）。IP アドレスを隠す中継ができるまで、配布版には入れない。
+fn mailbox_origin() -> Option<&'static str> {
+    option_env!("NOHACK_MAILBOX_URL").filter(|o| !o.trim().is_empty())
+}
+
+fn receive_reason() -> &'static str {
+    tr!("別の端末で作り直された鍵を受け取る", "Receive the new keys made on your other device")
 }
 
 fn connectivity() -> Connectivity {
@@ -150,6 +167,12 @@ pub struct SyncState {
     pub passkeys_safe: bool,
     /// この版でパスキーを使えるか。
     pub passkeys_ready: bool,
+    /// NoHack のクラウド（郵便受け）の様子。"off" | "on" | "stale"（長くつながっていない）| "full"
+    pub mailbox: String,
+    /// クラウドか、ほかの端末が、正しくないデータを送ってきた。
+    pub mailbox_doubt: bool,
+    /// この版でクラウドを使えるか。
+    pub mailbox_ready: bool,
 }
 
 /// 参加するときに見せる、相手の名前と見比べる 6 桁。
@@ -203,9 +226,23 @@ impl MobileVault {
         if let Some(engine) = slot.as_ref() {
             return Ok(Arc::clone(engine));
         }
-        let engine = Arc::new(Engine::start(Arc::new(Lender(Arc::clone(&self.inner))), seed, connectivity(), &self.dir).map_err(failure)?);
+        let engine = Arc::new(Engine::start(Arc::new(Lender(Arc::clone(&self.inner))), seed, connectivity(), device_sync::mailbox(mailbox_origin(), receive_reason()), &self.dir).map_err(failure)?);
         *slot = Some(Arc::clone(&engine));
         Ok(engine)
+    }
+
+    /// 郵便受けを使うかが変わったら、つなぎ方を変えるために始め直す。
+    fn restart_if_needed(&self, engine: &PhoneEngine) -> Result<(), MobileError> {
+        if engine.needs_restart() {
+            if let Some(seed) = self.sync_seed()? {
+                let old = lock(&self.sync.engine).take();
+                if let Some(old) = old {
+                    old.stop();
+                }
+                self.start_engine(&seed)?;
+            }
+        }
+        Ok(())
     }
 
     /// 施錠・復旧の前に呼ぶ。Vault を先に閉じてから止める（止めている間に貸し出さない）。
@@ -269,7 +306,9 @@ impl MobileVault {
         };
         let draft = {
             let inner = self.lock_state();
-            device_sync::draft_first(inner.vault.as_ref().ok_or(MobileError::Locked)?, seed, passkeys, renew).map_err(failure)?
+            // 初めてなら、使えるビルドでは標準で使う。やり直すときは、前の選び方を引き継ぐ。
+            let mailbox = mailbox_origin().is_some() && inner.group.as_ref().is_none_or(Group::uses_mailbox);
+            device_sync::draft_first(inner.vault.as_ref().ok_or(MobileError::Locked)?, seed, passkeys, renew, mailbox).map_err(failure)?
         };
         let first = draft.authorize(prompt()).map_err(failure)?;
         let engine = lock(&self.sync.engine).take();
@@ -332,10 +371,11 @@ impl MobileVault {
             }
         });
         let peers = engine.filter(|_| state == "on").map(|e| e.peers()).unwrap_or_default();
-        let (notices, passkeys, passkeys_safe) = {
+        let (notices, passkeys, passkeys_safe, (mailbox, mailbox_doubt)) = {
             let inner = self.lock_state();
             let group = inner.group.as_ref();
-            (group.map(device_sync::notices).unwrap_or_default(), group.map(device_sync::passkeys).unwrap_or_default(), group.is_none_or(Group::passkeys_are_safe))
+            (group.map(device_sync::notices).unwrap_or_default(), group.map(device_sync::passkeys).unwrap_or_default(), group.is_none_or(Group::passkeys_are_safe),
+                inner.vault.as_ref().zip(group).map_or((MailboxState::Off, false), |(v, g)| device_sync::mailbox_state(v, g)))
         };
         let peer = |p: device_sync::Peer| SyncPeer {
             id: p.id,
@@ -353,6 +393,15 @@ impl MobileVault {
             passkeys: passkeys.into_iter().map(|p| SyncPasskey { id: p.id, added_by: p.added_by }).collect(),
             passkeys_safe,
             passkeys_ready: passkey_prompt::ready(),
+            mailbox: match mailbox {
+                MailboxState::Off => "off",
+                MailboxState::On => "on",
+                MailboxState::Stale => "stale",
+                MailboxState::Full => "full",
+            }
+            .to_owned(),
+            mailbox_doubt,
+            mailbox_ready: mailbox_origin().is_some(),
         }
     }
 
@@ -400,8 +449,8 @@ impl MobileVault {
     /// 全ての相手から取り込む。一覧を読み直す必要があれば真。
     pub fn sync_pull(&self) -> Result<bool, MobileError> {
         let Some(engine) = self.engine() else { return Ok(false) };
-        let reason = tr!("別の端末で作り直された鍵を受け取る", "Receive the new keys made on your other device");
-        let report = engine.sync_all(reason).map_err(failure)?;
+        let report = engine.sync_all(receive_reason()).map_err(failure)?;
+        self.restart_if_needed(&engine)?;
         if report.rekeyed {
             self.drop_stale_shares()?;
         }
@@ -413,9 +462,23 @@ impl MobileVault {
         let mut inner = self.lock_state();
         let Inner { vault, group } = &mut *inner;
         match (vault.as_ref(), group.as_mut()) {
-            (Some(vault), Some(group)) => group.clear_notices(vault.store()).map_err(failure),
+            (Some(vault), Some(group)) => group.clear_notices(vault.store()).and_then(|()| group.clear_mailbox_doubt(vault.store())).map_err(failure),
             _ => Ok(()),
         }
+    }
+
+    /// NoHack のクラウドを使うか・やめるか。パスキーを求める。
+    pub fn sync_mailbox(&self, on: bool) -> Result<(), MobileError> {
+        let engine = self.engine().ok_or(MobileError::Locked)?;
+        if on && mailbox_origin().is_none() {
+            return Err(failure(SyncError::MailboxUnreachable));
+        }
+        engine.use_mailbox(on, prompt()).map_err(failure)?;
+        // つなぎ方を変える前に、ほかの端末に知らせる。
+        engine.announce();
+        self.restart_if_needed(&engine)?;
+        self.changed();
+        Ok(())
     }
 
     /// パスキーを足す。

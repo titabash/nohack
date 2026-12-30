@@ -63,4 +63,5 @@ tauri = { version = "2", features = ["test"] }
 # main.rs の通しのテスト（macOS だけ）が使う。
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 custody = { path = "../../../services/custody" }
+mailbox = { path = "../../../services/mailbox" }
 rusqlite.workspace = true

@@ -114,7 +114,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** 端末間の同期の様子と、その画面を開いているか。 */
-    var sync by mutableStateOf(SyncState("off", emptyList(), null, emptyList(), emptyList(), true, true))
+    var sync by mutableStateOf(SyncState("off", emptyList(), null, emptyList(), emptyList(), true, true, "off", false, false))
         private set
     var syncOpen by mutableStateOf(false)
     /** 端末を加えるために見せているコード。 */
@@ -477,7 +477,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         syncJob = null
         syncOpen = false
         inviteCode = null
-        sync = SyncState("off", emptyList(), null, emptyList(), emptyList(), true, true)
+        sync = SyncState("off", emptyList(), null, emptyList(), emptyList(), true, true, "off", false, false)
     }
 
     fun refreshSync() {
@@ -516,6 +516,12 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     /** 「ほかの端末が端末を足した・外した」という知らせを、利用者が確かめた。 */
     fun syncNoticesSeen() = viewModelScope.launch {
         core { it.syncNoticesSeen() }
+        refreshSync()
+    }
+
+    /** NoHack のクラウドを使うか・やめるか。 */
+    fun useMailbox(on: Boolean) = viewModelScope.launch {
+        core { it.syncMailbox(on) }
         refreshSync()
     }
 

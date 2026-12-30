@@ -1051,6 +1051,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloud-http"
+version = "0.0.0"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "webpki-roots",
+]
+
+[[package]]
 name = "cloud-microsoft"
 version = "0.0.0"
 dependencies = [
@@ -1588,13 +1597,12 @@ dependencies = [
 name = "custody-client"
 version = "0.0.0"
 dependencies = [
+ "cloud-http",
  "crypto-core",
  "custody-protocol",
  "ed25519-dalek 2.2.0",
  "rand_core 0.6.4",
  "recovery-engine",
- "reqwest",
- "rustls",
  "thiserror 2.0.21",
  "threshold",
  "zeroize",
@@ -1785,6 +1793,7 @@ dependencies = [
  "i18n",
  "importer",
  "local-ipc",
+ "mailbox",
  "mobile-core",
  "os-passkey",
  "p256 0.13.2",
@@ -1822,9 +1831,12 @@ name = "device-sync"
 version = "0.0.0"
 dependencies = [
  "ciborium",
+ "cloud-http",
  "ed25519-dalek 2.2.0",
  "hardware-security",
  "hex",
+ "mailbox",
+ "mailbox-protocol",
  "p2p-transport",
  "protocol",
  "rand_core 0.6.4",
@@ -4111,6 +4123,28 @@ name = "mac-addr"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3d25b0e0b648a86960ac23b7ad4abb9717601dec6f66c165f5b037f3f03065f"
+
+[[package]]
+name = "mailbox"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "ed25519-dalek 2.2.0",
+ "mailbox-protocol",
+ "rand_core 0.6.4",
+ "rusqlite",
+ "tokio",
+]
+
+[[package]]
+name = "mailbox-protocol"
+version = "0.0.0"
+dependencies = [
+ "crypto-core",
+ "ed25519-dalek 2.2.0",
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "markup5ever"
@@ -6898,6 +6932,8 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "hardware-security",
  "hex",
+ "mailbox",
+ "mailbox-protocol",
  "policy-engine",
  "protocol",
  "rand_core 0.6.4",

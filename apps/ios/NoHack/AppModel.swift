@@ -54,7 +54,7 @@ final class AppModel: ObservableObject {
     /// 復旧に使うデータを預け切れていない（一覧の上で知らせる）。利用者が保存するものはない。
     @Published var recoveryPending = false
     /// 端末間の同期の様子。
-    @Published var sync = SyncState(state: "off", peers: [], invite: nil, notices: [], passkeys: [], passkeysSafe: true, passkeysReady: true)
+    @Published var sync = SyncState(state: "off", peers: [], invite: nil, notices: [], passkeys: [], passkeysSafe: true, passkeysReady: true, mailbox: "off", mailboxDoubt: false, mailboxReady: false)
     private var syncLoop: Task<Void, Never>?
     /// 書きかけの追加・編集。あれば、一覧の上に編集画面を出す。
     @Published private(set) var draft: Draft?
@@ -91,7 +91,7 @@ final class AppModel: ObservableObject {
         syncLoop?.cancel()
         syncLoop = nil
         vault?.lock()
-        sync = SyncState(state: "off", peers: [], invite: nil, notices: [], passkeys: [], passkeysSafe: true, passkeysReady: true)
+        sync = SyncState(state: "off", peers: [], invite: nil, notices: [], passkeys: [], passkeysSafe: true, passkeysReady: true, mailbox: "off", mailboxDoubt: false, mailboxReady: false)
         items = []
         if screen == .list { screen = .locked }
         didAutoUnlock = manual
@@ -425,6 +425,12 @@ final class AppModel: ObservableObject {
     }
 
     /// 「ほかの端末が端末を足した・外した」という知らせを、利用者が確かめた。
+    /// NoHack のクラウドを使うか・やめるか。
+    func useMailbox(_ on: Bool) async {
+        _ = await run { try $0.syncMailbox(on: on) }
+        refreshSync()
+    }
+
     func syncNoticesSeen() async {
         _ = await run { try $0.syncNoticesSeen() }
         refreshSync()
@@ -458,7 +464,7 @@ final class AppModel: ObservableObject {
         syncLoop?.cancel()
         syncLoop = nil
         items = []
-        sync = SyncState(state: "off", peers: [], invite: nil, notices: [], passkeys: [], passkeysSafe: true, passkeysReady: true)
+        sync = SyncState(state: "off", peers: [], invite: nil, notices: [], passkeys: [], passkeysSafe: true, passkeysReady: true, mailbox: "off", mailboxDoubt: false, mailboxReady: false)
         screen = .setup
         return true
     }

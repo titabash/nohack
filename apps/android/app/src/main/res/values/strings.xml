@@ -471,7 +471,7 @@
     <string name="sync_never">Not synced yet</string>
     <string name="sync_remove">Remove</string>
     <string name="sync_add">Add a device</string>
-    <string name="sync_note">Items travel between your devices encrypted. Every device can open them on its own.</string>
+    <string name="sync_note">Items stay encrypted as they travel. Every device opens on its own.</string>
     <string name="sync_remove_title">Remove this device?</string>
     <string name="sync_remove_text">All keys are replaced, so the removed device won\'t get future changes. Items already on it can\'t be erased. If you lost it, change your important passwords too.</string>
     <string name="sync_remove_action">Remove and make new keys</string>
@@ -515,6 +515,17 @@
     <string name="past_show">Show previous values</string>
     <string name="past_none">No previous values.</string>
     <string name="sync_changed">Your device list changed. Please check it.</string>
+    <string name="sync_mailbox">NoHack cloud</string>
+    <string name="sync_mailbox_on">On</string>
+    <string name="sync_mailbox_off">Off</string>
+    <string name="sync_mailbox_stale">Not reached for over 7 days, so syncing has stopped</string>
+    <string name="sync_mailbox_full">Full. Make new keys in the recovery settings to empty it</string>
+    <string name="sync_mailbox_use">Turn on</string>
+    <string name="sync_mailbox_stop">Turn off</string>
+    <string name="sync_mailbox_note">Changes wait there encrypted, so they arrive even when your other devices are closed. NoHack can’t see what they are or whose they are.</string>
+    <string name="sync_mailbox_doubt">The cloud or one of your devices sent invalid data. No fake items were accepted. If you’ve lost a device or don’t recognize one, remove it.</string>
+    <string name="sync_mailbox_seen">Got it</string>
+    <string name="sync_same_wifi">Put both devices on the same Wi-Fi.</string>
     <string name="sync_passkeys">Passkeys</string>
     <string name="sync_passkey_name">Passkey %1$d</string>
     <string name="sync_passkey_by">Added by “%1$s”</string>

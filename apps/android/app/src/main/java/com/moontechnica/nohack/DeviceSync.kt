@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Fingerprint
@@ -147,6 +148,10 @@ fun DeviceSyncScreen(model: AppModel) {
                     Note(stringResource(R.string.sync_notice_note))
                     SecondaryButton(stringResource(R.string.sync_notice_seen), enabled = !model.busy) { model.syncNoticesSeen() }
                 }
+                if (sync.mailboxDoubt) {
+                    Notice(stringResource(R.string.sync_mailbox_doubt))
+                    SecondaryButton(stringResource(R.string.sync_mailbox_seen), enabled = !model.busy) { model.syncNoticesSeen() }
+                }
                 if (sync.peers.any { it.split }) {
                     Notice(stringResource(R.string.sync_forked))
                     SecondaryButton(stringResource(R.string.sync_reconnect), danger = true, enabled = !model.busy) { startingOver = true }
@@ -174,7 +179,10 @@ fun DeviceSyncScreen(model: AppModel) {
                     Note(stringResource(R.string.sync_passkey_not_ready))
                 }
                 Note(stringResource(R.string.sync_note))
-                if (sync.passkeys.isNotEmpty()) Passkeys(model) { startingFresh = true }
+                if (sync.passkeys.isNotEmpty()) {
+                    if (sync.mailboxReady || sync.mailbox != "off") Mailbox(model)
+                    Passkeys(model) { startingFresh = true }
+                }
             }
         }
     }
@@ -203,6 +211,23 @@ fun DeviceSyncScreen(model: AppModel) {
     if (startingFresh) Confirm(stringResource(R.string.sync_fresh_title), stringResource(R.string.sync_fresh_text), stringResource(R.string.sync_reset_action), { startingFresh = false }) { model.resetSync(newPasskey = true) }
     if (resetting) Confirm(stringResource(R.string.sync_reset), stringResource(R.string.sync_reset_text), stringResource(R.string.sync_reset_action), { resetting = false }) { model.resetSync() }
     if (startingOver) Confirm(stringResource(R.string.sync_start_over), stringResource(R.string.sync_start_over_text), stringResource(R.string.sync_start_over_action), { startingOver = false }) { model.startOverSync() }
+}
+
+/** NoHack のクラウド（暗号化した変更を預かる場所）を使うか。 */
+@Composable
+private fun Mailbox(model: AppModel) {
+    val state = model.sync.mailbox
+    val text = when (state) {
+        "on" -> R.string.sync_mailbox_on
+        "stale" -> R.string.sync_mailbox_stale
+        "full" -> R.string.sync_mailbox_full
+        else -> R.string.sync_mailbox_off
+    }
+    StatusRow(
+        Icons.Outlined.Cloud, stringResource(R.string.sync_mailbox), stringResource(text),
+        trailing = { LinkButton(stringResource(if (state == "off") R.string.sync_mailbox_use else R.string.sync_mailbox_stop), enabled = !model.busy) { model.useMailbox(state == "off") } },
+    )
+    Note(stringResource(R.string.sync_mailbox_note))
 }
 
 /** 端末の一覧を変えるときに使うパスキー。 */
@@ -252,6 +277,7 @@ private fun Invite(model: AppModel, code: String) {
             QrCode(code)
             Bullet(stringResource(R.string.sync_step_open), "1")
             Bullet(stringResource(R.string.sync_step_scan), "2")
+            if (model.sync.mailbox != "off") Note(stringResource(R.string.sync_same_wifi))
             val label = stringResource(R.string.sync_code)
             SecondaryButton(stringResource(R.string.sync_copy), icon = Icons.Outlined.ContentCopy) { model.copy(code, label, 120) }
             SecondaryButton(stringResource(R.string.sync_send), icon = Icons.Outlined.Share) {

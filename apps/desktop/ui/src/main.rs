@@ -1653,6 +1653,15 @@ struct SyncStatus {
     passkeys_safe: bool,
     passkeys_ready: bool,
     recovery_here: bool,
+    /// "off" | "on" | "stale" | "full"
+    mailbox: String,
+    mailbox_doubt: bool,
+    mailbox_ready: bool,
+}
+
+#[derive(Serialize)]
+struct MailboxArgs {
+    on: bool,
 }
 
 #[derive(Serialize)]
@@ -1689,9 +1698,11 @@ fn sync_alert() -> RwSignal<Option<&'static str>> {
             let Ok(st) = invoke::<SyncStatus>("sync_status", &NoArgs {}).await else { return };
             let found = if st.state == "removed" {
                 Some(tr!("この端末は、別の端末から外されました", "This device was removed from another device"))
+            } else if st.mailbox_doubt {
+                Some(tr!("同期で、正しくないデータを受け取りました。確かめてください", "Syncing received invalid data. Please check it"))
             } else if !st.notices.is_empty() {
                 Some(tr!("端末の一覧が変わりました。確かめてください", "Your device list changed. Please check it"))
-            } else if st.peers.iter().any(|p| p.split) {
+            } else if st.peers.iter().any(|p| p.split) || st.mailbox == "stale" || st.mailbox == "full" {
                 Some(tr!("一部の端末との同期が止まっています", "Syncing with some devices has stopped"))
             } else {
                 None
@@ -1797,6 +1808,7 @@ fn SyncSection() -> impl IntoView {
                 "新しい端末の NoHack で「使っている端末とつなぐ」を開き、このコードを読み取るか貼り付けてください。",
                 "On the new device, open \u{201c}Connect to a device you already use\u{201d} in NoHack, then scan or paste this code."
             )}</p>
+            {(st.mailbox != "off").then(|| view! { <p class="hint small">{tr!("2 台を同じ Wi-Fi につないでください。", "Put both devices on the same Wi-Fi.")}</p> })}
             <button type="button" disabled=move || ctx.busy.get() || offer.get().is_none() on:click=copy>{tr!("コードをコピー", "Copy code")}</button>
             <button disabled=move || ctx.busy.get() on:click=stop>{tr!("やめる", "Cancel")}</button>
         }
@@ -1872,6 +1884,30 @@ fn SyncSection() -> impl IntoView {
                 }
             })
             .collect_view()
+    };
+    // NoHack のクラウド（暗号化した変更を預かる場所）を使うか。
+    let mailbox = move |st: &SyncStatus| {
+        let on = st.mailbox != "off";
+        let about = match st.mailbox.as_str() {
+            "on" => tr!("使っています", "On"),
+            "stale" => tr!("7 日以上つながっていないので、同期を止めています", "Not reached for over 7 days, so syncing has stopped"),
+            "full" => tr!("一杯です。復旧の設定で鍵を作り直すと空になります", "Full. Make new keys in the recovery settings to empty it"),
+            _ => tr!("使っていません", "Off"),
+        };
+        view! {
+            <div class="status-line">
+                {icon("cloud")}
+                <span>{tr!("NoHack のクラウド", "NoHack cloud")}<small class="muted">{" · "}{about}</small></span>
+                <button class="link" type="button" disabled=move || ctx.busy.get()
+                    on:click=move |_| ctx.run("sync_mailbox", MailboxArgs { on: !on }, move |_: ()| refresh())>
+                    {if on { tr!("使わない", "Turn off") } else { tr!("使う", "Turn on") }}
+                </button>
+            </div>
+            <p class="hint small">{tr!(
+                "暗号化した変更を預けるので、相手の端末が開いていなくても届きます。NoHack には、中身も、誰のものかも分かりません。",
+                "Changes wait there encrypted, so they arrive even when your other devices are closed. NoHack can't see what they are or whose they are."
+            )}</p>
+        }
     };
     // パスキーを全て失くしたとき。この端末を正として、新しいパスキーで作り直す。
     let start_fresh = move || view! {
@@ -1991,7 +2027,15 @@ fn SyncSection() -> impl IntoView {
                             )}</span></div>
                             <button disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_start_over", NoArgs {}, move |_: ()| ctx.go(Screen::Setup))>{tr!("この端末を、別の端末につなぎ直す", "Reconnect this device to another one")}</button>
                         })}
+                        {st.mailbox_doubt.then(|| view! {
+                            <div class="callout warn">{icon("alert")}<span>{tr!(
+                                "クラウドか、ほかの端末のどれかが、正しくないデータを送ってきました。偽の項目は取り込んでいません。失くした端末や、心当たりのない端末があれば、外してください。",
+                                "The cloud or one of your devices sent invalid data. No fake items were accepted. If you've lost a device or don't recognize one, remove it."
+                            )}</span></div>
+                            <button disabled=move || ctx.busy.get() on:click=move |_| ctx.run("sync_notices_seen", NoArgs {}, move |_: ()| refresh())>{tr!("確かめた", "Got it")}</button>
+                        })}
                         {peers(&st)}
+                        {(!st.passkeys.is_empty() && st.invite.is_none() && (st.mailbox_ready || st.mailbox != "off")).then(|| mailbox(&st))}
                         {(on && !st.recovery_here).then(|| view! { <p class="hint small">{tr!("復旧の備えは、別の端末が受け持っています。", "Another device takes care of recovery.")}</p> })}
                         {invite(&st)}
                         {(!st.passkeys.is_empty() && st.invite.is_none()).then(|| passkeys(&st))}

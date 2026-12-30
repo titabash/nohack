@@ -6,9 +6,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crypto_core::{derive_key, encoding, open, seal, Sealed, NONCE_LEN};
+pub use cloud_http::valid_origin;
 pub use custody_protocol::{check_code, Pending, Refusal, Reply, Status};
 use custody_protocol::{decode, encode, Deposit, Op, SignedRequest, MAX_BACKUP_BYTES};
 use ed25519_dalek::SigningKey;
@@ -53,28 +54,11 @@ pub fn new_account(rng: &mut (impl RngCore + CryptoRng)) -> String {
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
-/// クラウドの住所として受け付けるか。暗号化していない通信は、この端末の上での試験だけ。
-pub fn valid_origin(origin: &str) -> bool {
-    let local = |rest: &str| {
-        let host = rest.split(':').next().unwrap_or_default();
-        host == "localhost" || host == "127.0.0.1"
-    };
-    let plain = |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
-    match (origin.strip_prefix("https://"), origin.strip_prefix("http://")) {
-        (Some(rest), _) => plain(rest),
-        (_, Some(rest)) => plain(rest) && local(rest),
-        _ => false,
-    }
-}
+/// 応答の大きさの上限（バックアップを含む）。
+const MAX_REPLY: usize = 32 << 20;
 
-/// 通信する。待つ型の部品は、非同期の処理の中では作ることも捨てることもできないので、別のスレッドで使う。
 fn post(url: &str, body: Vec<u8>) -> Result<Vec<u8>, Error> {
-    let send = || {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build()?;
-        http.post(url).body(body).send()?.bytes().map(|b| b.to_vec())
-    };
-    std::thread::scope(|scope| scope.spawn(send).join().expect("worker thread panicked")).map_err(|_: reqwest::Error| Error::Network)
+    cloud_http::post(url, body, MAX_REPLY).ok_or(Error::Network)
 }
 
 pub struct Client {

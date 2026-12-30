@@ -21,6 +21,8 @@
 //!
 //! 通信路は「相手が誰か（[`DeviceId`]）を認証済み」であることを前提にする。未監査。
 
+pub mod mailbox;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
@@ -127,6 +129,7 @@ pub struct WireConfig {
     /// 次の版を承認できるパスキー。
     passkeys: Vec<Passkey>,
     key_epoch: u64,
+    mailbox: bool,
     vault_public: [u8; 32],
     approvals: Vec<(DeviceId, Vec<u8>)>,
     proof: Option<PasskeyProof>,
@@ -143,6 +146,7 @@ impl WireConfig {
             // どの端末も単独で名簿を変えられる（1 台しか残っていなくても、失くした端末を外せるように）。
             approval_threshold: 1,
             key_epoch: self.key_epoch,
+            mailbox: self.mailbox,
             group_public_key: self.vault_public,
         }
     }
@@ -276,6 +280,8 @@ pub enum GroupRequest {
     /// 項目の見出し（識別子の順、`after` より後）。
     Heads { after: Option<String> },
     Rows { ids: Vec<String> },
+    /// 郵便受けのどこまでを、どういう列として見たか。サーバーが端末ごとに違う列を見せると、ここで食い違う。
+    Position,
     /// 「項目か名簿が変わった」という知らせ。受け取った端末は、送ってきた端末から取り込む。
     Changed,
 }
@@ -373,8 +379,8 @@ impl Group {
     /// 1 台目の端末で同期を始める名簿の下書き。
     ///
     /// `renew` なら鍵も作り直す（分かれた名簿を捨てて、この端末からやり直すとき。前の相手に、これから先の
-    /// 変更を読ませない）。
-    pub fn draft_first<P: HardwareKeyProvider>(vault: &Vault<P>, me: &SigningKey, passkeys: Vec<Passkey>, renew: bool, rng: &mut (impl RngCore + CryptoRng)) -> Result<Draft, SyncError> {
+    /// 変更を読ませない）。`mailbox` は、中央の郵便受けを使うか。
+    pub fn draft_first<P: HardwareKeyProvider>(vault: &Vault<P>, me: &SigningKey, passkeys: Vec<Passkey>, renew: bool, mailbox: bool, rng: &mut (impl RngCore + CryptoRng)) -> Result<Draft, SyncError> {
         let keys = renew.then(|| vault.prepare_rekey(rng)).transpose().map_err(vault_error)?;
         let passkeys = sorted(passkeys);
         let mut config = WireConfig {
@@ -384,6 +390,7 @@ impl Group {
             members: vec![device_id(me)],
             passkeys: passkeys.clone(),
             key_epoch: keys.as_ref().map_or(vault.key_epoch(), NextKeys::key_epoch),
+            mailbox,
             vault_public: keys.as_ref().map_or(vault.vault_public(), NextKeys::vault_public),
             approvals: Vec::new(),
             proof: None,
@@ -549,6 +556,7 @@ impl Group {
             members: members.into_iter().collect(),
             passkeys: latest.passkeys.clone(),
             key_epoch,
+            mailbox: latest.mailbox,
             vault_public,
             approvals: Vec::new(),
             proof: None,
@@ -578,8 +586,19 @@ impl Group {
         Ok(self.draft(WireConfig { passkeys, ..next }, None))
     }
 
-    /// [`Group::draft_passkeys`] を確定する。
-    pub fn set_passkeys(&mut self, store: &Store, change: Authorized) -> Result<(), SyncError> {
+    /// 中央の郵便受けを使うかを切り替える下書き。
+    pub fn draft_mailbox(&self, on: bool) -> Result<Draft, SyncError> {
+        self.may_change()?;
+        let latest = self.latest();
+        if latest.mailbox == on {
+            return Err(SyncError::Outdated);
+        }
+        let next = self.next(self.members().iter().copied().collect(), latest.key_epoch, latest.vault_public);
+        Ok(self.draft(WireConfig { mailbox: on, ..next }, None))
+    }
+
+    /// [`Group::draft_passkeys`] か [`Group::draft_mailbox`] を確定する。
+    pub fn commit(&mut self, store: &Store, change: Authorized) -> Result<(), SyncError> {
         let config = change.0.config;
         self.still_next(&config)?;
         let mut tracker = self.tracker.clone();
@@ -667,25 +686,38 @@ impl Group {
 
     /// 端末を外す、または鍵を作り直すことを確定する。新しい復旧断片と、移せなかった項目を返す。
     pub fn renew<P: HardwareKeyProvider, R: RngCore + CryptoRng>(&mut self, vault: &mut Vault<P>, change: Authorized, rng: &mut R) -> Result<Renewed, SyncError> {
+        let grants = self.seal_grants(&change, rng)?;
+        self.renew_with(vault, change, grants, rng)
+    }
+
+    /// 作り直した鍵を、残す端末（この端末を含む）それぞれへ封印する。この端末の分は、確定の途中で落ちたときに、
+    /// 郵便受けから受け取り直すためのもの。
+    fn seal_grants(&self, change: &Authorized, rng: &mut (impl RngCore + CryptoRng)) -> Result<Grants, SyncError> {
+        let Draft { config, keys, .. } = &change.0;
+        self.still_next(config)?;
+        let keys = keys.as_ref().ok_or(SyncError::InvalidRoster)?;
+        let context = config.hash();
+        let mut sealed = BTreeMap::new();
+        for device in &config.members {
+            let to = self.receiver(device).ok_or(SyncError::Outdated)?;
+            sealed.insert(*device, keys.grant(&to, &context, rng).map_err(vault_error)?.to_bytes());
+        }
+        Ok(Grants { generation: config.generation, sealed })
+    }
+
+    fn renew_with<P: HardwareKeyProvider, R: RngCore + CryptoRng>(&mut self, vault: &mut Vault<P>, change: Authorized, grants: Grants, rng: &mut R) -> Result<Renewed, SyncError> {
         let Draft { config, keys, .. } = change.0;
         self.still_next(&config)?;
         let keys = keys.ok_or(SyncError::InvalidRoster)?;
-        let me = self.me();
-        let receivers = config.members.iter().filter(|d| **d != me).map(|d| Some((*d, self.receiver(d)?))).collect::<Option<Vec<_>>>().ok_or(SyncError::Outdated)?;
         let this = &*self;
         let outcome = vault
-            .rekey_with(keys, rng, |store, new, rng| {
+            .rekey_with(keys, rng, |store, _, _| {
                 let mut tracker = this.tracker.clone();
                 let signed = config.signed().map_err(|_| VaultError::Corrupt("invalid device list"))?;
                 tracker.offer(signed).map_err(|_| VaultError::Corrupt("invalid device list"))?;
-                let (generation, context) = (config.generation, config.hash());
-                let mut sealed = BTreeMap::new();
-                for (device, to) in &receivers {
-                    sealed.insert(*device, new.grant(to, &context, rng)?.to_bytes());
-                }
                 let mut state = this.state.clone();
                 state.chain.push(config);
-                state.grants = Grants { generation, sealed };
+                state.grants = grants;
                 let kept = state.chain.last().expect("just added").members.clone();
                 state.cards.retain(|d, _| kept.contains(d));
                 state.split.retain(|d| kept.contains(d));
@@ -717,12 +749,13 @@ impl Group {
         if !member {
             return GroupResponse::NotAMember;
         }
-        if self.is_split_from(from) {
+        if self.is_split_from(from) || self.mailbox_is_stale(store) {
             return GroupResponse::NotReady;
         }
         let body = match request {
             GroupRequest::Heads { after } => heads_page(store, after.as_deref(), SYNC_REPLY_BUDGET).map(|(heads, more)| encode(&HeadsPage { heads, more })),
             GroupRequest::Rows { ids } => rows_reply(store, ids, SYNC_REPLY_BUDGET).map(|rows| encode(&rows)),
+            GroupRequest::Position => Ok(encode(&self.mailbox_position(store))),
             GroupRequest::Changed => return GroupResponse::Noted,
             GroupRequest::Chain { .. } => unreachable!("answered above"),
         };
@@ -914,6 +947,18 @@ pub fn sync<P: HardwareKeyProvider>(shared: &impl Shared<P>, network: &mut impl 
     if !shared.with(|_, group| group.peers().contains(peer)).ok_or(GONE)? {
         return Ok(done);
     }
+    if shared.with(|vault, group| group.mailbox_is_stale(vault.store())).ok_or(GONE)? {
+        return Err(SyncError::MailboxStale);
+    }
+    if shared.with(|_, group| group.uses_mailbox()).ok_or(GONE)? {
+        let response = network.call(peer, GroupRequest::Position)?;
+        shared
+            .with(|vault, group| {
+                let theirs = group.open_reply(peer, &GroupRequest::Position, response)?;
+                group.compare_position(vault.store(), theirs)
+            })
+            .ok_or(GONE)??;
+    }
 
     // 見出しを比べて、相手のほうが新しい項目を洗い出す。
     let mut wanted = Vec::new();
@@ -972,10 +1017,10 @@ mod tests {
     use vault_core::ItemInput;
 
     const AUTO: KeyProtection = KeyProtection::DeviceOnly;
-    type Device = Rc<Mutex<(Vault<InsecureSoftwareKeys>, Group)>>;
+    pub(super) type Device = Rc<Mutex<(Vault<InsecureSoftwareKeys>, Group)>>;
 
     /// 利用者のパスキー。
-    fn owner() -> &'static SoftwarePasskey {
+    pub(super) fn owner() -> &'static SoftwarePasskey {
         static OWNER: std::sync::OnceLock<SoftwarePasskey> = std::sync::OnceLock::new();
         OWNER.get_or_init(|| SoftwarePasskey::new(&mut OsRng))
     }
@@ -994,9 +1039,9 @@ mod tests {
         group.draft_add(card).unwrap().authorize(owner()).unwrap().into_config()
     }
 
-    struct Dir(std::path::PathBuf);
+    pub(super) struct Dir(pub(super) std::path::PathBuf);
     impl Dir {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("nohack-group-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1026,39 +1071,39 @@ mod tests {
         }
     }
 
-    fn id(d: &Device) -> DeviceId {
+    pub(super) fn id(d: &Device) -> DeviceId {
         d.lock().unwrap().1.me()
     }
 
-    fn pull(to: &Device, from: &Device) -> Result<Synced, SyncError> {
+    pub(super) fn pull(to: &Device, from: &Device) -> Result<Synced, SyncError> {
         let mut net = Net { from: id(to), devices: &[from], seen: RefCell::default() };
         sync(&**to, &mut net, &id(from), "t", &mut OsRng)
     }
 
-    fn item(title: &str, password: &str) -> ItemInput {
+    pub(super) fn item(title: &str, password: &str) -> ItemInput {
         let mut i = ItemInput::default();
         (i.title, i.password, i.url) = (title.into(), password.into(), format!("https://{title}.example"));
         i
     }
 
-    fn add(d: &Device, title: &str, password: &str) -> String {
+    pub(super) fn add(d: &Device, title: &str, password: &str) -> String {
         d.lock().unwrap().0.add(&item(title, password), &mut OsRng).unwrap()
     }
 
-    fn password(d: &Device, id: &str) -> Option<String> {
+    pub(super) fn password(d: &Device, id: &str) -> Option<String> {
         d.lock().unwrap().0.reveal(id).ok().map(|s| s.password.clone())
     }
 
-    fn first(dir: &Dir) -> Device {
+    pub(super) fn first(dir: &Dir) -> Device {
         let (mut vault, _) = Vault::create(&dir.0.join("a"), InsecureSoftwareKeys, AUTO, &mut OsRng).unwrap();
         let me = SigningKey::generate(&mut OsRng);
-        let first = Group::draft_first(&vault, &me, vec![owner().public()], false, &mut OsRng).unwrap().authorize(owner()).unwrap();
+        let first = Group::draft_first(&vault, &me, vec![owner().public()], false, false, &mut OsRng).unwrap().authorize(owner()).unwrap();
         let (group, renewed) = Group::create(&mut vault, me, "a", first, &mut OsRng).unwrap();
         assert!(renewed.is_none());
         Rc::new(Mutex::new((vault, group)))
     }
 
-    fn invite(dir: &Dir, name: &str, from: &Device) -> Device {
+    pub(super) fn invite(dir: &Dir, name: &str, from: &Device) -> Device {
         let me = SigningKey::generate(&mut OsRng);
         let keys = new_device_keys(&InsecureSoftwareKeys, AUTO, &mut OsRng).unwrap();
         let card = Card::new(&me, &keys, "device");
@@ -1603,7 +1648,7 @@ mod tests {
             let both = vec![owner().public(), second.public()];
             assert_eq!(group.draft_passkeys(both.clone()).unwrap().authorize(&second).err(), Some(SyncError::PasskeyUnavailable));
             let change = group.draft_passkeys(both).unwrap().authorize(owner()).unwrap();
-            group.set_passkeys(vault.store(), change).unwrap();
+            group.commit(vault.store(), change).unwrap();
             assert!(group.passkeys_are_safe());
             assert_eq!(group.passkey_added_by(&second.public()), "device");
             assert_eq!(group.passkey_added_by(&owner().public()), "a");
@@ -1614,7 +1659,7 @@ mod tests {
             assert_eq!(group.notices().iter().map(|n| (n.added, n.device, n.by.as_str())).collect::<Vec<_>>(), [(true, None, "device")]);
             // 残したほうだけで、失くしたほうを外せる。外したパスキーでは、もう何も変えられない。
             let change = group.draft_passkeys(vec![second.public()]).unwrap().authorize(&second).unwrap();
-            group.set_passkeys(vault.store(), change).unwrap();
+            group.commit(vault.store(), change).unwrap();
             assert_eq!(group.draft_rekey(vault, &mut OsRng).unwrap().authorize(owner()).err(), Some(SyncError::PasskeyUnavailable));
         }
         assert!(pull(&b, &a).unwrap().roster_changed);
@@ -1633,7 +1678,7 @@ mod tests {
         let extra = group.draft_passkeys(vec![owner().public(), SoftwarePasskey::new(&mut OsRng).public()]).unwrap();
         group.renew(vault, ok(two), &mut OsRng).unwrap();
         assert_eq!(group.renew(vault, ok(one), &mut OsRng).err(), Some(SyncError::Outdated));
-        assert_eq!(group.set_passkeys(vault.store(), ok(extra)), Err(SyncError::Outdated));
+        assert_eq!(group.commit(vault.store(), ok(extra)), Err(SyncError::Outdated));
         assert_eq!((vault.key_epoch(), group.peers().len()), (2, 1));
     }
 
@@ -1648,7 +1693,7 @@ mod tests {
         {
             let (vault, group) = &mut *a.lock().unwrap();
             let me = group.me.clone();
-            let draft = Group::draft_first(vault, &me, group.passkeys().to_vec(), true, &mut OsRng).unwrap().authorize(owner()).unwrap();
+            let draft = Group::draft_first(vault, &me, group.passkeys().to_vec(), true, group.uses_mailbox(), &mut OsRng).unwrap().authorize(owner()).unwrap();
             let (fresh, renewed) = Group::create(vault, me, "a", draft, &mut OsRng).unwrap();
             assert_eq!(renewed.unwrap().0.len(), 3);
             *group = fresh;

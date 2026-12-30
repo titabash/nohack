@@ -62,6 +62,8 @@ pub struct MembershipConfig {
     /// 次の構成を承認するのに必要な現メンバーの署名数。
     pub approval_threshold: u16,
     pub key_epoch: u64,
+    /// 中央の郵便受けを使うか。端末 1 台の都合で切られないように、構成に含める。
+    pub mailbox: bool,
     /// この鍵世代の閾値公開鍵。
     pub group_public_key: [u8; 32],
 }
@@ -98,7 +100,7 @@ impl MembershipConfig {
             buf.extend_from_slice(item);
         }
         let mut buf = Vec::new();
-        put(&mut buf, b"nohack/membership/config/v2");
+        put(&mut buf, b"nohack/membership/config/v3");
         put(&mut buf, self.vault_id.as_bytes());
         put(&mut buf, &self.generation.to_le_bytes());
         put(&mut buf, &self.prev_hash);
@@ -114,6 +116,7 @@ impl MembershipConfig {
         }
         put(&mut buf, &self.approval_threshold.to_le_bytes());
         put(&mut buf, &self.key_epoch.to_le_bytes());
+        put(&mut buf, &[u8::from(self.mailbox)]);
         put(&mut buf, &self.group_public_key);
         buf
     }
@@ -322,7 +325,8 @@ mod tests {
             members: devices.iter().map(|d| member(d)).collect(),
             passkeys: vec![holder().public()],
             approval_threshold: 2,
-            key_epoch,
+            mailbox: false,
+        key_epoch,
             group_public_key: [key_epoch as u8; 32],
         }
     }

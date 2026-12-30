@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 mod authenticator;
+mod post;
 
+pub use post::HttpCourier;
 pub use authenticator::{passkeys_ready, Authenticator, DevicePrompt};
 
 use std::collections::BTreeMap;
@@ -26,6 +28,7 @@ pub use protocol::passkey::{base64url, Passkey, PasskeyProof, RP_ID};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 pub use sync_engine::group::{Authorized, Draft, Group, PasskeyPrompt, Shared};
+use sync_engine::group::mailbox::{Change, Changed, Courier, Mailbox};
 use sync_engine::group::{self, Card, GroupNetwork, GroupRequest};
 pub use sync_engine::{DeviceId, SyncError};
 use tokio::runtime::Runtime;
@@ -125,7 +128,7 @@ pub fn passkeys(group: &Group) -> Vec<PasskeyView> {
 }
 
 /// 全ての相手と同期した結果。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub imported: usize,
     pub reached: usize,
@@ -134,6 +137,10 @@ pub struct Report {
     pub skipped: usize,
     /// 名簿が食い違っていて、同期できなかった相手の数。
     pub split: usize,
+    /// 郵便受けを使う集まりなのに、今は使えなかった。
+    pub mailbox: Option<SyncError>,
+    /// 大きすぎて、郵便受けに入れられない項目の数。
+    pub too_big: usize,
 }
 
 /// 端末を外した（鍵を作り直した）結果。
@@ -158,8 +165,9 @@ pub fn new_seed() -> (Zeroizing<[u8; 32]>, Zeroizing<String>) {
 /// この端末を 1 台目として同期を始める下書き。[`Draft::authorize`] のあと [`create_group`] に渡す。
 ///
 /// `renew` なら、鍵も作り直す（今の一覧を捨てて、この端末からやり直すとき）。
-pub fn draft_first<P: HardwareKeyProvider>(vault: &Vault<P>, seed: &[u8; 32], passkeys: Vec<Passkey>, renew: bool) -> Result<Draft, SyncError> {
-    Group::draft_first(vault, &SigningKey::from_bytes(seed), passkeys, renew, &mut OsRng)
+/// `mailbox` なら、中央の郵便受けも使う。
+pub fn draft_first<P: HardwareKeyProvider>(vault: &Vault<P>, seed: &[u8; 32], passkeys: Vec<Passkey>, renew: bool, mailbox: bool) -> Result<Draft, SyncError> {
+    Group::draft_first(vault, &SigningKey::from_bytes(seed), passkeys, renew, mailbox, &mut OsRng)
 }
 
 /// この端末を 1 台目として同期を始める。鍵を作り直したときは、新しい復旧断片も返す。
@@ -175,6 +183,36 @@ pub fn load_group<P: HardwareKeyProvider>(vault: &Vault<P>, seed: &[u8; 32]) -> 
     Ok(Some(group))
 }
 
+/// 郵便受けを用意する。`origin` は、アプリに組み込まれたサーバーの住所。
+pub fn mailbox(origin: Option<&str>, reason: &str) -> Mailbox {
+    Mailbox::new(origin.and_then(HttpCourier::new).map(|c| Arc::new(c) as Arc<dyn Courier>), reason)
+}
+
+/// 郵便受けの様子（画面用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxState {
+    /// 使っていない。
+    Off,
+    On,
+    /// 長い間つながっていない。端末どうしの同期も止めている。
+    Stale,
+    /// 一杯。鍵を作り直すと、空の郵便受けに移る。
+    Full,
+}
+
+/// 郵便受けの様子と、サーバーか端末が怪しい動きをしたか。
+pub fn mailbox_state<P: HardwareKeyProvider>(vault: &Vault<P>, group: &Group) -> (MailboxState, bool) {
+    let store = vault.store();
+    let state = match () {
+        () if !group.uses_mailbox() => MailboxState::Off,
+        () if group.mailbox_is_full(store) => MailboxState::Full,
+        () if group.mailbox_is_stale(store) => MailboxState::Stale,
+        () => MailboxState::On,
+    };
+    (state, group.mailbox_is_doubtful(store))
+}
+
 /// 動いている同期。
 pub struct Engine<P, S> {
     shared: Arc<S>,
@@ -185,6 +223,10 @@ pub struct Engine<P, S> {
     book: Mutex<Book>,
     /// 見回りと手動の同期を、同時に走らせない。
     running: Mutex<()>,
+    mailbox: Mailbox,
+    /// 頼まれたつなぎ方と、始めたときに郵便受けを使っていたか。
+    wanted: Connectivity,
+    used_mailbox: bool,
     provider: PhantomData<fn() -> P>,
 }
 
@@ -194,12 +236,33 @@ where
     S: Shared<P> + Send + Sync + 'static,
 {
     /// `shared` には、Vault と集まり（[`Group`]）が既に入っていること。
-    pub fn start(shared: Arc<S>, seed: &[u8; 32], connectivity: Connectivity, dir: &Path) -> Result<Self, SyncError> {
+    ///
+    /// 郵便受けを使う集まりでは、端末どうしは同じネットワークの中だけで直接つなぐ。外の中継や名前解決の
+    /// サーバーに、IP アドレスと端末の結び付きを見せないため。
+    pub fn start(shared: Arc<S>, seed: &[u8; 32], wanted: Connectivity, mailbox: Mailbox, dir: &Path) -> Result<Self, SyncError> {
+        let used_mailbox = shared.with(|_, group| group.uses_mailbox()).ok_or(SyncError::Locked)?;
+        let connectivity = if used_mailbox { Connectivity::DirectOnly } else { wanted };
         off_runtime(|| {
             let runtime = runtime()?;
-            let node = runtime.block_on(ShareNode::spawn(Arc::clone(&shared), seed, connectivity)).map_err(|_| SyncError::NotReady)?;
-            Ok(Self { shared, runtime: Some(runtime), node, dir: dir.to_owned(), book: Mutex::new(Book::load(dir)), running: Mutex::new(()), provider: PhantomData })
+            let node = runtime.block_on(ShareNode::spawn(Arc::clone(&shared), seed, connectivity, mailbox.clone())).map_err(|_| SyncError::NotReady)?;
+            Ok(Self { shared, runtime: Some(runtime), node, dir: dir.to_owned(), book: Mutex::new(Book::load(dir)), running: Mutex::new(()), mailbox, wanted, used_mailbox, provider: PhantomData })
         })
+    }
+
+    /// 郵便受けを使うかが変わり、つなぎ方を変えるために始め直す必要があるか。
+    pub fn needs_restart(&self) -> bool {
+        self.wanted != Connectivity::DirectOnly && self.shared.with(|_, group| group.uses_mailbox()).is_some_and(|now| now != self.used_mailbox)
+    }
+
+    fn change(&self, change: Change<'_>) -> Result<Changed, SyncError> {
+        let _running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        off_runtime(|| self.mailbox.change(&*self.shared, change, &mut OsRng))
+    }
+
+    /// 中央の郵便受けを使うか・やめるか。パスキーを求める。
+    pub fn use_mailbox(&self, on: bool, prompt: &dyn PasskeyPrompt) -> Result<(), SyncError> {
+        let draft = self.shared.with(|_, group| group.draft_mailbox(on)).ok_or(SyncError::Locked)??;
+        self.change(Change::Settings(draft.authorize(prompt)?)).map(|_| ())
     }
 
     fn runtime(&self) -> &Runtime {
@@ -251,7 +314,7 @@ where
             })
             .ok_or(SyncError::Locked)??;
         let change = draft.authorize(prompt)?;
-        self.shared.with(|vault, group| group.set_passkeys(vault.store(), change)).ok_or(SyncError::Locked)?
+        self.change(Change::Settings(change)).map(|_| ())
     }
 
     pub fn cancel_invite(&self) {
@@ -304,7 +367,15 @@ where
     pub fn sync_all(&self, reason: &str) -> Result<Report, SyncError> {
         let _running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let peers = self.shared.with(|_, group| group.peers()).ok_or(SyncError::Locked)?;
-        let mut report = Report::default();
+        let (got, posted) = off_runtime(|| self.mailbox.sync(&*self.shared, &mut OsRng));
+        let mut report = Report { imported: got.imported, rekeyed: got.rekeyed, skipped: got.skipped.len(), too_big: got.too_big, ..Report::default() };
+        self.synced(&got.writers);
+        match posted {
+            Ok(()) => {}
+            Err(e @ SyncError::Locked) if !report.rekeyed => return Err(e),
+            Err(SyncError::NotAMember) => return Err(SyncError::NotAMember),
+            Err(e) => report.mailbox = Some(e),
+        }
         for peer in peers {
             let result = off_runtime(|| group::sync(&*self.shared, &mut self.network(), &peer, reason, &mut OsRng));
             match result {
@@ -313,11 +384,9 @@ where
                     report.reached += 1;
                     report.rekeyed |= done.rekeyed;
                     report.skipped += done.skipped.len();
-                    let mut book = self.book();
-                    book.synced.insert(peer.to_hex(), now());
-                    book.save(&self.dir);
+                    self.synced([&peer]);
                 }
-                Err(e @ SyncError::Locked) => return Err(e),
+                Err(e @ SyncError::Locked) if !report.rekeyed => return Err(e),
                 Err(SyncError::Forked) => report.split += 1,
                 // 途中で名簿が変わり、もう相手ではなくなっていることもある。自分が外されたときだけ知らせる。
                 Err(SyncError::NotAMember) if !self.shared.with(|_, g| g.is_member()).unwrap_or(true) => return Err(SyncError::NotAMember),
@@ -327,8 +396,21 @@ where
         Ok(report)
     }
 
-    /// 「変わった」を全ての相手に知らせる。届かなくても、相手の見回りで追いつく。
+    fn synced<'a>(&self, peers: impl IntoIterator<Item = &'a DeviceId>) {
+        let mut book = self.book();
+        let mut any = false;
+        for peer in peers {
+            book.synced.insert(peer.to_hex(), now());
+            any = true;
+        }
+        if any {
+            book.save(&self.dir);
+        }
+    }
+
+    /// 変更を郵便受けに入れ、「変わった」を全ての相手に知らせる。届かなくても、見回りで追いつく。
     pub fn announce(&self) {
+        off_runtime(|| self.mailbox.push(&*self.shared, &mut OsRng));
         let peers = self.shared.with(|_, group| group.peers()).unwrap_or_default();
         std::thread::scope(|scope| {
             for peer in peers {
@@ -354,8 +436,7 @@ where
             .ok_or(SyncError::Locked)??;
         // 利用者を待つ間は、Vault も同期も止めない。その間に一覧が変わっていたら、次の確定が失敗する。
         let change = draft.authorize(prompt)?;
-        let _running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        let (shares, skipped) = self.shared.with(|vault, group| group.renew(vault, change, &mut OsRng)).ok_or(SyncError::Locked)??;
+        let Changed::Renewed((shares, skipped)) = self.change(Change::Renew(change))? else { return Err(SyncError::InvalidRoster) };
         if !without.is_empty() {
             let mut book = self.book();
             for id in without {
@@ -469,7 +550,7 @@ mod tests {
 
     fn device(pair: (Vault<InsecureSoftwareKeys>, Group), seed: &[u8; 32], dir: &Path) -> Device {
         let held = Arc::new(Mutex::new(pair));
-        Device { engine: Engine::start(Arc::clone(&held), seed, DIRECT, dir).unwrap(), held }
+        Device { engine: Engine::start(Arc::clone(&held), seed, DIRECT, Mailbox::default(), dir).unwrap(), held }
     }
 
     fn owner() -> &'static SoftwarePasskey {
@@ -522,7 +603,7 @@ mod tests {
         let (mut vault, _) = Vault::create(&home.join("vault.db"), InsecureSoftwareKeys, AUTO, &mut OsRng).unwrap();
         let (seed, text) = new_seed();
         assert_eq!(parse_seed(&text), Some(*seed));
-        let first = draft_first(&vault, &seed, vec![owner().create(&[]).unwrap()], false).unwrap().authorize(owner()).unwrap();
+        let first = draft_first(&vault, &seed, vec![owner().create(&[]).unwrap()], false, false).unwrap().authorize(owner()).unwrap();
         let (group, _) = create_group(&mut vault, &seed, "Mac", first).unwrap();
         let mac = device((vault, group), &seed, &home);
         add(&mac, "one");
@@ -566,6 +647,103 @@ mod tests {
             d.engine.stop();
         }
         // Windows では、開いているファイルのあるフォルダーは消せない。先に閉じる。
+        drop((mac, phone, pc));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 手元で動かした本物の郵便受けのサーバー。
+    struct Server {
+        origin: String,
+        db: PathBuf,
+        runtime: Option<Runtime>,
+    }
+
+    impl Server {
+        fn start(dir: &Path) -> Self {
+            let db = dir.join("mailbox.db");
+            let room = Arc::new(::mailbox::Mailroom::open(Some(&db)).unwrap());
+            let runtime = runtime().unwrap();
+            let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            runtime.spawn(::mailbox::serve(listener, room));
+            Self { origin, db, runtime: Some(runtime) }
+        }
+
+        fn stop(&mut self) {
+            if let Some(runtime) = self.runtime.take() {
+                runtime.shutdown_timeout(Duration::from_secs(2));
+            }
+        }
+    }
+
+    fn posted_device(pair: (Vault<InsecureSoftwareKeys>, Group), seed: &[u8; 32], dir: &Path, server: &Server) -> Device {
+        let held = Arc::new(Mutex::new(pair));
+        let mailbox = super::mailbox(Some(&server.origin), "t");
+        Device { engine: Engine::start(Arc::clone(&held), seed, DIRECT, mailbox, dir).unwrap(), held }
+    }
+
+    fn posted_join(root: &Path, name: &str, from: &Device, server: &Server) -> Device {
+        let (seed, _) = new_seed();
+        let join = Join::start(&InsecureSoftwareKeys, AUTO, &from.engine.start_invite(), &seed, name, DIRECT).unwrap();
+        assert_eq!(from.engine.confirm_invite(&join.check, owner()), Ok(true));
+        let dir = dir(root, name);
+        let made = join.finish(&dir.join("vault.db"), InsecureSoftwareKeys, "t").unwrap();
+        posted_device(made, &seed, &dir, server)
+    }
+
+    /// 端末どうしがつながらなくても、郵便受けだけで、足す・同期する・外すが全員に届く。
+    #[test]
+    fn devices_that_never_meet_share_through_the_mailbox() {
+        let root = std::env::temp_dir().join(format!("nohack-device-mailbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = dir(&root, "mac");
+        let mut server = Server::start(&root);
+        let (mut vault, _) = Vault::create(&home.join("vault.db"), InsecureSoftwareKeys, AUTO, &mut OsRng).unwrap();
+        let (seed, _) = new_seed();
+        let first = draft_first(&vault, &seed, vec![owner().create(&[]).unwrap()], false, true).unwrap().authorize(owner()).unwrap();
+        let (group, _) = create_group(&mut vault, &seed, "Mac", first).unwrap();
+        let mac = posted_device((vault, group), &seed, &home, &server);
+        add(&mac, "MARK-one");
+        assert_eq!(mac.engine.sync_all("t").unwrap().mailbox, None);
+        let phone = posted_join(&root, "phone", &mac, &server);
+        let pc = posted_join(&root, "pc", &mac, &server);
+        // 足したあとは、どの端末も、ほかの端末から直接はつながらない。
+        for d in [&mac, &phone, &pc] {
+            d.engine.stop();
+        }
+        // 相手が開いていない間の変更。
+        add(&phone, "MARK-two");
+        phone.engine.announce();
+        let report = pc.engine.sync_all("t").unwrap();
+        assert_eq!((report.reached, report.mailbox), (0, None));
+        assert_eq!(titles(&pc), ["MARK-one", "MARK-two"]);
+        assert!(pc.engine.peers().iter().any(|p| p.name == "phone" && p.synced_at.is_some()));
+
+        let lost = phone.held.lock().unwrap().1.me().to_hex();
+        mac.engine.renew(std::slice::from_ref(&lost), owner()).unwrap();
+        add(&mac, "MARK-three");
+        mac.engine.announce();
+        assert_eq!(phone.engine.sync_all("t"), Err(SyncError::NotAMember));
+        assert_eq!(titles(&phone), ["MARK-one", "MARK-two"]);
+        assert!(pc.engine.sync_all("t").unwrap().rekeyed);
+        assert_eq!(titles(&pc), ["MARK-one", "MARK-three", "MARK-two"]);
+
+        // サーバーが止まっても、単独で開けて、使い続けられる。
+        server.stop();
+        assert_eq!(pc.engine.sync_all("t").unwrap().mailbox, Some(SyncError::MailboxUnreachable));
+        assert_eq!(mac.engine.renew(&[], owner()).err(), Some(SyncError::MailboxUnreachable));
+        mac.engine.use_mailbox(false, owner()).unwrap();
+        {
+            let (vault, group) = &*mac.held.lock().unwrap();
+            assert_eq!(mailbox_state(vault, group), (MailboxState::Off, false));
+        }
+
+        // サーバーに残ったファイルに、見分けのつくものが何もない。
+        let mut stored = std::fs::read(&server.db).unwrap();
+        stored.extend(std::fs::read(server.db.with_extension("db-wal")).unwrap_or_default());
+        for mark in ["MARK-", "phone", "Mac", "127.0.0.1", lost.as_str(), RP_ID] {
+            assert!(!stored.windows(mark.len()).any(|w| w == mark.as_bytes()), "leaked {mark}");
+        }
         drop((mac, phone, pc));
         let _ = std::fs::remove_dir_all(&root);
     }

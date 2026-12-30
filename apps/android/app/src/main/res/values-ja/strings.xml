@@ -446,7 +446,7 @@
     <string name="sync_never">まだ同期していません</string>
     <string name="sync_remove">外す</string>
     <string name="sync_add">端末を加える</string>
-    <string name="sync_note">項目は暗号化したまま、端末どうしで直接やり取りします。どの端末も単独で開けます。</string>
+    <string name="sync_note">項目は暗号化したままやり取りします。どの端末も単独で開けます。</string>
     <string name="sync_remove_title">この端末を外しますか？</string>
     <string name="sync_remove_text">鍵を全て作り直すので、外した端末にはこれからの変更が届きません。外した端末に既にある項目は消せません。失くした端末なら、大切なパスワードも変更してください。</string>
     <string name="sync_remove_action">外して鍵を作り直す</string>
@@ -490,6 +490,17 @@
     <string name="past_show">以前の値を見る</string>
     <string name="past_none">以前の値はありません。</string>
     <string name="sync_changed">端末の一覧が変わりました。確かめてください。</string>
+    <string name="sync_mailbox">NoHack のクラウド</string>
+    <string name="sync_mailbox_on">使っています</string>
+    <string name="sync_mailbox_off">使っていません</string>
+    <string name="sync_mailbox_stale">7 日以上つながっていないので、同期を止めています</string>
+    <string name="sync_mailbox_full">一杯です。復旧の設定で鍵を作り直すと空になります</string>
+    <string name="sync_mailbox_use">使う</string>
+    <string name="sync_mailbox_stop">使わない</string>
+    <string name="sync_mailbox_note">暗号化した変更を預けるので、相手の端末が開いていなくても届きます。NoHack には、中身も、誰のものかも分かりません。</string>
+    <string name="sync_mailbox_doubt">クラウドか、ほかの端末のどれかが、正しくないデータを送ってきました。偽の項目は取り込んでいません。失くした端末や、心当たりのない端末があれば、外してください。</string>
+    <string name="sync_mailbox_seen">確かめた</string>
+    <string name="sync_same_wifi">2 台を同じ Wi-Fi につないでください。</string>
     <string name="sync_passkeys">パスキー</string>
     <string name="sync_passkey_name">パスキー %1$d</string>
     <string name="sync_passkey_by">「%1$s」が加えたパスキー</string>

@@ -21,6 +21,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sync_engine::group::mailbox::{Change, Changed, Mailbox};
 use sync_engine::group::{accept_add, Card, GroupNetwork, GroupRequest, GroupResponse, Shared, Welcome, WireConfig};
 use sync_engine::{decode, encode, DeviceId, HardwareKeyProvider, OsRng, SyncError};
 
@@ -66,6 +67,8 @@ fn commitment(nonce: &[u8; 32]) -> [u8; 32] {
 #[derive(Serialize, Deserialize)]
 struct Code {
     addr: EndpointAddr,
+    /// 直接の通信だけを使う（中継や名前解決のサーバーに、IP アドレスを見せない）。
+    direct: bool,
     secret: [u8; 32],
 }
 
@@ -223,11 +226,12 @@ impl Common {
 pub struct ShareNode {
     router: Router,
     common: Arc<Common>,
+    direct: bool,
 }
 
 impl ShareNode {
     /// `seed` は、`Group` に渡した署名鍵と同じ値。
-    pub async fn spawn<P, S>(shared: Arc<S>, seed: &[u8; 32], connectivity: Connectivity) -> Result<Self, TransportError>
+    pub async fn spawn<P, S>(shared: Arc<S>, seed: &[u8; 32], connectivity: Connectivity, mailbox: Mailbox) -> Result<Self, TransportError>
     where
         P: HardwareKeyProvider + 'static,
         S: Shared<P> + Send + Sync + 'static,
@@ -250,9 +254,9 @@ impl ShareNode {
             reply
         }));
         let join_common = Arc::clone(&common);
-        let join = JoinProtocol(Arc::new(move |from, request| answer_join(&*shared, &join_common, from, request).unwrap_or(JoinReply::Refused)));
+        let join = JoinProtocol(Arc::new(move |from, request| answer_join(&*shared, &join_common, &mailbox, from, request).unwrap_or(JoinReply::Refused)));
         let router = Router::builder(endpoint).accept(SYNC_ALPN, sync).accept(JOIN_ALPN, join).spawn();
-        Ok(Self { router, common })
+        Ok(Self { router, common, direct: connectivity == Connectivity::DirectOnly })
     }
 
     pub fn addr(&self) -> EndpointAddr {
@@ -264,7 +268,7 @@ impl ShareNode {
         let secret = random();
         let until = Instant::now() + Duration::from_secs(INVITE_SECS);
         *self.common.invite() = Some(Invite { secret, until, guest: None });
-        format!("{CODE_PREFIX}{}", hex::encode(encode(&Code { addr: self.addr(), secret })))
+        format!("{CODE_PREFIX}{}", hex::encode(encode(&Code { addr: self.addr(), direct: self.direct, secret })))
     }
 
     pub fn invite_view(&self) -> Option<InviteView> {
@@ -322,7 +326,7 @@ impl ShareNode {
 }
 
 /// 端末を足す側の応答。
-fn answer_join<P: HardwareKeyProvider>(shared: &impl Shared<P>, common: &Common, from: &DeviceId, request: JoinRequest) -> Option<JoinReply> {
+fn answer_join<P: HardwareKeyProvider>(shared: &impl Shared<P>, common: &Common, mailbox: &Mailbox, from: &DeviceId, request: JoinRequest) -> Option<JoinReply> {
     if let JoinRequest::Hello { secret, card, addr, commitment } = request {
         let mine = shared.with(|_, group| group.card().cloned())??;
         let mut slot = common.invite();
@@ -363,12 +367,18 @@ fn answer_join<P: HardwareKeyProvider>(shared: &impl Shared<P>, common: &Common,
         JoinRequest::Approve(_) if guest.approved.is_none() => None,
         JoinRequest::Approve(approved) => {
             if guest.welcome.is_none() {
-                let welcome = shared.with(|vault, group| group.finish_add(vault, &guest.card, approved, &mut OsRng))?;
+                // 郵便受けとの通信を待つ間は、画面が招待の様子を見られるように放しておく。
+                let card = guest.card.clone();
+                drop(slot);
+                let changed = mailbox.change(shared, Change::Add { card: &card, approved }, &mut OsRng);
                 // 施錠中などで進めなければ、相手はもう一度尋ねる。
-                let Ok(welcome) = welcome else { return Some(JoinReply::Waiting) };
-                guest.welcome = Some(welcome);
+                let Ok(Changed::Added(welcome)) = changed else { return Some(JoinReply::Waiting) };
+                slot = common.invite();
+                let guest = slot.as_mut()?.guest.as_mut().filter(|g| g.id == *from)?;
+                guest.welcome = Some(*welcome.clone());
                 let joined = Joined { device: guest.id, name: guest.card.name.clone(), addr: guest.addr.clone() };
                 common.joined.lock().unwrap_or_else(|e| e.into_inner()).push(joined);
+                return Some(JoinReply::Welcome(welcome));
             }
             guest.welcome.clone().map(|w| JoinReply::Welcome(Box::new(w)))
         }
@@ -415,6 +425,7 @@ impl Joining {
         const BAD: SyncError = SyncError::UnexpectedReply;
         let code: Code = code.trim().strip_prefix(CODE_PREFIX).and_then(|h| hex::decode(h).ok()).and_then(|b| decode(&b)).ok_or(SyncError::NotFound)?;
         let inviter = DeviceId(*code.addr.id.as_bytes());
+        let connectivity = if code.direct { Connectivity::DirectOnly } else { connectivity };
         let endpoint = bind(seed, connectivity).await.map_err(|_| SyncError::Unreachable(inviter.to_hex()))?;
         let mut this = Self {
             addr: code.addr,
@@ -454,7 +465,11 @@ impl Joining {
         while Instant::now() < until {
             let mut reply = self.ask(JoinRequest::Poll).await?;
             if let JoinReply::Proposed(proposed) = reply {
-                reply = self.ask(JoinRequest::Approve(accept_add(&self.signing, &self.inviter, proposed)?)).await?;
+                // 今の端末が郵便受けとやり取りする間に時間切れになっても、もう一度尋ねれば受け取れる。
+                reply = match self.ask(JoinRequest::Approve(accept_add(&self.signing, &self.inviter, proposed)?)).await {
+                    Err(SyncError::Unreachable(_)) => JoinReply::Waiting,
+                    other => other?,
+                };
             }
             match reply {
                 JoinReply::Welcome(welcome) => return Ok(*welcome),
@@ -503,10 +518,10 @@ mod tests {
         (item.title, item.password) = ("site".into(), "from-a".into());
         vault.add(&item, &mut OsRng).unwrap();
         let me = SigningKey::from_bytes(&seed);
-        let first = Group::draft_first(&vault, &me, vec![owner.public()], false, &mut OsRng).unwrap().authorize(&owner).unwrap();
+        let first = Group::draft_first(&vault, &me, vec![owner.public()], false, false, &mut OsRng).unwrap().authorize(&owner).unwrap();
         let (group, _) = Group::create(&mut vault, me, "Mac\nStudio", first, &mut OsRng).unwrap();
         let held = Arc::new(Mutex::new((vault, group)));
-        let node = ShareNode::spawn(Arc::clone(&held), &seed, DIRECT).await.unwrap();
+        let node = ShareNode::spawn(Arc::clone(&held), &seed, DIRECT, Mailbox::default()).await.unwrap();
         (held, node, owner)
     }
 
@@ -557,7 +572,7 @@ mod tests {
         joining.close().await;
         let b = join(&dir.join("b"), InsecureSoftwareKeys, &keys, SigningKey::from_bytes(&seed), &inviter, welcome, "t", &mut OsRng).unwrap();
         let b: Held = Arc::new(Mutex::new(b));
-        let node_b = ShareNode::spawn(Arc::clone(&b), &seed, DIRECT).await.unwrap();
+        let node_b = ShareNode::spawn(Arc::clone(&b), &seed, DIRECT, Mailbox::default()).await.unwrap();
         assert_eq!(pull(&b, &node_b, &node_a).await, Ok(1));
         {
             let vault = &b.lock().unwrap().0;
